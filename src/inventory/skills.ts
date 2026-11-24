@@ -245,14 +245,20 @@ function toPosixPath(path: string): string {
 /**
  * 从一个 skill 路径算出它的**注册根目录**（分组 key）。
  *
- * **规则：向上找最近的名为 `skills` 的目录。**
+ * **规则：先把文件名剥掉落到技能目录，再向上找最近的名为 `skills` 的目录。**
  *
- * 为什么不能直接按 `path` 分组：`path` 的粒度是**技能目录本身**
- * （如 `.../skills/agent-browser`），实测 141 条会散成 138 组、每组 1 个 —— 分组毫无意义。
- * 上卷到 `skills/` 这一层才得到用户要的「同一文件夹下的 skills 放在一组」。
+ * `path` 的语义是**指令文件路径**（宿主 `SkillSummary.path` 注释：instruction file path），
+ * 形如 `.../skills/agent-browser/SKILL.md` —— filesystem provider 与打包 provider 都这样传
+ * （`dsh-skill-filesystem/lib/index.js:601-623` 的 `path: parsed.path`、
+ * `superpowers-dsh/lib/index.js` 的 `path: skillFile`）。**不能按文件本身分组**：
+ * 实测 141 条会散成 138 组、每组 1 个，分组毫无意义。
  *
- * 兜底返回上一级目录：当路径里**没有** `skills` 这一级时（provider 自定义了别的目录名），
- * 至少还归到技能目录的父目录，不会退化成「每个技能一组」。
+ * 兜底返回技能目录的父目录：当技能目录与它之间**没有** `skills` 这一级时
+ * （provider 自定义了别的注册根名），父目录就是注册根。
+ * 这一步**必须在剥掉文件名之后**做：打包 provider 的注册根常不叫 `skills`
+ * （实测 `dsh-mattpocock-skills-deck` 用 `bundled-skills/`），若拿 `SKILL.md` 的
+ * 文件路径直接 `slice(0, -1)`，得到的是**技能目录自己**，27 个 skill 会摊成 27 个组、
+ * 且 `groupLabelOf` 全取 `node_modules/<包名>` 而显示成 27 个同名组。
  *
  * 没有 `path` 时按 **provider 分组**（见 `PROVIDER_GROUP_PREFIX`）；只有内置 provider
  * （`filesystem` 负责磁盘、`runtime` 由注册表直接注入、`unknown` 判定失败）
@@ -266,10 +272,13 @@ export function groupKeyOf(row: SkillRow): string {
     return UNGROUPED_KEY
   }
   const parts = toPosixPath(row.path).split('/')
-  for (let i = parts.length - 2; i >= 0; i--) {
-    if (parts[i] === 'skills') return parts.slice(0, i + 1).join('/')
+  // 末段是技能指令文件（`SKILL.md` 或注册根下的 `x.md`）就先退到它所在的技能目录。
+  // 只要这一个动作：`skills/<名字>` 与 `skills/<名字>.md` 两种形态此后都走同一套上卷。
+  const dir = /\.md$/i.test(parts[parts.length - 1] ?? '') ? parts.slice(0, -1) : parts
+  for (let i = dir.length - 1; i >= 0; i--) {
+    if (dir[i] === 'skills') return dir.slice(0, i + 1).join('/')
   }
-  return parts.slice(0, -1).join('/')
+  return dir.slice(0, -1).join('/')
 }
 
 /**

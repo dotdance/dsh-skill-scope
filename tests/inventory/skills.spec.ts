@@ -243,7 +243,7 @@ describe('row mapping', () => {
 
 describe('groupKeyOf', () => {
   it('walks up to the nearest `skills` directory (the registration root)', () => {
-    // 实测数据里的真实形态：path 的粒度是技能目录本身，直接按它分组会得到 138 组每组 1 个。
+    // 实测数据里的真实形态：path 是技能指令文件（或旧版本给出的技能目录），直接按它分组会得到 138 组每组 1 个。
     expect(groupKeyOf(row({ name: 'gbrain-status', path: '/home/user/node_modules/gbrain/skills/gbrain-status' }))).toBe(
       '/home/user/node_modules/gbrain/skills',
     )
@@ -258,6 +258,41 @@ describe('groupKeyOf', () => {
   it('falls back to the parent directory when no `skills` segment exists', () => {
     // 自定义目录名：兜底到技能目录的父目录，绝不退化成「每个技能一组」。
     expect(groupKeyOf(row({ name: 'x', path: '/opt/myskills/x' }))).toBe('/opt/myskills')
+  })
+
+  it('strips the instruction file before walking up', () => {
+    /*
+     * 宿主 `SkillSummary.path` 是**指令文件**路径（`.../<skill>/SKILL.md`），不是技能目录。
+     * 两种形态必须落到同一个 key，否则同一批 skill 在「文件形态」与「目录形态」之间分叉。
+     */
+    expect(groupKeyOf(row({ name: 'x', path: '/home/user/.agents/skills/x/SKILL.md' }))).toBe(
+      '/home/user/.agents/skills',
+    )
+    expect(groupKeyOf(row({ name: 'x', path: '/home/user/.agents/skills/x' }))).toBe('/home/user/.agents/skills')
+    // 注册根下的单文件 skill（`dsh-skill-filesystem` 接受 `skills/x.md`）。
+    expect(groupKeyOf(row({ name: 'x', path: '/home/user/.agents/skills/x.md' }))).toBe('/home/user/.agents/skills')
+    // Windows 原生拼写同样成立。
+    expect(groupKeyOf(row({ name: 'x', path: 'C:\\Users\\me\\.agents\\skills\\x\\SKILL.md' }))).toBe(
+      'C:/Users/me/.agents/skills',
+    )
+  })
+
+  it('groups a packaged provider whose root is not named `skills` into one group', () => {
+    /*
+     * 实测（2026-11-22）：`dsh-mattpocock-skills-deck` 的 provider（`bundled-mattpocock`）
+     * 把 27 个 skill 放在 `.../node_modules/dsh-mattpocock-skills-deck/bundled-skills/` 下，
+     * 每条 candidate 的 `path` 是 `.../bundled-skills/<技能>/SKILL.md`
+     * （`dsh-mattpocock-skills-deck/lib/bootstrap.js:161`）。
+     * 注册根不叫 `skills`，循环命中不了；修复前兜底 `slice(0,-1)` 落到技能目录**自己**，
+     * 27 条摊成 27 组，`groupLabelOf` 又一律取 `node_modules/<包名>`，
+     * 界面上就是 27 个同名组。剥掉 `SKILL.md` 后父目录即注册根。
+     */
+    const root = '/home/user/.dsh/profiles/web/node_modules/dsh-mattpocock-skills-deck/bundled-skills'
+    const keys = ['ask-matt', 'code-review', 'tdd', 'writing-for-agents'].map((name) =>
+      groupKeyOf(row({ name, provider: 'bundled-mattpocock', source: 'bundled', path: `${root}/${name}/SKILL.md` })),
+    )
+    expect(new Set(keys)).toEqual(new Set([root]))
+    expect(groupLabelOf(root)).toBe('dsh-mattpocock-skills-deck')
   })
 
   it('treats a Windows path spelled with backslashes like the same path spelled with `/`', () => {
