@@ -55,6 +55,16 @@ export const zh = {
   'state.enabled': '已启用',
   'state.disabled': '已禁用',
   'state.overridden': '与全局不同',
+  // 上游自己禁用模型调用的行（frontmatter 写了 `disable-model-invocation: true`）。
+  // 短文案挂在行尾，长文案进 title 与展开区。**短文案必须自己交代「谁禁的」**：
+  // 只说「不可由模型调用」的话，收起态与「用户亲手关掉的行」长得没有区别，
+  // 而「这行不是本工程关的」恰恰是用户唯一需要立刻知道的事；也正因如此，
+  // 这条标注不能只活在 `title`（悬停）里。
+  //
+  // 只读的来源有三种：loader-only MCP、`restrictable: false`、上游自禁用。
+  // **只有第三种渲染原因文案**；前两种由「没有开关」这一事实体现，不再额外解释。
+  'state.locked': 'skill 内已禁用',
+  'state.lockedHint': '这个 skill 自己的 SKILL.md 里写了 disable-model-invocation: true，模型无法调用它；本面板只能关闭它，无法把它打开。',
   'action.expand': '展开',
   'action.collapse': '收起',
   'detail.state': '状态',
@@ -67,7 +77,6 @@ export const zh = {
   'detail.originRuntime': '运行时注入（无磁盘文件）',
   'count.unit': '项',
   'group.ungrouped': '运行时注入',
-  // 只读行不渲染任何原因文案（「未加载」「只读」等），只由「没有开关」这一事实体现。
   // 这句文案是与用户确认过的措辞，不要按「已有会话的下一回合也会生效」之类的推论去改它 ——
   // 该推论未经实测，且与用户明确要求冲突。
   'workspace.intro': '初始默认继承全局配置；你可以覆盖修改 skill 开关状态，改动只对本 workspace 新开的会话生效。',
@@ -100,6 +109,8 @@ export const en: Record<keyof typeof zh, string> = {
   'state.enabled': 'Enabled',
   'state.disabled': 'Disabled',
   'state.overridden': 'Differs from global',
+  'state.locked': 'set in skill',
+  'state.lockedHint': 'This skill’s own SKILL.md sets disable-model-invocation: true, so the model cannot invoke it; this panel can only switch it off, never on.',
   'action.expand': 'Expand',
   'action.collapse': 'Collapse',
   'detail.state': 'State',

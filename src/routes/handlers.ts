@@ -15,6 +15,7 @@ import {
   type SkillRow,
   type SkillsServiceLike,
 } from '../inventory/skills.ts'
+import { hiddenNames, type EffectivePolicy } from '../policy/evaluate.ts'
 import { resolveSession, type PluginContextLike, type SessionView } from './session.ts'
 import { asRecord, readString } from '../shared/unknown.ts'
 
@@ -70,14 +71,85 @@ export type GroupedSkillRow = SkillRow & {
    * **它取代原先直接显示的 `source`**——`source` 的 `custom` 对用户没有信息量。
    */
   sourceLabel: string | null
+  /**
+   * **上游真相**：这个 skill 自己在磁盘/注册时是否声明了「模型不可调用」。
+   *
+   * 与 `modelInvocable`（当前生效值）不是一个东西：本插件的开关是**遮蔽器**，
+   * 关掉一项只是在 Agent 作用域里叠一份 `modelInvocable: false` 的 shadow，
+   * 于是已遮蔽的行读回来也是 `false`——那是本插件自己的痕迹，不是上游的事实。
+   * 面板要区分二者：只有上游自己也禁用的行才该显示成「开关不可用」。
+   *
+   * 判定见 `upstreamModelInvocableOf`：全局清单里的行可以直采（全局层从不被遮蔽），
+   * 只有「仅存在于 Agent 作用域」的行需要排除本插件的遮蔽集。
+   */
+  upstreamModelInvocable: boolean
 }
 
 /** 把清单里每一行挂上它的分组信息与真实来源标签。 */
-function withGroups(rows: readonly SkillRow[]): GroupedSkillRow[] {
+function withGroups(
+  rows: readonly SkillRow[],
+  upstreamOf: (row: SkillRow) => boolean = (row) => row.modelInvocable,
+): GroupedSkillRow[] {
   return rows.map((row) => {
     const group = groupKeyOf(row)
-    return { ...row, group, groupLabel: groupLabelOf(group), sourceLabel: sourceLabelOf(row) }
+    return {
+      ...row,
+      group,
+      groupLabel: groupLabelOf(group),
+      sourceLabel: sourceLabelOf(row),
+      upstreamModelInvocable: upstreamOf(row),
+    }
   })
+}
+
+/**
+ * 一行的上游真相（见 `GroupedSkillRow.upstreamModelInvocable`）。
+ *
+ * 两条分支来自清单的两个来源，**不能合并成一条公式**：
+ * - **全局清单里的行**（`fromGlobal`）：全局层的 `snapshot({})` 从不经过本插件的
+ *   shadow（shadow 只注册在 Agent 作用域），所以它的 `modelInvocable` 就是上游事实，
+ *   哪怕这个值恰好是 `false`。
+ * - **仅存在于 Agent 作用域的行**（如自注册的 `browser-skill`）：它可能正被本插件
+ *   遮蔽，此时 `false` 是本插件的痕迹。判定可用的反向证据是「这一行在遮蔽集里」——
+ *   在遮蔽集里 ⇒ 是本插件关的，按「上游未禁用」处理，让开关保持可用（用户得能再打开它）。
+ *
+ * 残余不确定性：某个 Agent 专属 skill **既**被本插件遮蔽、**又**自己声明了禁用时，
+ * 这一行会显示成可切换。用户点开后遮蔽解除，下一次读取就会露出只读标记——自纠。
+ * 实测本机 7 个 `disable-model-invocation: true` 的 skill 全在磁盘全局层（filesystem
+ * provider），不落这条分支，所以它只是理论上的边界。
+ */
+function upstreamModelInvocableOf(
+  row: SkillRow,
+  fromGlobal: ReadonlySet<string>,
+  masked: ReadonlySet<string>,
+): boolean {
+  if (fromGlobal.has(row.name)) return row.modelInvocable
+  return row.modelInvocable || masked.has(row.name)
+}
+
+/**
+ * 当前生效策略下**被本插件遮蔽**的 skill 名字。
+ *
+ * 与执行层同一个公式（`hiddenNames`，见 `src/agent/hooks.ts` 的 `computeHidden`），
+ * 避免「面板以为没遮蔽、执行层已遮蔽」这类口径分叉。
+ */
+function maskedSkillNames(rows: readonly SkillRow[], effective: EffectivePolicy): ReadonlySet<string> {
+  return new Set(hiddenNames({ skills: rows.map((row) => row.name), mcps: [] }, effective).skills)
+}
+
+/**
+ * 「本插件遮蔽集」，带那道守卫：**只有活 Agent 才有 shadow**。
+ *
+ * 没有 Agent 时清单里任何一行的 `modelInvocable: false` 都是上游事实，所以返回空集；
+ * 有 Agent 时用生效策略算一遍（纯内存，不额外读盘）。读视图与保存剔除共用这一份——
+ * 守卫与注释原先各写一遍，改措辞时只改半边就是两个口径。
+ */
+function maskedSetOf(
+  rows: readonly SkillRow[],
+  view: SessionView,
+  effective: EffectivePolicy,
+): ReadonlySet<string> {
+  return view.agent === null ? new Set<string>() : maskedSkillNames(rows, effective)
 }
 
 export type GlobalValue = {
@@ -215,7 +287,8 @@ function saveFailure(
  *
  * **全局清单列宿主全部 Skill，不做 `modelInvocable` 过滤**（用户明确要求）。
  * 理由是全局层是**决定开关的地方**：若在此隐藏 `modelInvocable === false` 的能力，
- * 用户就再也找不到入口把它们重新打开。工作区层才做收窄（见 `handleWorkspace`）。
+ * 用户就再也找不到入口把它们重新打开。工作区的界面清单同样列全部（三态覆盖，见
+ * `buildWorkspaceView`；v1.5~1.9 期间这里曾是「工作区层才做收窄」）。
  */
 async function readGlobalValue(deps: RouteDeps): Promise<GlobalValue> {
   const loaded = await deps.store.loadGlobal()
@@ -261,7 +334,18 @@ export async function handleGlobalSave(body: unknown, deps: RouteDeps): Promise<
     if (!validated.ok) {
       return { ok: false, error: { code: 'bad-request', message: validated.message } }
     }
-    const saved = await deps.store.saveGlobal(validated.policy, readRevision(payload))
+    /*
+     * 上游自己禁用模型调用的 skill 不再写进黑名单：写了也不影响模型能否调用，
+     * 只是留一条死条目。读取侧仍容忍历史条目（不迁移、不删除）。
+     * 清单读不清（抛错 / `complete !== true`）时 `disabled` 为 `null`，一律不剔键。
+     */
+    const disabled = await upstreamDisabledNames(deps)
+    const previous = await deps.store.loadGlobal()
+    const policy =
+      disabled === null
+        ? validated.policy
+        : withoutUpstreamDisabledNames(validated.policy, disabled, previous.policy)
+    const saved = await deps.store.saveGlobal(policy, readRevision(payload))
     if (!saved.ok) return saveFailure(saved)
     // 保存后返回**重新读出来**的视图，而不是回显入参：这样 revision 与规范化后的名单
     // 都是磁盘事实，前端可以直接拿它当下一轮保存的期望值。
@@ -320,24 +404,33 @@ export async function handleWorkspace(body: unknown, deps: RouteDeps): Promise<E
  * - `readAgentSkills`：会话作用域的活清单（补上自注册项）。
  *
  * 去重按 `name`，同名时**以全局行为准**（来源信息更完整），会话侧只补缺。
- * `complete` 取两者之**与**：两份清单都完整，并集才完整；任一残缺时 UI 按既有
- * 契约拒绝收窄写入。
+ * `complete` 取两者之**与**：两份清单都完整，并集才完整。它不进回包（`InventoryValue`
+ * 只有 skills / mcps），消费方只有保存路径——`upstreamDisabledSkillNames` 拿它判断
+ * 「这次能不能下『上游禁用』这个结论」。UI 不读该字段。
  *
- * `showOfficialSkills` 与全局面板同一口径（取自全局策略）：两份清单都用同一个值，
+ * `showOfficialSkills` 在本函数内部只有一个值：同一份入参同时喂给全局清单与会话清单，
  * 否则会出现「全局面板里有、工作区面板里没有」这种同一条事实两种呈现的分叉。
+ *
+ * **这个「同一口径」只约束本函数**，不约束所有读清单的地方：保存路由为求「上游禁用」
+ * 名字集会**故意**读全量（`showOfficialSkills: true`，见 `upstreamDisabledSkillNames`），
+ * 因为剔除判据依赖的是磁盘真相，与用户「是否展示官方 skill」的偏好无关。
+ *
+ * 返回值多带一个 `fromGlobal`（全局清单里出现过的名字）：行组装要靠它区分
+ * 「上游真相可直接采信」与「可能被本插件遮蔽」，见 `upstreamModelInvocableOf`。
+ * 它是并集过程的副产物，不必再读一遍清单。
  */
 async function readWorkspaceSkills(
   deps: RouteDeps,
   view: SessionView,
   cwd: string,
   showOfficialSkills: boolean,
-): Promise<SkillInventory> {
+): Promise<SkillInventory & { fromGlobal: ReadonlySet<string> }> {
   const global = await readGlobalSkills(deps.skills, { showOfficialSkills })
-  if (view.agent === null) return global
+  const fromGlobal = new Set(global.rows.map((row) => row.name))
+  if (view.agent === null) return { ...global, fromGlobal }
   const scoped = await readAgentSkills(deps.skills, view.agent, cwd, { showOfficialSkills })
-  const present = new Set(global.rows.map((row) => row.name))
-  const extra = scoped.rows.filter((row) => !present.has(row.name))
-  return { rows: [...global.rows, ...extra], complete: global.complete && scoped.complete }
+  const extra = scoped.rows.filter((row) => !fromGlobal.has(row.name))
+  return { rows: [...global.rows, ...extra], complete: global.complete && scoped.complete, fromGlobal }
 }
 
 /**
@@ -364,7 +457,22 @@ async function buildWorkspaceView(deps: RouteDeps, view: SessionView): Promise<W
   // 读取期的 warning（旧格式并存、字段被回退）不当错误：记一条日志，面板照常打开。
   if (loaded.warning !== undefined) deps.logger.warn(`dsh-skill-scope: ${loaded.warning}（${loaded.path}）`)
   const global = await deps.store.loadGlobal()
-  const skills = await readWorkspaceSkills(deps, view, cwd, global.policy.showOfficialSkills)
+  /*
+   * 读取也重试：保存侧已经「重试再降级」，读取侧若一次残缺就渲染，就会出现
+   * 「面板上这一行凭空消失、而保存仍在按它剔键」的不对称。两次都读不清时照样渲染
+   * —— 残缺清单也比空白页有用，代价写进日志（`complete` 不进回包，UI 无法区分）。
+   */
+  const readInventory = (): Promise<SkillInventory & { fromGlobal: ReadonlySet<string> }> =>
+    readWorkspaceSkills(deps, view, cwd, global.policy.showOfficialSkills)
+  const skills =
+    (await readCompleteInventory(deps, readInventory, '本次面板按残缺清单渲染，可能缺少条目')) ??
+    (await readInventory())
+  /*
+   * 遮蔽集只在**有活 Agent** 时存在：没有 Agent 就没有 shadow，此时清单里任何一行的
+   * `modelInvocable: false` 都是上游事实。用生效策略算一遍不花钱（纯内存），
+   * 但前提是「这份策略真的已经落到某个 Agent 上」——`view.agent === null` 时不成立。
+   */
+  const masked = maskedSetOf(skills.rows, view, { global: global.policy, workspace: loaded.policy })
   return {
     global: global.policy,
     workspace: loaded.policy,
@@ -374,10 +482,121 @@ async function buildWorkspaceView(deps: RouteDeps, view: SessionView): Promise<W
     exists: loaded.exists,
     live: view.live,
     inventory: {
-      skills: withGroups(skills.rows),
+      skills: withGroups(skills.rows, (row) => upstreamModelInvocableOf(row, skills.fromGlobal, masked)),
       mcps: await readMcpRows(deps),
     },
   }
+}
+
+/**
+ * 「上游自己禁用了模型调用」的 skill 名字集合（两条保存路由共用）。
+ *
+ * **为什么保存要读清单**：这类 skill 的开关写不写都改变不了模型能否调用它
+ * （`modelInvocable: false` 是上游 frontmatter 的硬上限，本插件只做减法），
+ * 所以面板不再提供开关，保存时也不该**新增**键——新键只会成为一条死偏好。
+ * **已经在磁盘上的键原样保留**：读取侧已经忽略它们（行只读，值无意义），
+ * 删掉等于替用户做决定，也让「上游哪天放开后旧偏好复活一次」这条约定失效。
+ * 因此剔除的判据是「上游禁用 **且** 上一版策略里没有这个名字」。
+ *
+ * 清单口径必须是**全量**（`showOfficialSkills: true`），与执行层的遮蔽集同源：
+ * 官方 skill 若被上游禁用，同样要踢掉它的键，哪怕面板当前不列它。
+ *
+ * **读不清就不剔**：清单读取抛错、或快照 `complete !== true` 时返回 `null`，调用方据此
+ * 不剔任何键并记一条 warning。两个理由各管一头——保存是用户唯一的写入口，不能因为
+ * 一次枚举抖动而整体失败；而「按空集处理」会把该剔的键静默留下，等于替上游断言
+ * 「这些名字都允许」（`docs/design.md:261`：不完整观察按「未知」，不按「空清单」）。
+ *
+ * 本函数是**全局侧**（黑名单是数组）；工作区侧同口径但键是表，见 `upstreamDisabledSkillNames`。
+ */
+/** 清单读取的尝试次数。理由见 `readCompleteInventory`。 */
+const INVENTORY_ATTEMPTS = 2
+
+/**
+ * 读一份**完整**清单：失败或残缺时再试一次，两次都不行才放弃（返回 `null`）。
+ *
+ * 为什么不直接降级：降级会把新键原样落盘，而下一次成功保存会因为「键已存在」把它
+ * 当成**历史键**永久保留 —— 一次 provider 抖动就换一条永不消失的死偏好，上游哪天
+ * 放开还会静默复活。重试把代价压到「连续两次都读不清」，成本只是一次额外的读取。
+ */
+async function readCompleteInventory<T extends SkillInventory>(
+  deps: RouteDeps,
+  read: () => Promise<T>,
+  consequence = '本次保存不剔除上游禁用项（按未知处理）',
+): Promise<T | null> {
+  // 记录**最后一次**失败的原因：两次可能是不同种类（先抛错、再不完整），
+  // 把第一次的异常当成结论写进日志会误导排查。
+  let last = '清单读取不可用'
+  for (let attempt = 1; attempt <= INVENTORY_ATTEMPTS; attempt += 1) {
+    try {
+      const inventory = await read()
+      if (inventory.complete) return inventory
+      last = '清单快照不完整'
+    } catch (error) {
+      last = `读取清单失败：${String(error)}`
+    }
+  }
+  deps.logger.warn(
+    `dsh-skill-scope: ${last}（连续 ${String(INVENTORY_ATTEMPTS)} 次），${consequence}`,
+  )
+  return null
+}
+
+async function upstreamDisabledNames(deps: RouteDeps): Promise<ReadonlySet<string> | null> {
+  const upstream = await readCompleteInventory(deps, () =>
+    readGlobalSkills(deps.skills, { showOfficialSkills: true }),
+  )
+  if (upstream === null) return null
+  return new Set(upstream.rows.filter((row) => !row.modelInvocable).map((row) => row.name))
+}
+
+async function upstreamDisabledSkillNames(
+  deps: RouteDeps,
+  view: SessionView,
+  cwd: string,
+  previous: EffectivePolicy,
+): Promise<ReadonlySet<string> | null> {
+  // 清单读取是保存时**顺带**做的卫生工作，不能让它成为保存的必经之路：
+  // `skills.snapshot` 抖一下就让用户存不下任何开关，是把附属品变成了前置条件。
+  const skills = await readCompleteInventory(deps, () => readWorkspaceSkills(deps, view, cwd, true))
+  if (skills === null) return null
+  const masked = maskedSetOf(skills.rows, view, previous)
+  return new Set(
+    skills.rows
+      .filter((row) => !upstreamModelInvocableOf(row, skills.fromGlobal, masked))
+      .map((row) => row.name),
+  )
+}
+
+/**
+ * 工作区策略：剔除**新写入**的上游禁用名字（键不存在 = 跟随全局，剔除即恢复默认）。
+ *
+ * `previous` 是**写盘前**从磁盘读到的策略：已经在里面的键保留原值，不删。
+ */
+function withoutUpstreamDisabledSkills(
+  policy: WorkspacePolicy,
+  disabled: ReadonlySet<string>,
+  previous: WorkspacePolicy,
+): WorkspacePolicy {
+  if (disabled.size === 0) return policy
+  const skills = Object.fromEntries(
+    Object.entries(policy.skills).filter(
+      ([name]) => !disabled.has(name) || Object.hasOwn(previous.skills, name),
+    ),
+  )
+  if (Object.keys(skills).length === Object.keys(policy.skills).length) return policy
+  return { ...policy, skills }
+}
+
+/** 全局策略：同样的「不新增、不删旧」口径，只是形状是黑名单数组。 */
+function withoutUpstreamDisabledNames(
+  policy: LayerPolicy,
+  disabled: ReadonlySet<string>,
+  previous: LayerPolicy,
+): LayerPolicy {
+  if (disabled.size === 0) return policy
+  const skills = policy.skills.filter((name) => !disabled.has(name) || previous.skills.includes(name))
+  if (skills.length === policy.skills.length) return policy
+  return { ...policy, skills }
 }
 
 /**
@@ -395,7 +614,8 @@ async function buildWorkspaceView(deps: RouteDeps, view: SessionView): Promise<W
  * 开关已经落盘——面板会整体回滚并提示刷新重试，以磁盘为准。
  *
  * **组装与读取路由共用 `buildWorkspaceView`**，本函数只保留属于「保存」的几步：
- * 校验入参 → 写全局展示开关（如有）→ 写工作区策略 → 重新落地 → 回读。
+ * 校验入参 → 读两层磁盘前值并算出「上游禁用」名字集（读不清则跳过剔除）→ 剔除新键 →
+ * 写全局展示开关（如有）→ 写工作区策略 → 重新落地 → 回读。
  */
 export async function handleWorkspaceSave(body: unknown, deps: RouteDeps): Promise<Envelope<WorkspaceValue>> {
   try {
@@ -406,19 +626,30 @@ export async function handleWorkspaceSave(body: unknown, deps: RouteDeps): Promi
     if (!validated.ok) {
       return { ok: false, error: { code: 'bad-request', message: validated.message } }
     }
+    // 同上：上游禁用的名字不落新键（历史键保留在磁盘上，读取侧已忽略）。
+    const previousGlobal = await deps.store.loadGlobal()
+    const previousWorkspace = await deps.store.loadWorkspace(resolved.view.cwd)
+    const disabled = await upstreamDisabledSkillNames(deps, resolved.view, resolved.view.cwd, {
+      global: previousGlobal.policy,
+      workspace: previousWorkspace.policy,
+    })
+    const workspacePolicy =
+      disabled === null
+        ? validated.policy
+        : withoutUpstreamDisabledSkills(validated.policy, disabled, previousWorkspace.policy)
     const display = payload?.['showOfficialSkills']
     if (display !== undefined && typeof display !== 'boolean') {
       return { ok: false, error: { code: 'bad-request', message: 'showOfficialSkills 必须是 true 或 false' } }
     }
     if (display !== undefined) {
-      const current = await deps.store.loadGlobal()
+      // 复用上面那次 `loadGlobal`：本函数此前没有再写过全局文件，两次读必然是同一份。
       // 值没变就不写：避免只改一项名单时也去动全局文件（会白白改掉它的 revision）。
-      if (current.policy.showOfficialSkills !== display) {
+      if (previousGlobal.policy.showOfficialSkills !== display) {
         const written = await deps.store.setGlobalShowOfficialSkills(display)
         if (!written.ok) return saveFailure(written)
       }
     }
-    const saved = await deps.store.saveWorkspace(resolved.view.cwd, validated.policy, readRevision(payload))
+    const saved = await deps.store.saveWorkspace(resolved.view.cwd, workspacePolicy, readRevision(payload))
     if (!saved.ok) return saveFailure(saved)
     // 保存成功后立刻对该会话的存活 Agent 重新落地：策略文件不触发 `skills/change` /
     // `tools/change`，这条显式调用是「同一会话内改策略立即生效」的唯一来源。

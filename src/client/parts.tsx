@@ -48,10 +48,24 @@ export interface CapabilityRow {
    */
   overridden?: boolean
   /**
-   * `true` 时**不渲染开关**（不变量 22/26：loader-only 或 restrictable:false 的行只读）。
-   * 只读这一事实只由「没有开关」体现，卡片上不展示任何原因文案。
+   * `true` 时**不渲染开关**。三种来源：loader-only / `restrictable: false` 的 MCP 行
+   * （不变量 22/26），以及上游自己禁用了模型调用的 skill 行（那条**额外**挂 `locked`，
+   * 因为它必须说出原因）。只读本身只由「没有开关」体现，不展示原因文案。
    */
   readonly?: boolean
+  /**
+   * `true` 时在行尾挂一条**可见**标注（`lockedLabel`），完整解释进 `title`（`lockedHint`）。
+   *
+   * 与 `readonly` 的分工：`readonly` 只说「没有开关」，不解释原因（MCP 的
+   * 未加载 / 不可限制项就是这样）；`locked` 是「原因必须说出来」的那一类——
+   * 上游自己在 frontmatter 里禁用了模型调用，用户看到灰卡会以为是本面板坏了。
+   * 两个字段可以同时为真，`locked` 一定伴随 `readonly`。
+   */
+  locked?: boolean
+  /** `locked` 的短文案（已翻译，行尾可见）。 */
+  lockedLabel?: string
+  /** `locked` 的完整说明（已翻译，进 `title` 与展开区）。 */
+  lockedHint?: string
   /**
    * 来源分组的稳定 key（服务端算好；注册根绝对路径，或 runtime skill 的哨兵值）。
    *
@@ -180,6 +194,23 @@ export function CloseIcon(): ReactNode {
 }
 
 /**
+ * 挂锁图标（`locked` 行尾标注用）。
+ *
+ * **为什么这里必须有图形而不只是文字**：这一行与「本面板把它关了」的行在收起态
+ * 只差一个字形，用户扫一眼分不出「我不能开」和「我关的」。锁形是唯一无需阅读就成立的
+ * 区分，缺了它这条标注就退化成第二段小字（用户原话要的是「锁形图标」）。
+ * 图形与文字并存，不用图标单独承担语义：读屏与色弱用户仍有完整文案。
+ */
+function LockIcon(): ReactNode {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+      <rect x="3.5" y="7" width="9" height="6.5" rx="1.3" stroke="currentColor" strokeWidth="1.5" />
+      <path d="M5.6 7V5.1a2.4 2.4 0 0 1 4.8 0V7" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+/**
  * 四叶草（**空心线描**）—— 本插件的标识图标，**两个入口共用同一个**：
  * 侧栏 `sidebar.panellist` 的图标位与输入框右侧的工作区 chip。
  *
@@ -247,7 +278,9 @@ export function CloverIcon(props: { size?: number }): ReactNode {
 function CapabilityCard(props: CapabilityListProps & { row: CapabilityRow; testId?: string }): ReactNode {
   const { row, testId } = props
   const [open, setOpen] = useState(false)
-  const readonly = row.readonly === true
+  // `locked` 也算只读：类型上两者同真，但把判定写成「或」让新增构造点漏传 `readonly`
+  // 时退化成「有锁不能点」而不是「有锁却能点」。
+  const readonly = row.readonly === true || row.locked === true
   const stateText = row.enabled ? props.enabledLabel : props.disabledLabel
 
   return (
@@ -283,12 +316,23 @@ function CapabilityCard(props: CapabilityListProps & { row: CapabilityRow; testI
             状态本身仍由开关位置与 `stateText` 表达。这也照顾色弱用户：不必分辨红绿，
             读一眼文字「与全局不同」即可。
           */}
+          {row.locked === true ? (
+            <span className={styles.locked} data-testid="row-locked" title={row.lockedHint}>
+              <LockIcon />
+              <span className={styles.lockedText}>{row.lockedLabel}</span>
+            </span>
+          ) : null}
           {row.overridden === true ? (
             <span className={styles.overridden} data-testid="ws-overridden" title={props.overriddenLabel}>
               <Tag tone="danger">{props.overriddenLabel}</Tag>
             </span>
           ) : null}
-          <Tag tone={row.enabled ? 'success' : 'neutral'}>{stateText}</Tag>
+          {/*
+            锁行的状态 tag 不渲染：灰卡 + 锁形标注已经说了「关、而且不是我关的」，
+            再叠一个与用户亲手关掉的行**长得一模一样**的「已禁用」，反而把「谁关的」
+            这条唯一有用的信息稀释成两段同义文字。展开区的「状态」明细仍然给状态。
+          */}
+          {row.locked === true ? null : <Tag tone={row.enabled ? 'success' : 'neutral'}>{stateText}</Tag>}
           <button
             type="button"
             className={styles.expandButton}
@@ -309,6 +353,17 @@ function CapabilityCard(props: CapabilityListProps & { row: CapabilityRow; testI
             <span className={styles.detailKey}>{props.detailStateKey}</span>
             <span className={styles.detailValue}>{stateText}</span>
           </div>
+          {/*
+            只读原因在展开区再说一遍：收起态的标注很短，完整解释只挂在 `title` 上，
+            而 `title` 需要悬停——触屏设备没有悬停。展开区是那些设备唯一能读到理由的地方，
+            也是 `lockedHint` 文档注释里承诺的第二个落点。
+          */}
+          {row.locked === true && row.lockedHint !== undefined ? (
+            <div className={styles.detailRow}>
+              <span className={styles.detailKey}>{row.lockedLabel}</span>
+              <span className={styles.detailValue}>{row.lockedHint}</span>
+            </div>
+          ) : null}
           {/*
             工具名单：只在**有工具**时渲染。空数组与 `undefined` 同样整段不渲染 ——
             loader-only server 的 `0 tools` 已在收起态说明，展开后不该出现空标题。
@@ -396,8 +451,11 @@ function groupsEnabled(rows: readonly CapabilityRow[]): boolean {
  * 两个数都取自**同一批可见行**（搜索过滤之后），所以搜索时两个数一起变小 ——
  * 不会出现「4/34」而屏幕上只剩 3 张卡片。
  *
- * 只读行（MCP 的未加载 / 不可限制项）照样计入总量与启用数：它们也是列表里实实在在
- * 占了一格的东西，从总量里扣掉会让「这一组有几个」对不上眼前的卡片数。
+ * 只读行照样计入总量：它们也是列表里实实在在占了一格的东西，从总量里扣掉会让
+ * 「这一组有几个」对不上眼前的卡片数。**但分子不同**：MCP 的只读行（未加载 /
+ * 不可限制）状态仍是它真实的状态，`enabled` 照旧参与分子；上游禁用模型调用的
+ * Skill 行则被强制 `enabled: false`（`panel-model.ts` 的 `locked` 分支），
+ * 只进分母 —— 它的「开」不是本面板能给的，计进分子会让数字宣称一件做不到的事。
  */
 function countText(rows: readonly CapabilityRow[]): string {
   return `${rows.filter((row) => row.enabled).length}/${rows.length}`

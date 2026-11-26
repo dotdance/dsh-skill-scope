@@ -21,12 +21,21 @@ export type Translate = (key: string, params?: Record<string, string>) => string
  */
 export type UseSessionLike = (selector: (state: { blank: boolean }) => boolean) => boolean
 
-/** 服务端返回的一行 skill（宿主 `GroupedSkillRow`）。 */
+/** 服务端返回的一行 skill（`src/routes/handlers.ts` 的 `GroupedSkillRow`）。 */
 export interface SkillRowValue {
   name: string
   description: string
   source: string
   modelInvocable: boolean
+  /**
+   * **上游真相**：这个 skill 自己（frontmatter 的 `disable-model-invocation: true`）
+   * 是否声明了「模型不可调用」。与 `modelInvocable`（当前生效值）分开：
+   * 后者会被本插件的遮蔽写成 `false`，前者不会。
+   *
+   * 旧版服务端不给这个字段 → `undefined`，客户端按「不知道」处理（不置只读）：
+   * 缺字段时把行判成只读，会让每个旧服务端配新客户端的环境里整张表都点不动。
+   */
+  upstreamModelInvocable?: boolean
   /**
    * 来源分组的稳定 key 与显示名，**由服务端算好**（见 `src/routes/handlers.ts` 的
    * `GroupedSkillRow`）。前端不重算：路径归一化与插件名提取只该有一份实现。

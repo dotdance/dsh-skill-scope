@@ -395,6 +395,40 @@
   align-items: center;
 }
 
+/*
+ * 上游禁用模型调用的行尾标注。**刻意不用 danger 色**：这不是错误，也不是本工程的
+ * 改动，只是一个用户改不了的事实（红色留给「与全局不同」）。
+ * `nowrap` 与 `overridden` 同理 —— 尾巴不允许换行，见 `.cardTail` 的注释。
+ */
+.locked {
+  display: inline-flex;
+  align-items: center;
+  /* 锁形与文字之间只给一口呼吸，别让标注比状态 Tag 还占宽（尾巴不允许换行）。 */
+  gap: 3px;
+  white-space: nowrap;
+  /* 尾巴被压时允许这条标注先缩：`min-width: 0` 让它参与压缩而非硬顶。 */
+  min-width: 0;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, currentColor);
+  cursor: help;
+}
+
+/* 图标跟随文字色，且不参与压缩：0 宽度会让锁形糊成一团。 */
+.locked svg {
+  flex: none;
+}
+
+/*
+ * 文字单独包一层才能省略：`text-overflow` 对 flex 容器里的裸文本不生效。
+ * 宁可显示「skill 内已…」也不要整条被裁成半截字。
+ */
+.lockedText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 只读卡不渲染开关；整体前景降一档但保持 AA。 */
 .cardDisabled .cardName {
   color: var(--dsw-alias-label-secondary, currentColor);
@@ -416,8 +450,9 @@
    * `flex-shrink` 取大于 1 的值，让尾巴比名字**优先**被压：
    * 原因是可读性排序——名字是这一行的主标识，状态 Tag 只是补充说明。
    *
-   * 注：尾巴里只有状态 Tag 与展开箭头，不含「只读原因」文案（`Readonly` 语义
-   * 由「没有开关」承载），但上面的压缩取舍仍成立。
+   * 注：尾巴里除了状态 Tag 与展开箭头，还可能有上游禁用的标注（锁形 + 短文案，
+   * 见 `.locked`）。它同样不换行，所以上面的压缩取舍照旧成立 —— 也因此 `.locked`
+   * 的文字必须能自己省略（`.lockedText`），否则长 skill 名下先被压扁的就是这条标注。
    */
   min-width: 0;
   flex-shrink: 3;

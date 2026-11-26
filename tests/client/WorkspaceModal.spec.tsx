@@ -727,6 +727,61 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
     expect(within(card).queryByText('只读')).toBeNull()
   })
 
+  it('locks an upstream-disabled skill: no switch, labelled, no override mark, counted as off', async () => {
+    /*
+     * 上游 SKILL.md 写了 `disable-model-invocation: true` 的 skill。
+     * 本插件的开关只做减法，点了也打不开它，所以**不渲染开关**；但必须标出原因
+     * （`row-locked`：锁形图标 + 短文案，完整理由进 `title` 与展开区），
+     * 否则用户看到的只是一张莫名点不动的灰卡。
+     * 这一行同时**计进分母、不计进分子**（段头 1/2 与两张卡片一致），
+     * 并且不挂「与全局不同」——它的状态不是本工程造成的。
+     */
+    const value = {
+      ...workspaceValue,
+      inventory: {
+        ...workspaceValue.inventory,
+        // md-word-count 上游已禁用（当前值也必然是 false）；academic-verify 正常。
+        skills: [
+          { ...workspaceValue.inventory.skills[0]!, modelInvocable: false, upstreamModelInvocable: false },
+          workspaceValue.inventory.skills[1]!,
+        ],
+      },
+    }
+    fetchMock.mockResolvedValueOnce(jsonOk({ ok: true, value }))
+    render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
+
+    const row = await screen.findByTestId('ws-skill-md-word-count')
+    expect(within(row).queryByRole('switch')).toBeNull()
+    expect(within(row).getByTestId('row-locked').textContent).toBe('skill 内已禁用')
+    expect(within(row).getByTestId('row-locked').getAttribute('title')).toContain('disable-model-invocation')
+    /*
+     * 图形与文字并存：锁形图标是「我改不了」与「我关的」这两类灰卡唯一的非阅读区分，
+     * 缺了它这条标注就只是第二段小字（用户原话要的就是锁形）。
+     */
+    expect(within(row).getByTestId('row-locked').querySelector('svg')).not.toBeNull()
+    /*
+     * 关闭态与计数：灰卡 + 锁形标注，**不再**叠一个「已禁用」tag。
+     * 那个 tag 与用户亲手关掉的行长得一模一样，会把「谁关的」稀释掉；
+     * 状态仍由灰态、锁形标注与展开区的「状态」明细表达。计 1/2（可见两行，只有 academic-verify 算启用）。
+     */
+    expect(within(row).queryByText('已禁用')).toBeNull()
+    expect(screen.getByTestId('ws-skill-count').textContent).toBe('1/2 项')
+    // 上游禁用不是本工程的差异，不标红（`workspace` 里那笔残留 false 也不该被当成本工程的关）。
+    expect(within(row).queryByTestId('ws-overridden')).toBeNull()
+    // 邻行不受影响，仍然是可切换的正常行。
+    const normal = screen.getByTestId('ws-skill-academic-verify')
+    expect(within(normal).getByRole('switch', { name: 'academic-verify' })).toBeTruthy()
+    expect(within(normal).queryByTestId('row-locked')).toBeNull()
+    /*
+     * 完整理由必须能在**展开区**读到，不能只挂 `title`：`title` 需要悬停，
+     * 触屏设备没有悬停，那些设备上这行就变成「点不动也没有解释」。
+     * 这一步放在最后：展开后「已禁用」会出现在「状态」明细里，
+     * 先跑收起态的精确断言（此时它必须**不存在**），再展开。
+     */
+    await userEvent.click(within(row).getByRole('button', { name: /展开/ }))
+    expect(within(row).getByText('disable-model-invocation: true', { exact: false })).toBeTruthy()
+  })
+
   it('renders the switch as a two-layer track and thumb', async () => {
     /*
      * 回归守卫：开关改成「外层透明 button + 内层 track/thumb」两层结构，

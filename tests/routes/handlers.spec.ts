@@ -67,6 +67,26 @@ function makeDeps(options: {
    * 这条修复在测试里根本无从触发 —— 这正是原缺陷躲过测试的原因。
    */
   hiddenIn?: string[]
+  /**
+   * 只存在于 **agent 作用域**快照里的行（全局快照没有它们）。
+   *
+   * 现实对应：Agent 启动时自注册的 `browser-skill` 这类 runtime skill。
+   * 它们与 `skills` 的区别是「全局层没有这一行」，于是行组装不能拿全局行去判上游真相，
+   * 必须排除本插件的遮蔽集（`upstreamModelInvocableOf` 的第二条分支）。
+   */
+  agentOnly?: Array<{ name: string; modelInvocable?: boolean }>
+  /**
+   * 快照完整性。宿主侧 `skills.snapshot` 在某个 provider 报错时返回 `complete: false`
+   * （`src/inventory/skills.ts:48-54`），保存路径必须按「未知」处理而不是按「空清单」。
+   */
+  complete?: boolean
+  /**
+   * 让 `skills.snapshot` 的前 N 次调用抛错（模拟 provider 抖动一次）。
+   *
+   * 用「次数」而不是布尔：清单若**持续**失联，读路由本身也会失败（既有行为，与本次改动无关），
+   * 那样就算保存成功，响应也只能是 `internal`，测不到「保存不被拖累」这一点。
+   */
+  snapshotFails?: number
 } = {}) {
   const { fs, files } = makeFs()
   const warnings: string[] = []
@@ -117,6 +137,13 @@ function makeDeps(options: {
     ...(row.path === undefined ? {} : { path: row.path }),
     ...(row.modelInvocable === undefined ? {} : { invocation: { modelInvocable: row.modelInvocable } }),
   }))
+  const scopedOnly = (options.agentOnly ?? []).map((row) => ({
+    name: row.name,
+    description: '',
+    source: 'runtime',
+    provider: 'runtime',
+    ...(row.modelInvocable === undefined ? {} : { invocation: { modelInvocable: row.modelInvocable } }),
+  }))
   const tools = (options.tools ?? []).map((name) => ({ name }))
   // `hiddenIn` 里的名字在 **agent 作用域**的快照里表现为「已遮蔽」。全局快照仍列全部 ——
   // 复现宿主里「关闭即遮蔽」导致的两层清单差异（`readGlobalSkills` 与 `readAgentSkills` 的分野）。
@@ -126,21 +153,27 @@ function makeDeps(options: {
   // 同名副本会**覆盖**元数据却不会让名字消失（`dsh-skill` 的 `collect()`）。
   // 早期替身让它「从清单消失」，那会掩盖按 `modelInvocable` 判读的逻辑错误。
   const hidden = new Set(options.hiddenIn ?? [])
+  // 剩余的「抛错次数」：初值为选项给的次数，逐次递减到负数后恢复正常。
+  let snapshotFails = (options.snapshotFails ?? 0)
   const deps: RouteDeps = {
     store,
     states,
     skills: {
-      snapshot: async (snapshotOptions: { scope?: unknown } = {}) => ({
-        skills:
-          snapshotOptions.scope === undefined
-            ? skills
-            : skills.map((row) =>
-                hidden.has(row.name)
-                  ? { ...row, invocation: { ...(row.invocation ?? {}), modelInvocable: false } }
-                  : row,
-              ),
-        complete: true,
-      }),
+      snapshot: async (snapshotOptions: { scope?: unknown } = {}) => {
+        snapshotFails -= 1
+        if (snapshotFails >= 0) throw new Error('snapshot exploded')
+        return {
+          skills:
+            snapshotOptions.scope === undefined
+              ? skills
+              : [...skills, ...scopedOnly].map((row) =>
+                  hidden.has(row.name)
+                    ? { ...row, invocation: { ...(row.invocation ?? {}), modelInvocable: false } }
+                    : row,
+                ),
+          complete: options.complete ?? true,
+        }
+      },
     },
     tools: {
       schemas: () => tools,
@@ -670,7 +703,8 @@ describe('registerRoutes', () => {
    * 这一项就被自己创建的过滤器吃掉**，从面板上消失且再也打不开
    * （实测 `/home/user/proj/chat`：黑名单 56 项，面板只剩 2 项）。
    *
-   * 现在两条路由都只做「全局未关闭 ∩（可见 ∪ 本工作区已关闭）」，不看 `modelInvocable`。
+   * 现在两条路由都列**全量**（三态）：`modelInvocable` 只决定行上是否只读、是否带标注
+   * （不变量 28），不参与入选。这段历史留下的只是「别按 `modelInvocable` 过滤」这条回归意图。
    */
   describe('workspace inventory does not filter on modelInvocable', () => {
     it('lists a non-invocable skill in the workspace inventory too', async () => {
@@ -693,7 +727,8 @@ describe('registerRoutes', () => {
     })
 
     /**
-     * **两层规则不同一**（用户明确要求）：全局层列宿主全部 Skill，工作区层才收窄。
+     * **别按 `modelInvocable` 过滤**（用户明确要求）。历史上的「两层规则不同一」已在三态
+     * 落地后统一为「两层都列全量」，这条用例保留的是「全局层不能隐藏非可调用项」的回归意图。
      *
      * 理由：全局层是**决定开关的地方**。若在全局层隐藏 `modelInvocable === false` 的条目，
      * 用户就再也找不到入口把它们重新打开（实测有 80 项因此失去入口）。
@@ -775,8 +810,9 @@ describe('registerRoutes', () => {
    *    `modelInvocable:false` 的副本）——被关闭的项在活清单里**本来就不存在**。
    * 2. 二次误伤：在被遮蔽项已经缺席的情况下，又套一层 `invocableOnly` 过滤。
    *
-   * 修复口径：输出 = **全局未关闭** ∩（**Agent 可见** ∪ **本工作区已关闭**）。
-   * 后半项从**全局清单**取回行数据（描述、来源、分组），因为活清单里已经没有它们了。
+   * 当时的修复口径是「全局未关闭 ∩（Agent 可见 ∪ 本工作区已关闭）」；三态落地后改成
+   * **全局清单 ∪ 会话作用域清单**的全量并集（被遮蔽项本来就在全局清单里，所以「找不回来」
+   * 这个缺陷从根上消失）。这条用例保留的是那个回归意图，不变量 2、28 是当前口径。
    */
   describe('a workspace-closed skill stays visible so the user can reopen it', () => {
     it('restores a workspace-blacklisted skill that has vanished from the agent scope', async () => {
@@ -1183,5 +1219,337 @@ describe('official skills display switch', () => {
     const after = await handleWorkspace({ sessionId: 'session-live' }, deps)
     if (!after.ok) throw new Error('expected ok')
     expect(after.value.inventory.skills.map((row) => row.name)).toEqual(['agent-experience', 'academic-verify'])
+  })
+})
+
+/**
+ * 上游禁用模型调用（`SKILL.md` 的 `disable-model-invocation: true`）。
+ *
+ * 面板要区分两件看起来一样的事：**上游自己禁用**（开关该锁死、要标注）与
+ * **本插件遮蔽**（`modelInvocable` 同样是 false，但那是我们写的 shadow，用户必须还能打开）。
+ * 判错任一边都有具体代价：判错前者的方向是用户点不动一个本该能点的开关；
+ * 判错后者是把用户自己关掉的行标成「skill 内已禁用」，他再也打不开。
+ */
+describe('upstreamModelInvocable（上游禁用模型调用）', () => {
+  let cwd: string
+  beforeEach(async () => {
+    cwd = await makeRealCwd()
+  })
+  afterEach(async () => {
+    await rm(cwd, { recursive: true, force: true })
+  })
+
+  const OFF = { name: 'upstream-off', modelInvocable: false } as const
+  const ON = { name: 'plain' } as const
+
+  it('marks a skill whose own frontmatter disables model invocation (global view)', async () => {
+    const { deps } = makeDeps({ skills: [OFF, ON] })
+    const out = await handleGlobal({}, deps)
+    if (!out.ok) throw new Error('expected ok')
+    const row = (name: string) => out.value.inventory.skills.find((entry) => entry.name === name)
+    expect(row('upstream-off')).toMatchObject({ modelInvocable: false, upstreamModelInvocable: false })
+    expect(row('plain')).toMatchObject({ modelInvocable: true, upstreamModelInvocable: true })
+  })
+
+  it('does not mistake our own shadow for an upstream disable', async () => {
+    // `hiddenIn` 复现宿主语义：遮蔽不删名字，只把 invocation.modelInvocable 置 false。
+    const agent = makeAgent('s1', cwd)
+    const { deps } = makeDeps({ agent, skills: [ON], hiddenIn: ['plain'] })
+    /*
+     * 直接落盘（不走保存路由）：要造的正是「策略已关、shadow 已生效」这个**稳态**。
+     * 走路由会先过一遍剔除逻辑，而第一笔关闭时上游真相还读不出来（见下一个用例）。
+     */
+    await deps.store.saveWorkspace(cwd, { skills: { plain: false }, mcps: {} }, null)
+    const out = await handleWorkspace({ sessionId: 's1' }, deps)
+    if (!out.ok) throw new Error('expected ok')
+    // 行数据取全局行（去重时以全局为准），所以 `modelInvocable` 是上游真值 true；
+    // 关键是 `upstreamModelInvocable` 不能因为「我们遮蔽过」就被判成 false。
+    expect(out.value.inventory.skills.find((row) => row.name === 'plain')).toMatchObject({
+      modelInvocable: true,
+      upstreamModelInvocable: true,
+    })
+  })
+
+  it('reads an agent-scope-only skill honestly in both directions', async () => {
+    const agent = makeAgent('s1', cwd)
+    const { deps } = makeDeps({
+      agent,
+      skills: [ON],
+      // 两个都只在 agent 层出现：一个自己禁用，一个由本插件遮蔽。
+      agentOnly: [{ name: 'browser-skill', modelInvocable: false }, { name: 'demo-skill' }],
+      hiddenIn: ['demo-skill'],
+    })
+    await deps.store.saveWorkspace(cwd, { skills: { 'demo-skill': false }, mcps: {} }, null)
+    const out = await handleWorkspace({ sessionId: 's1' }, deps)
+    if (!out.ok) throw new Error('expected ok')
+    const row = (name: string) => out.value.inventory.skills.find((entry) => entry.name === name)
+    expect(row('browser-skill')).toMatchObject({ modelInvocable: false, upstreamModelInvocable: false })
+    expect(row('demo-skill')).toMatchObject({ modelInvocable: false, upstreamModelInvocable: true })
+  })
+
+  it('assumes the row is allowed when it cannot tell whether the upstream disabled it', async () => {
+    /*
+     * `upstreamModelInvocableOf` 第二条分支的**唯一**守门用例：行只在 agent 层出现
+     * （全局清单里没有它），于是 `fromGlobal` 短路不适用，只能靠「不在我方遮蔽集里」反推。
+     *
+     * 构造：上游允许（fixture 里 `invocation.modelInvocable: true`），但本工作区关掉了它
+     * ⇒ 宿主把同名 shadow 的 `modelInvocable` 置 false（`hiddenIn` 复现该语义）。
+     * 观测值 false 有两种解释（上游禁用 / 我方遮蔽），此时按「允许」处理，
+     * 否则用户亲手关掉的行会被永久锁死、再也点不开。删掉 `|| masked.has(row.name)` 这条会红。
+     */
+    const agent = makeAgent('s1', cwd)
+    const { deps } = makeDeps({
+      agent,
+      skills: [ON],
+      agentOnly: [{ name: 'demo-skill', modelInvocable: true }],
+      hiddenIn: ['demo-skill'],
+    })
+    await deps.store.saveWorkspace(cwd, { skills: { 'demo-skill': false }, mcps: {} }, null)
+    const out = await handleWorkspace({ sessionId: 's1' }, deps)
+    if (!out.ok) throw new Error('expected ok')
+    expect(out.value.inventory.skills.find((row) => row.name === 'demo-skill')).toMatchObject({
+      modelInvocable: false,
+      upstreamModelInvocable: true,
+    })
+  })
+
+  it('does not write a workspace key for a skill the upstream already disables', async () => {
+    const agent = makeAgent('s1', cwd)
+    const { deps, files } = makeDeps({ agent, skills: [OFF, ON] })
+    const out = await handleWorkspaceSave(
+      { sessionId: 's1', workspace: { skills: { 'upstream-off': true, plain: false }, mcps: {} }, revision: null },
+      deps,
+    )
+    if (!out.ok) throw new Error('expected ok')
+    // 键被剔除：写进去也只代表一条永远不生效的偏好。
+    expect(JSON.parse(files.get(workspacePolicyPath(cwd))!)).toEqual({
+      workspace: { skills: { plain: false } },
+    })
+    // 回读视图里也不该出现它 —— 原因在**写侧**：键根本没落盘，不是靠 read 侧忽略。
+    expect(out.value.workspace.skills).not.toHaveProperty('upstream-off')
+  })
+
+  it('keeps the key while the name is still inside our own shadow set', async () => {
+    /*
+     * 遮蔽的第二个来源：**全局黑名单**也在遮蔽它（不是工作区自己落的键）。
+     * 这时 `previous.skills` 里没有这个名字，`Object.hasOwn` 那道守卫帮不上忙 ——
+     * 只有「减掉本插件遮蔽集」这一步能让它不被误判成「上游禁用」而剔掉。
+     * 谁删掉 `maskedSetOf` 那道减法，这条用例就红。
+     */
+    const agent = makeAgent('s1', cwd)
+    const { deps, files } = makeDeps({
+      agent,
+      skills: [ON],
+      agentOnly: [{ name: 'demo-skill' }],
+      hiddenIn: ['demo-skill'],
+    })
+    await deps.store.saveGlobal(
+      { mode: 'blacklist', skills: ['demo-skill'], mcps: [], showOfficialSkills: false },
+      null,
+    )
+    const out = await handleWorkspaceSave(
+      { sessionId: 's1', workspace: { skills: { 'demo-skill': true }, mcps: {} }, revision: null },
+      deps,
+    )
+    if (!out.ok) throw new Error('expected ok')
+    // 保守保留：宁可留一个「上游真相说不清」的键，也不要替用户删掉他刚点的决定。
+    expect(JSON.parse(files.get(workspacePolicyPath(cwd))!).workspace.skills).toHaveProperty(
+      'demo-skill',
+      true,
+    )
+  })
+
+  it('keeps a historical workspace key that the upstream disabled later', async () => {
+    /*
+     * 时序：上游**曾经**允许 → 用户在工程里关掉它（落了一个键）→ 上游后来自己禁用了。
+     * 读侧忽略这个键（行只读、值无意义），但**不许**在下次保存时删掉它：
+     * 删掉等于替用户做决定，也让「上游哪天放开，旧偏好复活一次」这条约定失效。
+     * 剔除只针对**新写入**的键（见上一个用例）。
+     */
+    const agent = makeAgent('s1', cwd)
+    const { deps, files } = makeDeps({ agent, skills: [OFF, ON] })
+    await deps.store.saveWorkspace(cwd, { skills: { 'upstream-off': false }, mcps: {} }, null)
+    const read = await handleWorkspace({ sessionId: 's1' }, deps)
+    if (!read.ok) throw new Error('expected ok')
+    const out = await handleWorkspaceSave(
+      {
+        sessionId: 's1',
+        workspace: { skills: { 'upstream-off': false }, mcps: {} },
+        revision: read.value.revision,
+      },
+      deps,
+    )
+    if (!out.ok) throw new Error('expected ok')
+    expect(JSON.parse(files.get(workspacePolicyPath(cwd))!).workspace.skills).toHaveProperty(
+      'upstream-off',
+      false,
+    )
+  })
+
+  it('drops an upstream-disabled name from the global blacklist', async () => {
+    const { deps, files } = makeDeps({ skills: [OFF, ON] })
+    const out = await handleGlobalSave(
+      { mode: 'blacklist', skills: ['upstream-off', 'plain'], mcps: [], revision: null },
+      deps,
+    )
+    if (!out.ok) throw new Error('expected ok')
+    expect(out.value.policy.skills).toEqual(['plain'])
+    expect(JSON.parse(files.get(globalPolicyPath())!).skills).toEqual(['plain'])
+  })
+
+  it('keeps a workspace key when its snapshot is incomplete', async () => {
+    // 与全局同口径（`docs/design.md:261`）：两侧都不能拿残缺快照当「上游全部允许」。
+    // 本 describe 没有共享的临时目录钩子，这里自带 try/finally 清理。
+    const cwd = await makeRealCwd()
+    try {
+      const agent = makeAgent('s1', cwd)
+      const { deps, files, warnings } = makeDeps({ agent, skills: [OFF], complete: false })
+      /*
+       * 全局先把这个名字关掉，工作区那条 `true` 才是**有意义**的（否则
+       * `serializeWorkspacePolicy` 会按 `filterAgainstGlobal` 把它当冗余删掉，
+       * 与本节无关）。真实场景里也常这样：用户早先关过它，之后上游才改成自禁用。
+       */
+      await deps.store.saveGlobal(
+        { mode: 'blacklist', skills: [OFF.name], mcps: [], showOfficialSkills: false },
+        null,
+      )
+      const out = await handleWorkspaceSave(
+        { sessionId: 's1', workspace: { skills: { 'upstream-off': true }, mcps: {} }, revision: null },
+        deps,
+      )
+      expect(out).toMatchObject({ ok: true })
+      expect(JSON.parse(files.get(workspacePolicyPath(cwd))!).workspace.skills).toEqual({
+        'upstream-off': true,
+      })
+      expect(warnings.some((line) => line.includes('清单快照不完整'))).toBe(true)
+    } finally {
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps the key when the inventory snapshot is incomplete', async () => {
+    /*
+     * `docs/design.md:261`：不完整观察按「未知」处理，不按「空清单」。
+     * 这里若把残缺快照当空集，`upstream-off` 会被当成「上游没禁用」而写进黑名单 ——
+     * 保存照样成功，但落盘的是错误结论。宁可少剔一条，也不要写错一条。
+     */
+    const { deps, files, warnings } = makeDeps({ skills: [OFF, ON], complete: false })
+    const out = await handleGlobalSave(
+      { mode: 'blacklist', skills: ['upstream-off', 'plain'], mcps: [], revision: null },
+      deps,
+    )
+    if (!out.ok) throw new Error('expected ok')
+    // 落盘时名字被规范化排序，这里只关心「两个键都在」。
+    expect(JSON.parse(files.get(globalPolicyPath())!).skills).toEqual(['plain', 'upstream-off'])
+    expect(warnings.some((line) => line.includes('清单快照不完整'))).toBe(true)
+  })
+
+  it('still saves when the inventory read throws twice', async () => {
+    // 清单读取只是保存时顺带做的卫生工作：让用户因为 provider 抖动而存不下开关，是把附属品变成前置条件。
+    // 连续两次失败（`snapshotFails: 2`，一次重试也救不回来）才降级为「不剔键」。
+    const { deps, files, warnings } = makeDeps({ skills: [OFF, ON], snapshotFails: 2 })
+    const out = await handleGlobalSave(
+      { mode: 'blacklist', skills: ['plain'], mcps: [], revision: null },
+      deps,
+    )
+    if (!out.ok) throw new Error('expected ok')
+    expect(JSON.parse(files.get(globalPolicyPath())!).skills).toEqual(['plain'])
+    expect(warnings.some((line) => line.includes('读取清单失败'))).toBe(true)
+  })
+
+  it('strips the new key when the inventory read only failed once', async () => {
+    /*
+     * 重试这条路径为什么要存在：降级会把新键落盘，而下一次成功保存会因为「键已存在」
+     * 把它当**历史键**永久保留 —— 一次抖动 = 一条永不消失的死偏好，上游放开后还会复活。
+     * 所以单次失败不该降级：重试拿到完整清单，照常剔除，也不该留下 warning。
+     * 去掉重试后这条用例会红（键留盘 + 有 warning）。
+     */
+    const { deps, files, warnings } = makeDeps({ skills: [OFF, ON], snapshotFails: 1 })
+    const out = await handleGlobalSave(
+      { mode: 'blacklist', skills: ['upstream-off'], mcps: [], revision: null },
+      deps,
+    )
+    if (!out.ok) throw new Error('expected ok')
+    expect(JSON.parse(files.get(globalPolicyPath())!).skills).toEqual([])
+    expect(warnings).toEqual([])
+  })
+
+  it('strips an official skill on the workspace side too, even while official skills are hidden', async () => {
+    // 与全局侧同口径：剔除用的清单必须**全量**，否则官方 skill 的死偏好在工作区侧留下来。
+    const cwd = await makeRealCwd()
+    try {
+      const agent = makeAgent('s1', cwd)
+      const hiddenOfficial = {
+        name: 'official-off',
+        modelInvocable: false,
+        path: '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh-official/SKILL.md',
+      }
+      const { deps, files } = makeDeps({ agent, skills: [hiddenOfficial, ON] })
+      // 全局先关掉它，工作区那条 `true` 才不是序列化眼里的冗余键。
+      await deps.store.saveGlobal(
+        { mode: 'blacklist', skills: ['official-off'], mcps: [], showOfficialSkills: false },
+        null,
+      )
+      const out = await handleWorkspaceSave(
+        { sessionId: 's1', workspace: { skills: { 'official-off': true }, mcps: {} }, revision: null },
+        deps,
+      )
+      if (!out.ok) throw new Error('expected ok')
+      // 空表在序列化时整段省略，所以断言「没有这个键」而不是「等于空对象」。
+      expect(JSON.parse(files.get(workspacePolicyPath(cwd))!).workspace.skills ?? {}).toEqual({})
+    } finally {
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('reports the upstream truth on a blacklisted global row', async () => {
+    /*
+     * 这条钉的**不是**遮蔽分支（全局视图没有 agent，`masked` 恒空），而是：
+     * 用户把一条上游已禁用的名字写进全局黑名单后，行仍在清单里、且两个字段都如实为 false。
+     * 「遮蔽分支」由 `assumes the row is allowed when it cannot tell …` 守。
+     */
+    const { deps } = makeDeps({ skills: [OFF] })
+    await deps.store.saveGlobal(
+      { mode: 'blacklist', skills: [OFF.name], mcps: [], showOfficialSkills: false },
+      null,
+    )
+    const out = await handleGlobal({}, deps)
+    if (!out.ok) throw new Error('expected ok')
+    const row = out.value.inventory.skills.find((entry) => entry.name === OFF.name)
+    expect(row).toMatchObject({ modelInvocable: false, upstreamModelInvocable: false })
+  })
+
+  it('strips an official skill that the upstream disabled, even while official skills are hidden', async () => {
+    /*
+     * 剔除时必须读**全量**清单（`showOfficialSkills: true`）：官方 skill 被上游禁用时
+     * 同样会变成一条死偏好，哪怕面板当前根本不列它。改成 `false` 后这条用例会红
+     * （行被过滤 → 禁用集为空 → 键留盘）。
+     */
+    const hiddenOfficial = {
+      name: 'official-off',
+      modelInvocable: false,
+      path: '/opt/homebrew/lib/node_modules/@deepseek-ai/dsh-official/SKILL.md',
+    }
+    const { deps, files } = makeDeps({ skills: [hiddenOfficial, ON] })
+    const out = await handleGlobalSave(
+      { mode: 'blacklist', skills: ['official-off'], mcps: [], showOfficialSkills: false, revision: null },
+      deps,
+    )
+    if (!out.ok) throw new Error('expected ok')
+    expect(JSON.parse(files.get(globalPolicyPath())!).skills).toEqual([])
+  })
+
+  it('keeps a historical global blacklist entry that the upstream disabled later', async () => {
+    // 与工作区同口径：老条目留在文件里（读侧容忍），保存只拒绝新增。
+    const { deps, files } = makeDeps({ skills: [OFF, ON] })
+    await deps.store.saveGlobal({ mode: 'blacklist', skills: ['upstream-off'], mcps: [], showOfficialSkills: false }, null)
+    const read = await handleGlobal({}, deps)
+    if (!read.ok) throw new Error('expected ok')
+    const out = await handleGlobalSave(
+      { mode: 'blacklist', skills: ['upstream-off'], mcps: [], revision: read.value.revision },
+      deps,
+    )
+    if (!out.ok) throw new Error('expected ok')
+    expect(JSON.parse(files.get(globalPolicyPath())!).skills).toEqual(['upstream-off'])
   })
 })

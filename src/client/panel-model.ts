@@ -73,21 +73,41 @@ export function toSkillRows(
   t: Translate,
   isOverridden: OverrideLookup = () => false,
 ): CapabilityRow[] {
-  return skills.map((skill) => ({
-    name: skill.name,
-    description: skill.description,
-    source: skill.source,
-    enabled: isOpen(skill.name),
-    ...(isOverridden(skill.name) ? { overridden: true } : {}),
-    // 不变量 22：Skill 行按 `modelInvocable` 区分，但**仍然可切换** ——
-    // 不可调用只是标出来，不是只读（可调用性是宿主的事实，不是本面板的权限）。
-    // `modelInvocable` 因此只影响展示，不参与「是否只读」的判定。
-    ...(skill.group === undefined ? {} : { group: skill.group }),
-    ...(skill.groupLabel === undefined ? {} : { groupLabel: skill.groupLabel }),
-    ...(skill.sourceLabel === undefined || skill.sourceLabel === null
-      ? {}
-      : { origin: skill.sourceLabel }),
-  }))
+  return skills.map((skill) => {
+    /*
+     * 上游自己禁用了模型调用的行（`SKILL.md` 里的 `disable-model-invocation: true`）：
+     * 本插件的开关只做减法，**无法**把它打开，所以这一行渲染成「关闭 + 置灰只读 + 标注」，
+     * 而不是一个点了没反应的开关。
+     *
+     * 判定用的是 `upstreamModelInvocable`，不是 `modelInvocable`：后者在「本插件遮蔽」
+     * 时同样是 `false`，拿它判会把用户自己关掉的行误标成上游禁用（面板顺手把开关锁死，
+     * 用户再也打不开）。两者的区别见 `src/routes/handlers.ts` 的 `GroupedSkillRow.upstreamModelInvocable`。
+     * 旧服务端不给这个字段（`undefined`）时按「不知道」处理，行保持可切换。
+     */
+    const locked = skill.upstreamModelInvocable === false
+    return {
+      name: skill.name,
+      description: skill.description,
+      source: skill.source,
+      /*
+       * 上游禁用的行**一律显示为关闭**，即使策略上它是「开」的：模型本来就调不到它，
+       * 显示成开是假的。它同时计进分母、不计进分子（`countText` 按 `enabled` 数），
+       * 因此「已启用 N/M」与眼前的卡片数不会互相矛盾。
+       */
+      enabled: locked ? false : isOpen(skill.name),
+      ...(locked
+        ? { readonly: true, locked: true, lockedLabel: t('state.locked'), lockedHint: t('state.lockedHint') }
+        : {}),
+      // 上游禁用的行不挂「与全局不同」：本工程对它没有任何主张（开关都不可用），
+      // 挂上去会让用户以为差异是本工程造成的。
+      ...(!locked && isOverridden(skill.name) ? { overridden: true } : {}),
+      ...(skill.group === undefined ? {} : { group: skill.group }),
+      ...(skill.groupLabel === undefined ? {} : { groupLabel: skill.groupLabel }),
+      ...(skill.sourceLabel === undefined || skill.sourceLabel === null
+        ? {}
+        : { origin: skill.sourceLabel }),
+    }
+  })
 }
 
 /**

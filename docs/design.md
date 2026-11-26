@@ -1,7 +1,7 @@
 # dsh-skill-scope 设计文档
 
-- 文档版本：v2.3
-- 日期：2026-10-12（v2.3 修订于 2026-11-22）
+- 文档版本：v2.4
+- 日期：2026-10-12（v2.3 修订于 2026-11-22，v2.4 修订于 2026-11-25）
 - 基准：DSH `0.2.2-rc.5`（`@deepseek-ai/cordis` `4.0.6-alpha.1`）；声明兼容范围以 `package.json` 为准（当前为 `>=0.2.2-rc.1 <0.4.0-0`）。
 - 目标仓库：本仓库（相对路径 `.`）
 - 状态：设计方向已与用户确认；本文件是实施计划的输入。实现已完成，当前代码以本文件的机制与不变量为准。
@@ -256,9 +256,10 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 - `agent.ctx.get('skills').snapshot({ cwd, scope: agent })` 得到该 Agent 在 `cwd` 下的合并视图（global 层 + preset 层 + agent 层的最近层胜出结果）。
 - **`scope: agent` 不可省略**：`snapshot()` 的可见层**只由显式的 `options.scope` 决定**——`collectFresh` 用 `[global, ...chainLayers(options.scope)]` 拼层（`dsh-skill/lib/index.js:299`），而 `chainLayers(undefined)` 是空链，只剩 global 层（`dsh-scope/lib/index.js:162-169`，`:173` 的注释写作「undefined for the global view」）。`SkillRegistry` 只在**注册**时用 `scopeOf(this.ctx)` 落层（`dsh-skill/lib/index.js:193-215`，全文件仅此一处 `scopeOf`），**读取不会从 `this.ctx` 兜底**。因此「从 `agent.ctx` 上取到服务」这件事本身不构成读取作用域，必须显式传 `scope`。
 - **必须经 `agent.ctx.get(...)` 取服务，不能用插件自己的 `ctx.get(...)`**：`ctx.get()` 返回**绑定到调用方 Context** 的服务面（`dsh-agent/lib/types/index.d.ts:291-294`：「calling through `agent.ctx` scopes EFFECTS」），而 `register()` / `restrict()` 都要检查自身调用上下文（`restrict` 对非作用域上下文直接抛 `tools.restrict() requires a scoped context (agent.ctx)`，`dsh-tools/lib/index.js:2895`），所以在 Host 上下文里调用的 restriction 会变成「屏蔽所有 Agent」而被拒绝。
-- 面板只呈现 `invocation.modelInvocable === true` 的条目（`SkillSummary.invocation` 是必填字段，见 12 节；过滤用官方谓词 `isModelInvocable`，`dsh-skill/lib/index.js:104`）。
+- **清单不按 `modelInvocable` 过滤**：面板呈现三态全量（开 / 关 / 上游禁用），因为「关掉一个 Skill」的手段就是把它遮蔽成 `modelInvocable: false`，用这个字段筛清单等于拿「关闭的结果」当「关闭的依据」（13.7 一 记录过这个缺陷，实测 2 → 16 条）。`SkillSummary.invocation` 是必填字段（见 12 节），官方谓词 `isModelInvocable`（`dsh-skill/lib/index.js:104`）只用于判断「模型此刻能不能调用它」，不用于筛清单。
+- **区分「当前值」与「上游真相」**：`modelInvocable: false` 有两种来源 —— 上游 frontmatter 自己写了 `disable-model-invocation: true`，或本插件遮蔽。前者无法被打开（本插件只做减法），所以这类行在面板上**只读 + 标注**，不提供开关。判定不能只看 `modelInvocable`，否则会把用户自己关掉的行误判成上游禁用而锁死；工作区路由因此额外返回 `upstreamModelInvocable`，算法见不变量 28。
 - **读取清单前先检查完整性**：`snapshot().complete !== true` 时不改变当前生效状态、记录警告，并按「未知」而不是按「空清单」处理。官方 doc 明确这不完整观察**不会被缓存**，消费者应「保留 last-good 状态并在下一个请求边界重试」（`api-catalog.js` 服务 `skills.snapshot` 的描述）。
-- 再减去全局策略已关闭的名称，才是工作区层真正可操作、也是真正生效的集合。
+- 全局策略已关闭的名称**照样列出**（显示为关、可直接打开），不从清单里减掉：清单回答「有哪些东西」，策略回答「哪些开着」，两者分开（不变量 2、21）。
 
 因此工作区层清单**天然覆盖**了 preset 层技能（preset 自带 `customSkillDirs`、preset 作用域 provider 注册）——该限制在本设计里被并进「工作区层视图」而消失。
 
@@ -274,11 +275,11 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 **只有第 1 类里真实存在的工具名可以进 `restrict({ deny })`**：`restrict` 用 `view(scope).restrictableNames` 校验名字，不在其中直接抛 `names unknown global tool(s) …`（`dsh-tools/lib/index.js:2893-2907`）。因此：
 
 - 调 `restrict` 前，deny 集必须先与 `restrictableNames` 取交集；等价做法是把 server 名展开成它当前真实的工具名。后者成本低、无需私有成员，但**列不出没有工具的 server**，本设计用第 2 类来源补上这个盲区。两件事都要做：第 2 类来源负责「让用户看见」，交集负责「让 `restrict` 不抛错」。
-- loader-only server 只能**只读展示**，标注「未加载、不可在此关闭」，不提供开关。
+- loader-only server 只能**只读展示**，不提供开关。**不渲染原因文案**：`toMcpRows` 只设 `readonly: true`，`readonlyReason` 从未实现（与 7.1 同口径）。
 
 **两层清单不一定相同**：`schemas()` 的可见面由作用域决定，与 Skill 同理。全局层用插件自身的全局视图（`schemas()`，不含任何 Agent 作用域）；工作区层用 `agent.ctx.get('tools').schemas(agent)`，它包含 preset / agent 作用域注册的 MCP。0.2.1 **支持**作用域内 MCP：`dsh-mcp-client` 的 `activeServerNames` 注释（`:769-773`）说明 server 名预留是**按注册作用域隔离**的（「Agent-scoped MCP servers may reuse a namespace in another Agent」）；**但「作用域内 MCP」不等于「Agent 层注册」** —— 一个易犯的错误举例是：本机 `dsh-plugin-codegraph-project` 的 MCP 工具**注册在根 ctx（GLOBAL 层）**，因此**可以**被 `restrict` 收窄（见 10 节）。它的 per-session 行为不是靠分层注册，而是靠「按工具名引用计数的**一份**全局注册」加「按 `agent.id` 路由 + **一个根 guard**」（`lib/agent-tools.js:233`、`:248`、`:299`、`:383`）。
 
-因此工作区层清单里会出现三类行，UI 必须区分：**可关闭**（继承面：global / preset / 祖先作用域注册）、**只读-未加载**（loader 行配置了但没产出工具）、**只读-本会话自有**（直接注册在 Agent 自带的那一层，`restrict` 从定义上就管不到，见 5.2）。
+因此工作区层清单里会出现三类行，UI 必须区分：**可关闭**（继承面：global / preset / 祖先作用域注册）、**只读-未加载**（loader 行配置了但没产出工具；行上无开关、也无标注）、**只读-本会话自有**（直接注册在 Agent 自带的那一层，`restrict` 从定义上就管不到，见 5.2）。
 第三类**有真实实例**：凡是把工具注册进 `agentCtx` 的路径都落在这一层，本机至少两处 ——
 ①ACP 客户端的每会话 MCP 挂载：`dsh-acp/lib/index.js:216 mountAcpMcpServers(agentCtx, servers, sessionCwd)`，
 其文档 `:212` 原文是「unpublished Agent scope that owns the MCP clients and tools」，
@@ -298,7 +299,7 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 | MCP（preset / agent 作用域注册） | 只在工作区层出现 | 归属工作区层；全局层不跨会话枚举 |
 | loader-only MCP server（配置了但没有工具） | 两层都可以只读展示，**都不能关闭** | `restrict` 不认识没有工具的名字，见 4.3 |
 | 直接注册在 **Agent 自带层**的 MCP / 工具（实例：ACP 每会话挂载的 MCP `dsh-acp/lib/index.js:216-218`、子 Agent 的结构化输出工具 `dsh-subagent/lib/index.js:914`；**不是** `dsh-plugin-codegraph-project`，它属全局层） | 只出现在工作区层，且**只读、不能关闭**（`guard` 可拦调用，见 5.2） | 它们进 `knownNames` 与 `visible`、但**不进** `restrictableNames`（`dsh-tools/lib/index.js:2969-2975`）；`restrict` 会把它们当「未知名字」抛错，见 4.3、5.2 |
-| 工作区面板里的 MCP 段 | 列「全局未关闭项」+「本作用域注册项」，并显示「全局已关闭 N 个」 | 避免「明明有却看不到」的困惑 |
+| 工作区面板里的 MCP 段 | 列**全部** server（全局关闭的也在内，开关为关）+「本作用域注册项」，**不显示关闭计数**（`tests/client/WorkspaceModal.spec.tsx` 明令该元素为 `null`） | 避免「明明有却看不到」的困惑 |
 
 ---
 
@@ -456,7 +457,9 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
   - 该过滤器**只是前端列表谓词**（`PolicyView`，纯组件状态，不进策略文件、不触发保存）——它与「mode 选择器」的关键区别正在这里：模式切换会按模式重写名单，即一次有真实后果的策略写入。
 - 列表只能操作清单里已出现的名字；无「按名称添加」入口。
 - 列表字段：名称、描述（单行截断）、来源标记（`custom` / `user-dsh` / `user-agents` / `bundled`）、当前开关态。
-- MCP 段里 loader-only server 显示为**只读行**（标注「未加载」），行内无开关。
+- MCP 段里 loader-only server 显示为**只读行**（行内无开关）。**不渲染原因文案**：只读来源有三种
+  （loader-only / `restrictable: false` / 上游自禁用，见不变量 28），只有第三种带标注；早期设计里的
+  `readonlyReason`「未加载」标注从未实现，2026-11-25 按代码实况改真。
 - 标题明确写出语义：**「全局能力 · 与工程无关，对所有工作区生效」**。
 - 写入后提示「已保存」。**不显示**「本会话首个回合生效 / 当前回合不受影响」这类按装配状态分支的提示：服务端不返回装配状态，界面也没有可分支的依据。
 
@@ -467,8 +470,9 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 - **该入口走 live 路径，不再是「只读非实时视图」**：空白会话**已经有** live Agent（探针 9 —— `session.create` 时就建 Agent），因此面板直接用 `agent.ctx` 取真实可见集（6.3 的 live 路径），不需要「非实时」标记。**仅当** `agents.get(sessionId)` 取不到 Agent（promote 尚在进行的窗口）时才退回 6.3 的退化路径（全局 registry + `agentPresets.acquireScope(preset)`），**那时**必须显示「非实时」标记。是否在非空白会话以只读形式保留入口，留待实施时决定。
 - 结构：顶部为标题（含工程名）与一段说明；退化路径时另有「非实时」标记。两个分段 Skills / MCP；搜索、逐项开关。MCP 段顶部**不再有**「继承自全局」汇总行（2026-10-14 按用户要求删除），本作用域注册的 MCP 与继承来的 MCP 在视觉上不再区分。
   - 顶部**没有**「工程路径 · 已有策略/未创建，保存后创建」这一行；`cwd` 只在标题的工程名里出现。
-  - 那段说明的**终态全文**为 `下面是未被全局禁用的项, 改动对本 workspace 新 session 生效，不影响已有 session`（2026-10-14 定稿）。它**不再**带任何「被全局关闭 N 项」计数。
-- 被全局关闭的名字**不出现在列表里**：服务端把这些名字从 `inventory` 整条摘除，列表区没有任何可渲染的行，**UI 也不报关闭项数**（那个计数 2026-10-14 已删）。loader-only MCP server 仍作只读展示（`readonlyReason` 标注「未加载」）。
+  - 那段说明的**终态全文**为 `初始默认继承全局配置；你可以覆盖修改 skill 开关状态，改动只对本 workspace 新开的会话生效。`（真实文案见 `src/client/locales.ts` 的 `workspace.intro`；这是与用户确认过的措辞，不要按「已有会话的下一回合也会生效」这类未实测的推论去改）。它**不再**带任何「被全局关闭 N 项」计数。
+    v1.5~1.9 期间这句曾是「下面是未被全局禁用的项…」，三态落地后与下一行的「照样出现在列表里」一起换掉（历史见 §7.3 的教训段）。
+- 被全局关闭的名字**照样出现在列表里**：工作区层是三态覆盖（4.2、不变量 5），服务端的 `inventory` 不做任何开关态过滤，列表照常渲染每一行、只是开关处于关闭位置；**UI 不报关闭项数**（那个计数 2026-10-14 已删）。loader-only MCP server 仍作只读展示（无开关、无原因标注，见 7.1）；上游自己禁用模型调用的 Skill 行同样列出，但只读并带锁形标注（不变量 28）。
 - 标题：**「本工程能力 · 只影响 <工程名>」**。
 
 ### 7.3 交互与文案要点
@@ -561,7 +565,7 @@ window.__ModuleLoader__.load({
 2. 全局层先于工作区层求值；**工作区层可以启用被全局关闭的名字**，也可以关闭被全局启用的名字。两层的唯一关系是：工程层表里没有的名字按全局的值定。
 3. 工作区层的存储是逐项表（`名字 → 布尔`），**没有 `mode`**；「跟随全局」只能由「表里没有这个键」表达，不得写一个与全局相同的值来表达（保存时同向条目会被剔除）。
 4. 全局面板只列 `snapshot({})` 的条目（无 `cwd`、无 `scope`），因此不含任何工程 Skill。
-5. 工作区面板只列 live Agent 作用域视图，**读取必须显式传 `scope: agent`**（省略即退化为仅 global 层），只呈现 `modelInvocable === true` 的条目。
+5. 工作区面板只列 live Agent 作用域视图，**读取必须显式传 `scope: agent`**（省略即退化为仅 global 层）；清单**不过滤** `modelInvocable` 为 `false` 的条目，三态全量呈现（见不变量 28）。
 6. 面板不提供任何文件写入口；只写两个策略文件。
 7. 隐藏 Skill 时只改 `modelInvocable`；`userInvocable` 保持原值；`content` 与 `path` / `whenToUse` / `resourceBase` 原值透传（漏复制不会被校验拦住）。
 8. shadow 更新前必须先释放上一轮同层注册，再注册新的。同层重名是 **first-wins + 无效 disposer**（`dsh-skill/lib/index.js:196-201`），所以顺序写反就只剩告警噪声。
@@ -587,6 +591,8 @@ window.__ModuleLoader__.load({
     本插件**不实现** `guard` 降级：对这类工具它只是不给开关，不做任何调用拦截。`dsh-tools` 确实支持经 `agent.ctx` 注册只作用于该 Agent 的 `guard`（`dsh-tools/lib/index.js:2909-2917`），但本插件未使用它。
 
 27. 三态的求值公式唯一：`isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)`。服务端（`src/policy/evaluate.ts` 的 `openResolver`）与客户端（`WorkspaceModal` 的取值闭包）必须逐字同构；界面的「与全局不同」标记当且仅当「表里有这个键且值与全局当前状态不同」。旧格式（`default.skills[]`）读入时每个名字视为 `false`，`mode` 丢弃。
+
+28. **上游自己禁用模型调用的 Skill 行只读、可标注、不参与 override**。上游写 `disable-model-invocation: true` 时，遮蔽与否都改变不了模型能否调用它（不变量 7 的 shadow 只是把同一个字段置 `false`），因此：① 面板不给开关，行上同时标出原因（**锁形图标 + 短文案**，短文案必须自带「谁禁的」——「skill 内已禁用」，只说「不可由模型调用」会让收起态与「用户亲手关掉的行」长得一样；完整理由进 `title` 与展开区——`title` 需要悬停、且挂在不可聚焦的 `span` 上，触屏与读屏只有展开区）；② 该行状态恒为「关」，并且**计进分母、不计进分子**，使段头数字与可见卡片数一致；③ 不挂「与全局不同」——它的状态不是本工程的决议。两级判定：工作区路由额外返回 `upstreamModelInvocable`（`src/routes/handlers.ts` 的 `upstreamModelInvocableOf`），全局清单行直接采信 `modelInvocable`；**只存在于 agent 层的行**会被本插件的 shadow 覆盖成 `false`，所以要先算「本插件遮蔽集」（`maskedSkillNames` = `hiddenNames` 对当前清单与生效策略的结果）把这一类排除。**残留键**：读取侧忽略它们（行只读，值无意义），保存侧剔除新键（`withoutUpstreamDisabledSkills` / `withoutUpstreamDisabledNames`），历史键保留不删 —— 用户曾经的决定仍可追溯，代价是上游哪天放开时旧偏好会复活一次。
 
 ---
 
@@ -1287,3 +1293,100 @@ md5 相同（`4814857a…`）；`dsh-home-paths` 两版有差异，但差异只�
   且开发树装的是 `4.0.6-alpha.1`。该 peer 不参与 DSH 判定（`evaluatePluginCompatibility` 只看
   `@deepseek-ai/dsh*`），属声明漂移；开发树上 `pnpm peers check` 会报 7 个 `0.2.2-rc.5` 包要求 `~4.1.0`。
   待下一轮 cordis 基线核对时统一处理。
+
+---
+
+### 13.14 v2.4（2026-11-25：上游禁用模型调用的 Skill 行只读化，新增不变量 28）
+
+**背景**：用户问「如果 skill 文件里已经设置了模型不可触发，是不是本插件即使设置启用也没有意义」。
+答案是：临时把 shadow 撤掉，模型仍调不动它（`disable-model-invocation: true` 是上游硬上限），
+所以对这类 skill「启用」在模型侧是空操作，唯一可观察差别是清单少一份 runtime 副本。
+开关本身仍存东西（预置偏好：上游哪天放开，旧偏好立刻生效），但它**不能声称能打开**。
+
+**一、改动**
+
+- 工作区路由额外返回 `upstreamModelInvocable`（`src/routes/handlers.ts` 的 `upstreamModelInvocableOf`）：
+  区分「当前生效值」与「上游真相」。`modelInvocable: false` 有两个来源（上游 frontmatter / 本插件 shadow），
+  只看它会把自己关掉的行误判成上游禁用而锁死——那是不可恢复的方向。
+  两级判定：全局清单行直接采信；只存在于 agent 层的行（会被 shadow 覆盖成 `false`）先减掉本插件的遮蔽集
+  （`maskedSetOf`，内部调 `maskedSkillNames`；不变量 28 用的是后者这个公式名）。
+- 面板只读化（`src/client/panel-model.ts` 的 `toSkillRows` → `src/client/parts.tsx`）：
+  锁形图标 + 短文案（`skill 内已禁用`，长理由进 `title` 与展开区）、关闭灰态、不给开关。
+  短文案自带「谁禁的」，因为收起态与「用户亲手关掉的行」必须一眼可分。
+  **抑制**「与全局不同」：该行状态不是本工程的决议。
+- 计数：锁行进分母、不进分子（`enabled` 被强制为 `false`），所以段头数字回答的是「已启用 / 全部可见行」。
+  它与「可切换的项数」**不是同一个数**：锁行不可切换，却仍占着分母。
+- 残留键（Q3）：读取侧忽略，保存侧**只剔新键**（`withoutUpstreamDisabledSkills` / `withoutUpstreamDisabledNames`
+  用 `Object.hasOwn(previous.skills, name)` / `previous.skills.includes(name)` 判老键）。历史键保留不删——
+  删掉等于替用户做决定；代价是上游哪天放开时旧偏好复活一次。
+- **先重试，再降级**：`readCompleteInventory` 读不全（抛错或 `complete !== true`）时会**再读一次**，
+  两次都不行才返回 `null`。理由：降级会把新键落盘，而下一次成功保存因「键已存在」把它当历史键
+  永久保留 —— 一次 provider 抖动就换一条永不消失的死偏好，上游放开后还会静默复活。
+- **保存不因清单读取失败而失败**（`upstreamDisabledSkillNames` → 返回 `ReadonlySet<…> | null`，
+  新增全局侧 `upstreamDisabledNames`）：`skills.snapshot` 抛错、或快照 `complete !== true` 时返回 `null`，
+  调用方据此**不剔任何键**并记一条 warning。依据是 4.2 的完整性条目——不完整观察按「未知」
+  处理，而不是按「空清单」（空集会把该剔的键静默留下，等于替上游断言「这些名字都允许」）。
+  信息不足时少剔一条，比让用户因为 provider 抖动一次就存不下任何开关更好。
+- 文档：不变量 5 去掉「只呈现 `modelInvocable === true`」，本节新增不变量 28，4.2 与 7.2 同口径
+  （7.2 原先还写着「被全局关闭的名字不出现在列表里」，与三态自相矛盾，本轮一并改真）。
+  计数口径（段头数字 = 已启用 / 全部可见行，不等于「可切换的项数」）与介绍文案的终态全文也在此校正。
+
+**二、验证**
+
+- `npx tsc --noEmit -p tsconfig.json` 干净；`npx vitest run` → 23 files / 449 tests 全通过；
+  `npm run build` → `lib/index.js` 122.05 kB、`lib/client.js` 80.45 kB。
+- 降级路径用例：快照不完整（全局侧 / 工作区侧各一条）断言「键留在磁盘上 + 记了 warning + 保存仍是 `ok`」；
+  **单次**抛错（`snapshotFails: 1`）由 `readCompleteInventory` 重试救回，键照常剔除、不留 warning；
+  连败两次（`snapshotFails: 2`）才降级为「不剔键」。
+- 运行时取证（不经界面）：带 cookie `POST /api/skill-scope/global` → 178 行，178/178 含 `upstreamModelInvocable`，
+  30 条上游禁用；`POST /api/skill-scope/workspace`（`session-62a8ac75…`）→ 179 行，其中 `dsh-doc` 是
+  「我方遮蔽但上游允许」的行（`modelInvocable: false` / `upstream: true`），即「不误判」分支的活样本。
+
+**三、残余风险**
+
+- **agent 专属 skill 的歧义格**：某个 skill 只存在于 agent 层、上游自己禁用、**同时**被本插件遮蔽时，
+  上游真相读不出来（shadow 已把字段覆盖成 `false`，而遮蔽集里也有它），该行会显示成可切换。
+  错误方向是「放开」而非「锁死」（会自纠），因为反向取舍会把用户亲手关掉的行永久锁死。
+  要精确修，需在 `applySkillShadow` 注册前先释放旧 copy、用 `skills.get` 读一次真值并记进 `AgentStates`。
+- **死键**：历史键的值若是 `true`（与上游禁用矛盾），UI 恒显示「关」且不可改，磁盘与此长期分叉；读侧忽略它，不影响行为。
+  值若是 `false`，求值侧仍按它遮蔽（`src/agent/skills.ts` 的 `registerShadow`），于是清单里**多**一份
+  `modelInvocable:false` 的 runtime 副本——「唯一可观察差别是少一份副本」这句在残留键下反向成立
+  （多一份不可调用的副本，行为无差）。不清理老键就是这个代价。
+- **窄卡片里标注会被省略**：标注在 `.cardTail`（`min-width:0; flex-shrink:3`，父级 `overflow:hidden`）内，
+  名字长时 `skill 内已禁用` 会被压成 `skill 内已…`。取舍是「保住名字 > 显示完整标注」，完整理由在
+  展开区仍读得到；未实测像素，属推演。
+- **`title` 只对鼠标成立**：`title` 挂在不可聚焦的 `span` 上，键盘与读屏取不到；完整理由因此必须同时进展开区（已做），
+  展开后同一串文案在卡内出现两次，读屏会重复朗读一次。
+
+### 13.15 v2.5（2026-11-25：第七轮审查后的三处收口——读取侧也重试、锁行不再叠「已禁用」tag、测试归位）
+
+**一、改动**
+
+- **读取侧与保存侧对齐（`src/routes/handlers.ts` 的 `buildWorkspaceView`）**：`readCompleteInventory` 增加
+  `consequence` 参数，读取路径也走「先重试一次，两次都不行才用残缺清单渲染」。原先只有保存侧重试，
+  于是快照残缺时会出现「面板上这一行凭空消失、而保存仍在按它剔键」的不对称。仍不清时照样渲染
+  ——残缺清单比空白页有用，代价写进日志。
+- **锁行不再渲染状态 tag（`src/client/parts.tsx`）**：灰卡 + 锁形标注已经说明「关、而且不是我关的」，
+  再叠一个与用户亲手关掉的行**长得一模一样**的「已禁用」，会把唯一有用的信息（谁关的）稀释成两段同义文字。
+  展开区的「状态」明细仍给状态。计数口径不变（仍计入分母、不计入分子）。
+- **测试归位（`tests/routes/handlers.spec.ts`）**：原「reads the upstream truth for a name this plugin also masks」
+  跑的是全局视图——那里没有 agent，`masked` 恒空，删掉 `|| masked.has(row.name)` 它也不红，名不副实。
+  改名为「reports the upstream truth on a blacklisted global row」，并新增真正守遮蔽分支的
+  「assumes the row is allowed when it cannot tell whether the upstream disabled it」（agent 专属行 +
+  `hiddenIn` 复现遮蔽 + 工作区关过它 → 断言 `modelInvocable: false` 而 `upstreamModelInvocable: true`）。
+- **文档**：本节验证数字改为 449 tests，并分清单次失败（重试救回、不留 warning）与连败两次（降级）两种结果。
+
+**二、验证**
+
+- `npx tsc --noEmit -p tsconfig.json` 干净；`npx vitest run` → 23 files / 449 tests 全通过；
+  `npx vitest run tests/routes/handlers.spec.ts` → 67 条。
+- 变异：删掉 `upstreamModelInvocableOf` 的 `|| masked.has(row.name)` → **3 条**红（含新增那条），恢复后全绿。
+
+**三、残余风险**
+
+- **残缺快照在 UI 上不可见**：`complete` 不进回包，用户看到的是「行少了几条」而不是「这次读取不完整」。
+  让降级可见需要回包加字段 + 提示位，属产品决定，本轮未做。
+- **重试会把保存耗时翻倍**：失败/残缺结果不可缓存，最坏情况一次保存读到 6 次清单（剔除读 2 次 × 2，
+  回读 1 次 × 2），无 per-attempt 超时。provider 挂起时这是可感知的放大；换来的是「一次抖动不留死键」。
+- **降级时仍可能落一条新键**（连败两次）：下一次成功保存会因「键已存在」把它当历史键保留。
+  彻底消除需把上一次成功读到的禁用集缓存在内存里兜底，代价是集合会过期 + 多一份跨请求状态，判定不值。
