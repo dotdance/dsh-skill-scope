@@ -32,10 +32,14 @@ export interface AgentState {
   skillKey: string
   /** 上一轮 MCP 限制对应的隐藏集 `key`；空串表示尚未装配。 */
   mcpKey: string
+  /** 上一轮 prompt 段落撤销对应的隐藏集 `key`；空串表示尚未装配。 */
+  promptKey: string
   /** 上一轮 skill 阴影的释放函数。 */
   skillDispose: (() => void) | null
   /** 上一轮 MCP 限制的释放函数。 */
   mcpDispose: (() => void) | null
+  /** 上一轮 prompt 段落撤销的释放函数。 */
+  promptDispose: (() => void) | null
 }
 
 /**
@@ -54,8 +58,10 @@ export class AgentStates {
       policy: null,
       skillKey: '',
       mcpKey: '',
+      promptKey: '',
       skillDispose: null,
       mcpDispose: null,
+      promptDispose: null,
     }
     this.byId.set(agent.id, state)
     return state

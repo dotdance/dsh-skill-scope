@@ -4,6 +4,7 @@ import { installAgentHooks, type HookContextLike, type HookDeps } from './agent/
 import type { SkillsServiceLike } from './inventory/skills.ts'
 import type { ScopedSkillsFace } from './agent/skills.ts'
 import type { ScopedToolsFace } from './agent/mcp.ts'
+import type { ScopedPromptFace } from './agent/prompt.ts'
 import type { McpToolFace } from './inventory/mcp.ts'
 import { registerRoutes, type FetchRegisterFace } from './routes/register.ts'
 import type { RouteDeps } from './routes/handlers.ts'
@@ -119,9 +120,10 @@ export function readFetchRegister(ctx: AssemblyContext): FetchRegisterFace | nul
  * 因此只有 `agent.ctx.get('skills')` 取到的实例才是该 Agent 的作用域层。
  * 注册期还不知道会是哪个 agent，所以这里把解析推迟到每次调用。
  *
- * skill 侧调 `register(skill)`、工具侧调 `restrict({ deny })`，两者除了服务名与方法名
- * 之外**逐段相同**（连两条 fail-open 警告的措辞都对齐），所以用一份实现参数化：
- * 两份副本一旦分叉，会出现「skill 落不下去但工具收窄安静地落到错的层」这类只在一侧复现的缺陷。
+ * skill 侧调 `register(skill)`、工具侧调 `restrict({ deny })`、prompt 侧调 `section(definition)`，
+ * 三者除了服务名与方法名之外**逐段相同**（连两条 fail-open 警告的措辞都对齐），
+ * 所以用一份实现参数化：三份副本一旦分叉，会出现「skill 落不下去但工具收窄安静地落到
+ * 错的层」这类只在一侧复现的缺陷。
  *
  * 取不到 agent 作用域服务时返回 no-op disposer 并记 warning：
  * 落地失败是功能降级，但**绝不能**让 `agent/created` 的监听器抛错
@@ -162,6 +164,33 @@ function makeScopedSkills(logger: { warn(message: string): void }): ScopedSkills
 function makeScopedTools(logger: { warn(message: string): void }): ScopedToolsFace {
   const restrict = makeScopedService(logger, 'tools', 'restrict')
   return { restrict }
+}
+
+/**
+ * prompt 段落面（`section(definition, agent)` + `sectionOrder(name, agent)`）。
+ *
+ * `section` 与另外两个面逐段相同，直接复用 `makeScopedService`；`sectionOrder` 是本插件
+ * 唯一需要从宿主**读值**的服务方法（段落 `order` 必须取自 `getSectionOrder('MCP_SERVERS')`，
+ * 硬编码 `3100` 会在宿主调整 `SECTION_ORDERS` 后静默错位）。
+ *
+ * 读不到就返回 `null` 而不抛：调用方退化为 `0`，段落位置变但文本仍然顶掉全局那份——
+ * 覆盖是功能本体，排序只是修饰。
+ */
+function makeScopedPrompt(logger: { warn(message: string): void }): ScopedPromptFace {
+  return {
+    section: makeScopedService(logger, 'systemPrompt', 'section'),
+    sectionOrder: (name, agent) => {
+      const target = readScopedService(agent, 'systemPrompt')
+      const read = readFunction(target, 'getSectionOrder')
+      if (read === null) return null
+      try {
+        const value = read.call(target, name) as unknown
+        return typeof value === 'number' && Number.isFinite(value) ? value : null
+      } catch {
+        return null
+      }
+    },
+  }
 }
 
 /**
@@ -241,6 +270,7 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
     // 注册期还不知道 agent，见 makeScopedSkills 的说明。
     scoped: makeScopedSkills(ctx.logger),
     scopedTools: makeScopedTools(ctx.logger),
+    prompt: makeScopedPrompt(ctx.logger),
     logger: ctx.logger,
   }
   const disposeHooks = installAgentHooks(hookCtx, hookDeps)

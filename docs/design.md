@@ -36,6 +36,7 @@
 - 全局层给的是**默认值**，工作区层可以**逐项**跟随、打开或关闭（三态）。
   全局关掉的项在工作区面板里**仍然可见、可直接打开**；全局打开的也能在本工程单独关掉。
 - 两层都不改文件、不改 profile、不改 frontmatter；只收窄「模型可调用」的能力视图。
+- 「关掉一个 MCP server」必须**同时**收掉它的工具与它的 system prompt 说明段落：只收工具会留下「可以调用 `mcp__x__*`」的文字指引（5.4）。这一层同样不改任何文件，只是在本 Agent 作用域注册同名段落覆盖宿主那份。
 - 用户手动 `/name` 调用 Skill 的行为不受本插件影响——**前提是 shadow 忠实复制原定义**（`content` 等字段原值透传，见 5.1）。「关闭 = 只对模型不可见，保留 `/name`」是显式产品决策（见 11 节已定），不是实现限制。本插件从不写 Skill 文件。
 
 ### 1.3 非目标（明确不做）
@@ -201,7 +202,7 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 
 **为什么不用「会话内锁定」**：锁定规则的前提是「空白会话没有 live Agent」，而探针 9 证伪了它 —— `session.create` 时就已建 Agent，`agents.list()` 又能枚举活跃 Agent。前提一坏，锁定就产生自相矛盾的后果：**§7.2 的主用法（在空白会话的 chip 里改本工程策略）反而对它自己那个会话不生效**，因为该会话的 Agent 早在用户编辑之前就创建并冻结了。因此改为「回合边界生效」。**保留下来的实质是「回合内稳定」**：正在生成的这一回合不受影响，避免模型看到的工具列表在本回合中途改变。
 
-**为什么挂在 `agent/created`**：不挂在 `system-prompt/assemble` 上，因为「只有装配上下文才拿得到 `cwd`」这个理由不成立 —— `cwd` 早已由 `agent.session.header.cwd` 在事件派发前快照（`dsh-agent/lib/types/index.d.ts:47-58`），另有 `ctx.workingDirectory.ensure(agent, signal)` 可用。选 `agent/created` 的决定性原因是**它能保证注册面早于该 Agent 的第一次装配**：该事件是 serial 派发、监听器被逐个 `await`（`dsh-agent/lib/index.js:579`），因此 5.2/5.3 的 shadow 与 restriction 都能在首次装配之前落地，不需要装配瀑布、不需要重跑。这个保证**有前提**：监听器必须 `await` 落地本身，不能在启动 drain 之后提前返回（见 5.3 的「创建期屏障」）。代价是这里的监听器**绝不许抛错**（`api-catalog.js` 事件描述：会让会话创建失败），所以一律 fail-open。
+**为什么挂在 `agent/created`**：不挂在 `system-prompt/assemble` 上，因为「只有装配上下文才拿得到 `cwd`」这个理由不成立 —— `cwd` 早已由 `agent.session.header.cwd` 在事件派发前快照（`dsh-agent/lib/types/index.d.ts:47-58`），另有 `ctx.workingDirectory.ensure(agent, signal)` 可用。选 `agent/created` 的决定性原因是**它能保证注册面早于该 Agent 的第一次装配**：该事件是 serial 派发、监听器被逐个 `await`（`dsh-agent/lib/index.js:579`），因此 5.1/5.2/5.4 的 shadow、restriction 与 prompt 段落覆盖都能在首次装配之前落地，不需要装配瀑布、不需要重跑。**包括 system prompt 那一段也一样**：段落是在装配时按「可见层后写的赢」取的，本插件在 `agent/created` 注册的覆盖层因此对该 Agent 的首次装配即生效（5.4）。这个保证**有前提**：监听器必须 `await` 落地本身，不能在启动 drain 之后提前返回（见 5.3 的「创建期屏障」）。代价是这里的监听器**绝不许抛错**（`api-catalog.js` 事件描述：会让会话创建失败），所以一律 fail-open。
 
 | 场景 | 结果 |
 | --- | --- |
@@ -349,7 +350,7 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 ### 5.2 MCP：`tools.restrict`
 
 - API：`agent.ctx.get('tools').restrict({ deny: string[] }) → () => void`（`dsh-tools/lib/index.js:2893-2900`）。
-- **挂点：`agent/created`（一次性、serial 等待）**。`agent/created` 是 **serial** 派发（`dsh-agent/lib/index.js:579`），监听器被逐个 `await`，因此在这里完成的 shadow 与 restriction **必然早于该 Agent 的第一次装配**；同时事件载荷里的 `agent.session.header.cwd` 已经可用（会话与 cwd 在 Agent 构造前校验并快照，`dsh-agent/lib/types/index.d.ts:47-58`）。⇒ 不需要装配瀑布、不需要重跑、不需要 key 防重入。
+- **挂点：`agent/created`（一次性、serial 等待）**。`agent/created` 是 **serial** 派发（`dsh-agent/lib/index.js:579`），监听器被逐个 `await`，因此在这里完成的 shadow、restriction 与 prompt 段落覆盖 **必然早于该 Agent 的第一次装配**；同时事件载荷里的 `agent.session.header.cwd` 已经可用（会话与 cwd 在 Agent 构造前校验并快照，`dsh-agent/lib/types/index.d.ts:47-58`）。⇒ 不需要装配瀑布、不需要重跑、不需要 key 防重入。
   - **在 `agent/created` 里做注册面的唯一硬约束是「绝不许抛错」**：官方口径是 `agent/created` 的监听器抛错会让会话创建失败（`api-catalog.js` 事件描述）。因此这里的策略读取与注册全部 fail-open：任何异常都降级为「本会话按空策略运行」并记日志，绝不让会话创建失败。
 - **后续变化靠通知，不靠步骤**：订阅 `skills/change`（技能清单变化）与 `tools/change`（工具注册/注销或作用域 restriction 变化；它**故意不做作用域过滤**，全局变化也会到达），在回调里按**已冻结**的策略重算并做差分更新。
   - `tools/change` 是我们自己的写入也会触发的通知 ⇒ 回调必须遵循「隐藏集 key 未变则不动」，否则会自激（每次 `restrict` 都会再次触发 `tools/change`）。
@@ -366,7 +367,7 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 
 > 旁证（不属本设计范围，但直接影响上一条的写法）：`dsh-plugin-codegraph-project/lib/agent-tools.js:362-369` 的注释称「经 `agent.ctx` 挂 guard 在 DSH 里不可达，所以只能用一个根 guard」。该说法**不成立**：它引用的症状是属性式 `ctx.tools` 缺 `inject` 时的报错，而 `agent.ctx.get('tools')` 是可达的（探针 2 实测 `restrict` 成功），其上挂 `guard` 也按 `:2910-2913` 只作用于该 Agent。该插件用根 guard 是**自选**，不是平台所迫。
 - **多次 restrict 是相交而不是替换**，所以每次变更必须 `dispose` 旧的 restriction 后再注册新的。
-- **为什么不能挂在装配瀑布里**：若把注册面留在装配内部，就只能「进瀑布时注册 → 重跑一次装配 → 把重跑的装配作为监听器返回值返回」，代价是整条重跑链。而工具 schema 在广播瀑布**之前**就已生成（`assemble()` 先收集 `toolProviders`（`dsh-system-prompt/lib/index.js:362-378`）并 `orderTools`（`:391`），**最后**才广播 `system-prompt/assemble`（`:395`））。把注册面提到装配之前，这一整条代价链就消失了。
+- **为什么不能挂在装配瀑布里**：若把注册面留在装配内部，就只能「进瀑布时注册 → 重跑一次装配 → 把重跑的装配作为监听器返回值返回」，代价是整条重跑链。而工具 schema 在广播瀑布**之前**就已生成（`assemble()` 先收集 `toolProviders`（`dsh-system-prompt/lib/index.js:362-378`）并 `orderTools`（`:391`），**最后**才广播 `system-prompt/assemble`（`:395`））。把注册面提到装配之前，这一整条代价链就消失了。**注意这条只约束工具面**：system prompt 的段落覆盖不需要进装配瀑布——同名段落本身就按可见层「后写的赢」在装配时被取用（5.4），在那里注册等于在瀑布外面就把结果改好了。
 - **为什么也不能挂在 `agent/pre-step`**：`preStep()` 先 `assemble()`（`dsh-agent-loop/lib/index.js:907`）再派发 `agent/pre-step`（`:910`），并用**自己的局部变量**覆盖 pre-step 结果里的同名字段（`:925` 的 `return { ...decision, assembly }`）⇒ 那里注册的 restriction 只能影响下一步；而且装配期之后没有任何环节会重算工具（`refreshContext` 的文档明确「sections、tools 与插值变量的 provider 与瀑布不再重跑」，`dsh-system-prompt/lib/index.js:321-328`；`step()` 直接把 `assembly.tools` 交给 `buildRequest`，`dsh-agent-loop/lib/index.js:1075`、`:1214`）。
 - **重入与幂等**：没有重跑，所以不再需要「key 未变即 `next()`」这种重入终止条件；保留的只是**幂等判据**——隐藏集 key 未变时什么都不做（既避免 `tools/change` 自激，也避免不必要的注册面抖动）。
 - **专家逃生口（不默认启用）**：`system-prompt/assemble` 的监听器可以返回替换后的 `PromptAssembly`（含 `tools`），这是官方文档给出的「一次性重写本步工具列表」通道。若探针 2/8 证明存在「工具在首次装配之后才注册」的窗口且不可接受，就在那里做一次补偿，而不是恢复整条重跑链。
@@ -383,14 +384,63 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
   - 早期版本写的「不能挂 `agent/created`（那时 cwd 与冻结策略尚未就绪）」是错的：cwd 已由 `agent.session.header.cwd` 在事件派发前快照，策略文件本来就是外部同步可读状态。
   - 空白会话（7.2 的主用法）**已有 live Agent**：`session.create` 时就建 Agent，所以不能在 `agent/created` 之后就把策略当成不可变 —— 那样 chip 里保存的策略对它自己那个会话不生效。改为「保存即重新落地」后，空白会话的**首个回合**即按新策略装配。
   - 落地的对象是**活跃 Agent 的枚举结果**（`agents.list()`，`dsh-agent/lib/types/index.d.ts:357`）；子 Agent 是否也算「同会话」需按 `roots()` 或 `isOwnedBy` 过滤，这一点**尚未实测**（见 11 节）。
-- 状态：模块级 `Map<agentId, { agent, policy, skillKey, mcpKey, skillDispose, mcpDispose }>`（字段名 `policy`：它是**最近一次读到的**策略，不是不可变快照）；`skillKey` / `mcpKey` 各是本轮隐藏集的规范化字符串（用于变更比较）；两个 disposer 分别是本轮 shadow 与 restriction 的释放句柄。**没有** `lockedAt` / `live`：它们只为「已装配」文案存在，而该文案已被 7.3 改写为不变量。
+- 状态：模块级 `Map<agentId, { agent, policy, skillKey, mcpKey, skillDispose, mcpDispose }>`（字段名 `policy`：它是**最近一次读到的**策略，不是不可变快照）；`skillKey` / `mcpKey` / `promptKey` 各是本轮隐藏集的规范化字符串（用于变更比较；`promptKey` 只取 server 名列表，不含 deny 展开）；三个 disposer 分别是本轮 shadow、restriction 与 prompt 段落覆盖的释放句柄。**没有** `lockedAt` / `live`：它们只为「已装配」文案存在，而该文案已被 7.3 改写为不变量。
 - 每次触发（`agent/created`、保存策略、`skills/change`、`tools/change`）：读两级策略（见 3.7）→ 用该次读到的策略与**当前清单**算隐藏集 → 与 key 比较 → 变化时做「release 旧的 + 注册新的」。**策略本身不再冻结**：每次触发都重读，被固定的是「同一个回合内不变」。
   - **Skill 侧：目标集变化时重建**。shadow 只要还在册就继续生效，因此集合未变时不做任何事；变化时重建必须**先释放旧的**——同层重名注册只告警并返回空 disposer（`dsh-skill/lib/index.js:196-201`），不释放就永远换不上。
   - **MCP 侧：只在 `mcpKey` 变化时重建**。restriction 是「相交」语义，重复注册会叠加出错误的交集，所以必须先 dispose 再注册；而且写入本身会触发 `tools/change`，集合未变时必须早退（否则自激）。
 - 复验：Skill 侧在注册后用一次 `snapshot({ scope: agent, cwd })` 复验（生产路径传 `verifyStillVisible: true`）；若仍有被禁 Skill 可见，则**记 warning 并保留其余生效项**，不回滚、不抛错。早先的「回滚 + 抛 `dsh-skill-scope: failed to hide skill \"<name>\"`（fail-closed）」设计已废弃：它要求抛错只出现在**非 `agent/created`** 的路径上（见 5.2 的 fail-open 硬约束），而落地路径无法可靠区分，抛错落到 `onCreated` 的 catch 就会 fail-open ⇒ 一个 Skill 都关不上。
 - 清单不完整（`snapshot().complete === false`，例如 watcher 启动失败）时，**不改变**当前生效状态，并记录警告；不把「不完整」当成「已关闭」。
-- teardown：插件卸载时 `ctx.effect` 注销 `skills/change` / `tools/change` 订阅并清掉全部 Agent 状态；每个 Agent 结束时 `agent/disposed` 释放它的 shadow 与 restriction；disposer 调用统一包 `try/catch`，失败只记日志。
+- teardown：插件卸载时 `ctx.effect` 注销 `skills/change` / `tools/change` 订阅并清掉全部 Agent 状态；每个 Agent 结束时 `agent/disposed` 释放它的 shadow、restriction 与 prompt 段落覆盖（覆盖层一旦撤掉，宿主原文自动回到可见链上）；disposer 调用统一包 `try/catch`，失败只记日志。
 - 并发：插件内所有 Skill registry 操作、`restrict` 调用与策略文件读改写走同一条 promise 链；跨进程的读-改-写由 `withFileLock` 兜（见 3.6）。**请求合并**用 per-Agent 的 `inFlight: Promise | null`：已有 drain 在跑时，调用方共享同一个 Promise（等的是「本轮真正结束」），`pending` 只标记「本轮结束后还要再来一轮」。早期实现直接 `Promise.resolve()` 提前返回，等于告诉调用方「等过了」，而它请求的那次过滤还没发生——这是创建期竞态的另一半。
+
+### 5.4 Prompt 侧：顶掉被隐藏 server 的说明段落（v2.6 新增）
+
+**问题**：`tools.restrict` 只删工具，**不删文字**。MCP server 的说明文字由 `dsh-mcp-client` 注册成 system prompt 的一个段落，其 `text` 是**无参闭包**：
+
+```ts
+// @deepseek-ai/dsh-mcp-client/src/server-context.ts:45-47
+inner.systemPrompt.section({
+  name: `mcp:${server}`, order: getSectionOrder('MCP_SERVERS'), interpolate: false,
+  text: () => connection.instructions(),   // ← 拿不到 scope
+})
+```
+
+闭包拿不到 `scope`，宿主因此**无法按 Agent 过滤**这段文字：只要连接成功，它每轮都进 prompt，与被隐藏的工具名一起成为「可以调用 `mcp__stitch__*`」的错误指引。同理，on-demand 的目录段落 `mcp:<server>:tools` 的 `text: ({ scope }) => catalog(scope)` 虽然**拿到了** `scope`，但它过滤的是「工具是否可见」，工具被 `restrict` 掉之后会自己变空串 —— **这一段宿主能自己处理，本插件不需要干预**。真正残留的是正文段。
+
+本插件管两段、明确不管两处：
+
+| 位置 | 谁负责 | 说明 |
+| --- | --- | --- |
+| `mcp:<server>`（说明正文） | **本插件**（5.4） | 宿主无参闭包，只能由本插件在当前 Agent 作用域注册同名段落顶掉 |
+| `mcp:<server>:tools`（on-demand 目录） | 宿主自愈 + 本插件兜底 | 宿主 `tool-loading.ts:107` 在 `offered.size === 0` 时返回空串；本插件照样注册空串，避免宿主版本差异 |
+| `## MCP resource servers` 名单 | 不归本插件 | `dsh-mcp-resources/src/index.ts:62-74` 只看层、不看工具可见性，名字照列 |
+| `read_mcp_resource(server: …)` 调用 | 不归本插件 | 该工具属于全局层，可被 `restrict` 收窄；但那是 5.2 的事 |
+
+**机制：同名 section 是覆盖，不是追加**。`systemPrompt.section()` 的可见层按 `[global, ...scopeLayers]` 叠加，装配时 `sectionByName.set(name, registration.definition)` **后写的赢**（`dsh-system-prompt/src/index.ts:705-714`）；`layers.effect` 里 registration 是各自 `push`/`splice` 的，只有数组空了才 `layer.sections.delete(name)`（同文件 `:545-563`）⇒ 同名多注册可以各自独立释放，**先注册新的再释放旧的**是安全的，释放后自动回落到宿主原文。
+
+**正文与目录段都覆盖成空串：一个字符都不留**。空文本在 `renderPrompt` 里被过滤（`index.ts:349-355`），该段落对模型而言整段不存在。这里**不写**「原指令作废」这类声明句 —— 那会把 server 名留在 prompt 里每轮复述一遍（「这个 MCP 的一切信息都消失」才是目标，见不变量 29）。
+
+但只给空串不够，还得传 `replacement: ''`。`assembleSystemAdmission` 会给「committed 文本变了」的段落补一句通知（`index.ts:105-110`）：
+
+| 覆盖写法 | 已提交过原文的会话会收到 | 新会话 |
+| --- | --- | --- |
+| 非空声明句（v2.6 初稿） | 宿主一句「The following replaces the earlier instructions from mcp:stitch.」**加上**本插件那句声明，两行 | 一行声明句（凭空出现，无对象可作废） |
+| 空串，不传 `replacement` | 宿主自动补「The earlier instructions from mcp:stitch no longer apply.」（带内部段落名） | 不产生更新 |
+| **空串 + `replacement: ''`（采用）** | 一条内容为空的 system 更新，旧节点就地替换、旧文字消失 | **完全不产生更新，零痕迹** |
+
+⇒ 静默撤下要求两件事同时成立：`text: () => ''` 与 `replacement: ''`。前者让段落从渲染结果里消失，后者压掉宿主的自动通知位。实测见 `docs/dsh-runtime-facts.md` §4。
+
+**落地规则与另外两条并列**（`src/agent/prompt.ts`）：
+
+- 与 `restrict` 同轮、同作用域，在 restriction 之后执行；`key` = 隐藏 server 名列表，**key 未变则不重注册**（重注册会追加一层新覆盖，旧层 disposer 不在手里，释放就不完整）。
+- **先注册新的、再释放旧的**。反过来做，注册抛错时旧覆盖已撤、状态里还留着旧 key ⇒ 下一轮算出同样的 key 会复用**已释放**的句柄，此后永不撤销。
+- 半注册（第一段成功、第二段抛错）**自己回滚再 rethrow**：异常抛出去后调用方拿不到句柄，剩下的层就永久留在可见链上。
+- 释放逐层 `try/catch`：一层炸掉不能让别人永久可见。`onReleaseError` 的日志措辞**必须与另外两条不同**（「撤销 prompt 段落失败」vs「撤销 mcp restriction 失败」），同句会让「哪一侧没接线」不可判。
+- 排序值从宿主读（`getSectionOrder('MCP_SERVERS')`），取不到退化为 `0`。**不硬编码 `3100`**：位置错了不出事（本层的输出是空串），但硬编码会把仓库与宿主的 `SECTION_ORDERS` 焊死。
+
+**为什么不把 `systemPrompt` 写进 `inject`**：`inject = ['skills','tools','agents']` 保持不变。会话里可能没有 `systemPrompt` 服务（`docs/dsh-runtime-facts.md:249` 有 `"systemPrompt":"absent"` 的探针数据），写进 `inject` 会让插件在没有该服务的 profile 里**停在 waiting**、连带 skills/tools 两条主路径一起不落地。因此与另外两条同形：`agent.ctx.get('systemPrompt')` 惰性解析，取不到就 warn + no-op，段落登不上只算功能降级。
+
+**这个覆盖只作用于本插件的 Agent 作用域**：它不需要、也不会改动宿主注册的那份全局段落，因此同一 profile 里未被本插件管理的会话不受影响。
 
 ---
 
@@ -575,7 +625,7 @@ window.__ModuleLoader__.load({
 12. 无 `connection` 服务时插件正常工作、不注册路由、不报错。
 13. 无 live Agent 时工作区路由返回只读视图，不抛错，并标记为非实时。
 14. `revision` 不匹配时拒绝保存并回 `409`，不写入。
-15. 插件卸载与 `agent/disposed` 后不留 shadow 与 restriction。
+15. 插件卸载与 `agent/disposed` 后不留 shadow、restriction 与 prompt 段落覆盖。
 16. 所有策略文件写入是原子的，且不会在解析失败时覆盖原文件。
 17. 收窄面在**该 Agent 创建时（`agent/created`）**首次落地；此后本会话内每次保存都重新落地（回合边界生效，见不变量 18）。`agent/created` 监听器**绝不抛错**（抛错会让会话创建失败），任何异常都降级为「本会话按空策略运行」。
 18. 策略在**回合边界**生效：保存后对活跃 Agent 重新落地，从该会话**下一回合**的装配起生效；**当前回合不受影响**。空白会话的「下一回合」就是它的**首个回合**，所以 §7.2 的用法成立。空白会话在 `session.create` 时就已有 live Agent（探针 9）。
@@ -593,6 +643,8 @@ window.__ModuleLoader__.load({
 27. 三态的求值公式唯一：`isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)`。服务端（`src/policy/evaluate.ts` 的 `openResolver`）与客户端（`WorkspaceModal` 的取值闭包）必须逐字同构；界面的「与全局不同」标记当且仅当「表里有这个键且值与全局当前状态不同」。旧格式（`default.skills[]`）读入时每个名字视为 `false`，`mode` 丢弃。
 
 28. **上游自己禁用模型调用的 Skill 行只读、可标注、不参与 override**。上游写 `disable-model-invocation: true` 时，遮蔽与否都改变不了模型能否调用它（不变量 7 的 shadow 只是把同一个字段置 `false`），因此：① 面板不给开关，行上同时标出原因（**锁形图标 + 短文案**，短文案必须自带「谁禁的」——「skill 内已禁用」，只说「不可由模型调用」会让收起态与「用户亲手关掉的行」长得一样；完整理由进 `title` 与展开区——`title` 需要悬停、且挂在不可聚焦的 `span` 上，触屏与读屏只有展开区）；② 该行状态恒为「关」，并且**计进分母、不计进分子**，使段头数字与可见卡片数一致；③ 不挂「与全局不同」——它的状态不是本工程的决议。两级判定：工作区路由额外返回 `upstreamModelInvocable`（`src/routes/handlers.ts` 的 `upstreamModelInvocableOf`），全局清单行直接采信 `modelInvocable`；**只存在于 agent 层的行**会被本插件的 shadow 覆盖成 `false`，所以要先算「本插件遮蔽集」（`maskedSkillNames` = `hiddenNames` 对当前清单与生效策略的结果）把这一类排除。**残留键**：读取侧忽略它们（行只读，值无意义），保存侧剔除新键（`withoutUpstreamDisabledSkills` / `withoutUpstreamDisabledNames`），历史键保留不删 —— 用户曾经的决定仍可追溯，代价是上游哪天放开时旧偏好会复活一次。
+
+29. **被隐藏 MCP server 的 system prompt 说明段落必须被顶掉**（5.4）。`mcp:<server>` 的 `text` 是无参闭包（`dsh-mcp-client/src/server-context.ts:47`），宿主无法按 Agent 过滤 ⇒ 由本插件在当前 Agent 作用域注册同名段落覆盖它：正文段与 `mcp:<server>:tools` 目录段**都写成空串，并同时传 `replacement: ''`**——空串让段落从渲染结果里消失，`replacement: ''` 压掉宿主自动生成的「上一版不再适用」通知（否则那句会带着内部段落名 `mcp:<server>` 每轮复述），合起来的效果是「该 MCP 的一切文字痕迹都消失」——新会话零更新，已提交过原文的会话收到一条内容为空的 system 更新把旧节点就地替换。隐藏集 key 未变时不重注册；**先注册后释放**；半注册必须回滚再抛。`systemPrompt` 不进 `inject`（无该服务的 profile 会停在 waiting），走 `agent.ctx.get('systemPrompt')` 惰性解析，取不到则 warn + no-op。本插件**不管** `## MCP resource servers` 名单里的 server 名（`dsh-mcp-resources` 只看层），也不改变该 server 的连接状态与计费。
 
 ---
 
@@ -1390,3 +1442,45 @@ md5 相同（`4814857a…`）；`dsh-home-paths` 两版有差异，但差异只�
   回读 1 次 × 2），无 per-attempt 超时。provider 挂起时这是可感知的放大；换来的是「一次抖动不留死键」。
 - **降级时仍可能落一条新键**（连败两次）：下一次成功保存会因「键已存在」把它当历史键保留。
   彻底消除需把上一次成功读到的禁用集缓存在内存里兜底，代价是集合会过期 + 多一份跨请求状态，判定不值。
+
+### 13.16 v2.6（2026-11-26：补上第三层——顶掉被隐藏 MCP server 的 prompt 段落）
+
+**一、问题（实测复现）**
+
+`tools.restrict` 只删工具，**不删文字**。`mcp:<server>` 段落的 `text` 是无参闭包
+（`dsh-mcp-client/src/server-context.ts:47`），拿不到 `scope` ⇒ 宿主无法按 Agent 过滤；
+本会话实测：`global.json` 已把 `stitch` 列入黑名单，工具目录里 `mcp__stitch__*` 已消失，
+prompt 里 `### MCP server: stitch\n\n…` 的全文仍在。只做前两层的后果是模型一边看不到工具、
+一边被告知「可以调用 `mcp__stitch__*`」。
+
+**二、改动**
+
+- 新增 `src/agent/prompt.ts`：`applyPromptSuppression()` 在**当前 Agent 作用域**注册同名段落覆盖宿主那份；
+  正文段与目录段 `mcp:<server>:tools` 都写成空串，并同时传 `replacement: ''`（v2.6 初稿曾把正文段写成一句非空声明句，
+  实测反而多留一行字：宿主还会自己补一句「The following replaces the earlier instructions from …」，见 5.4 的对照表）。
+  key 未变不重注册、先注册后释放、半注册回滚再抛、逐层释放各自上报。
+- `src/agent/state.ts`：`AgentState` 新增 `promptKey` / `promptDispose`。
+- `src/agent/hooks.ts`：`applyRound` 在 restriction 之后接第三段（同一条 per-Agent serial 链），
+  `HookDeps` 新增 `prompt: ScopedPromptFace`；`releaseState` 一并释放。
+- `src/assembly.ts`：新增 `makeScopedPrompt()`，与 skills/tools 两个惰性代理同形；
+  排序值走 `systemPrompt.getSectionOrder('MCP_SERVERS')`，读不到退化为 `0`（不硬编码 3100）。
+- `src/index.ts`：`inject` 不变（仍不含 `systemPrompt`），注释改写为「段落覆盖走惰性代理」。
+- 文档：新增 5.4 节、不变量 29、修正 5.1/5.2/5.3 与 3.7 的相关措辞。
+
+**三、验证**
+
+- 宿主行为探针（`docs/dsh-runtime-facts.md` §4 新增小节）：`assemble({ scope })` 下同名段落**后写的赢**、
+  只在该作用域生效、释放后回落原文；空文本段落在 `assemble()` 里仍在 `sections`，`renderPrompt()` 才丢弃。
+- `npx tsc --noEmit` 干净；`npx vitest run` → **24 files / 463 tests** 全通过（新增 `tests/agent/prompt.spec.ts`
+  10 条 + `tests/agent/hooks.spec.ts` 4 条；既有 disposed/unload 两条补了 `promptReleased` 断言）。
+- 变异三处，全部抓红：① `applyRound` 的 prompt 段整段停用 → 6 条红；② 正文段改成空串 → 2 条红；
+  ③ 去掉 `previous.key === key` 复用 → 1 条红。
+
+**四、残余风险**
+
+- **`## MCP resource servers` 名单里的 server 名不动**：`dsh-mcp-resources/src/index.ts:62-74` 只看层、
+  不看工具可见性，被隐藏的 server 仍会出现在那份名单里，`read_mcp_resource(server: "stitch")` 也仍可调用
+  （该工具本身可被 `restrict`，属 5.2 的覆盖面）。要清名单得上游改。
+- **连接与计费不停**：本层只改 prompt 文字，不断开 transport，也不阻止 OAuth/远端计费。
+- **实验只覆盖「段落覆盖」本身**：探针未跑完整 Agent 循环，未验证「首轮装配即生效」在真实会话里的表现
+  （按 3.7 的 serial 屏障推断成立，属待实测）。

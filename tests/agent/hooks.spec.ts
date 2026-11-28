@@ -196,6 +196,21 @@ function makeHarness(options: {
     view: () => ({ restrictableNames: new Set(options.toolNames ?? ['mcp__gbrain__search']) }),
   } satisfies McpToolFace
 
+  /**
+   * prompt 段落替身：记账每次注册的段落（名字、排序值、正文工厂）与每次释放。
+   *
+   * 真实实现里同名注册是**覆盖**（`dsh-system-prompt/src/index.ts:705-714`），
+   * 释放按 registration 实例 `splice`（`:553-560`），所以这里只按名字记账即可：
+   * 用例断言的是「注册了什么」而不是「层里剩几个元素」。
+   */
+  const promptSections: Array<{
+    name: string
+    order: number
+    text: () => string
+    replacement?: string
+  }> = []
+  const promptReleased: string[] = []
+
   const states = new AgentStates()
   const scoped = {
     // 第二个实参 `agent` 承重：真实实现用它解析作用域（`src/assembly.ts` 的
@@ -237,6 +252,17 @@ function makeHarness(options: {
         }
       },
     },
+    prompt: {
+      section: (definition) => {
+        promptSections.push(definition)
+        return () => {
+          promptReleased.push(definition.name)
+        }
+      },
+      // 真实宿主返回 `SECTION_ORDERS.MCP_SERVERS`（3100）；替身恒返回它，
+      // 让「排序值来自宿主而非硬编码」这条契约在断言里可见。
+      sectionOrder: () => 3100,
+    },
     logger: { warn },
   }
 
@@ -254,6 +280,8 @@ function makeHarness(options: {
     restrictCalls,
     released,
     restrictReleased,
+    promptSections,
+    promptReleased,
     warn,
   }
 }
@@ -407,6 +435,46 @@ describe('installAgentHooks', () => {
 
     expect(harness.restrictCalls).toHaveLength(1)
     expect(visible).toEqual(new Set())
+  })
+
+  it('denies the tools of a server whose connection lands after the agent was created', async () => {
+    // 远程 MCP server（streamable-http）的连接建立晚于 `agent/created`：
+    // 求值那一刻它的工具还没注册，`hiddenNames` 里的 server 名靠工具名折叠而来
+    // （`src/policy/evaluate.ts`），于是整台 server 还不在隐藏集里。
+    // 工具注册完成后宿主会发 `tools/change`，那一轮必须把它补上——
+    // 若没有这条回归，一次「连接迟到」就会让被禁 server 的工具永久可见。
+    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const toolNames = ['mcp__gbrain__search']
+    const harness = makeHarness({
+      workspace: { skills: {}, mcps: { gbrain: false, stitch: false } },
+      toolNames,
+    })
+
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
+    expect(harness.promptSections.map((section) => section.name)).toEqual([
+      'mcp:gbrain',
+      'mcp:gbrain:tools',
+    ])
+
+    // 连接成功：loader 工具注册，宿主随即广播 tools/change。
+    toolNames.push('mcp__stitch__load_tools')
+    await fire(ctx, 'tools/change', {})
+
+    expect(harness.restrictCalls.at(-1)).toEqual({
+      deny: ['mcp__gbrain__search', 'mcp__stitch__load_tools'],
+    })
+    // prompt 段落与工具掩码同源自一份隐藏集，晚到的 server 两处都要补上。
+    expect(harness.promptSections.map((section) => section.name)).toEqual([
+      'mcp:gbrain',
+      'mcp:gbrain:tools',
+      'mcp:gbrain',
+      'mcp:gbrain:tools',
+      'mcp:stitch',
+      'mcp:stitch:tools',
+    ])
+    expect(harness.promptReleased).toEqual(['mcp:gbrain', 'mcp:gbrain:tools'])
   })
 
   it('coalesces external changes while an application is blocked and applies the latest inventory', async () => {
@@ -642,6 +710,73 @@ describe('installAgentHooks', () => {
    * 旧全量 418/418 仍然全绿 —— 而后果是 release 抛错被静默吞掉、被禁工具这一轮全部
    * 重新可见、日志零痕迹。
    */
+  it('suppresses the hidden server prompt section at creation', async () => {
+    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    // 两段：正文被顶成一句「不再适用」的声明，目录段被清成空串。
+    // 只做 restriction 的话两段都不会动 —— `mcp:<server>` 的 text 是无参闭包
+    // （`server-context.ts:47`），宿主无法按 Agent 过滤，工具关掉后文字照发。
+    expect(harness.promptSections.map((section) => section.name)).toEqual([
+      'mcp:gbrain',
+      'mcp:gbrain:tools',
+    ])
+    // 排序值取自宿主（`getSectionOrder('MCP_SERVERS')`），不是仓库里硬编码的常数。
+    expect(harness.promptSections[0]?.order).toBe(3100)
+    // 两段都必须**空串**：空文本在 `renderPrompt` 里被丢弃，段落整段消失，
+    // server 名不会在 prompt 里留下任何字样（声明句也不写，见 prompt.ts 头注释）。
+    expect(harness.promptSections[0]?.text()).toBe('')
+    expect(harness.promptSections[1]?.text()).toBe('')
+    // 两个 `replacement` 都必须是空串：否则宿主会补一句带内部段落名的作废通知。
+    expect(harness.promptSections[0]?.replacement).toBe('')
+    expect(harness.promptSections[1]?.replacement).toBe('')
+  })
+
+  it('does not re-register the prompt sections while the hidden set is unchanged', async () => {
+    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    await fire(ctx, 'tools/change', {})
+    // 重注册会追加一层新的覆盖，旧层的 disposer 又不在手里 ⇒ 释放不完整。
+    expect(harness.promptSections).toHaveLength(2)
+    expect(harness.promptReleased).toEqual([])
+  })
+
+  it('restores the original prompt section when the server is re-enabled', async () => {
+    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    harness.state.workspace = { skills: {}, mcps: { gbrain: true } }
+    await fire(ctx, 'tools/change', {})
+    // 释放覆盖层就回落到宿主注册的那份原文（同名注册按 scope 层叠，见 prompt.ts 头注释）。
+    expect(harness.promptReleased).toEqual(['mcp:gbrain', 'mcp:gbrain:tools'])
+    expect(harness.states.get('a1')?.promptKey).toBe('')
+  })
+
+  it('keeps a failed prompt registration from blocking the mcp restriction', async () => {
+    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
+    harness.deps.prompt = {
+      ...harness.deps.prompt,
+      section: () => {
+        throw new Error('section boom')
+      },
+    }
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    // 段落登不上去是功能降级（说明文字残留），**不能**把已经落地的 restriction 一起废掉，
+    // 也不能让 agent/created 的监听器抛错（那会让会话创建失败）。
+    // 异常由 `drainAgent` 的 catch 降级成一条 warn（`ctx.logger`，不是 deps 那个）。
+    expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
+    expect(ctx.warnings.join('\n')).toContain('落地失败')
+    expect(harness.states.get('a1')?.promptKey).toBe('')
+  })
+
   it('logs when the old mcp restriction refuses to release', async () => {
     const ctx = makeFakeCtx() as unknown as Context & FakeContext
     const harness = makeHarness({
@@ -712,6 +847,8 @@ describe('installAgentHooks', () => {
     // 释放恰好一次（创建时不释放，见上一个用例），且状态被摘除。
     expect(harness.released).toEqual(['demo'])
     expect(harness.restrictReleased).toEqual(['mcp__gbrain__search'])
+    // 段落覆盖也必须撤掉，否则「说明文字被顶成空段落」这件事会跟着会话状态一起泄漏。
+    expect(harness.promptReleased).toEqual(['mcp:gbrain', 'mcp:gbrain:tools'])
     expect(harness.states.get('a1')).toBeUndefined()
   })
 
@@ -724,9 +861,10 @@ describe('installAgentHooks', () => {
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
     await vi.waitFor(() => expect(harness.shadowed.has('demo')).toBe(true))
     stop.stopAll()
-    // 卸载释放那一个存活状态：skill shadow 一次、restriction 一次。
+    // 卸载释放那一个存活状态：skill shadow 一次、restriction 一次、prompt 段落两段。
     expect(harness.released).toEqual(['demo'])
     expect(harness.restrictReleased).toEqual(['mcp__gbrain__search'])
+    expect(harness.promptReleased).toEqual(['mcp:gbrain', 'mcp:gbrain:tools'])
   })
 
   it('keeps working without a connection service', () => {

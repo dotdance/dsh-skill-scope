@@ -200,6 +200,59 @@ agent/created → system-prompt/assemble → agent/pre-step
 宿主侧写入 Skill 文件后，`skills/change` **同步可见**；下一个 `agent/pre-step` 的快照已含新 Skill。
 因此活动中新增的、名字在关闭集里的 Skill 会**在下一次请求前**被补上 shadow。
 
+### system prompt 段落：同名覆盖在作用域层生效、空文本在渲染阶段被丢弃
+
+MCP server 的说明文字由 `dsh-mcp-client` 注册成 `mcp:<server>` 段落，`text` 是**无参闭包**
+（`server-context.ts:47`）⇒ 宿主无法按 Agent 过滤。本插件因此改为「在该 Agent 作用域注册同名段落顶掉它」，
+这条路依赖宿主的两条行为。探针直连宿主实现验证（`tmp/2026-11-26-probe-section/probe.mjs`，
+`new Context()` + `app.plugin(SystemPrompt)` + `createScope` 造 scope 层 + `assemble({ scope })`，
+不启动 Agent 循环；脚本与产物是开发期临时文件，同附录，不随仓库保留）：
+
+```
+sectionOrder: 3100                      ← getSectionOrder('MCP_SERVERS')，宿主回报，非硬编码
+step1 全局只有一份：            mcp:probe = "PROBE GLOBAL BODY: you may call mcp__probe__search"
+step2 scope 视图（覆盖前）：    同 step1（作用域内可见全局注册）
+step3 scope 视图（覆盖后）：    mcp:probe = ""                    ← 本插件的写法：空串，一个字都不留
+step3 全局视图（同刻）：        仍是 "PROBE GLOBAL BODY: …"      ← 覆盖不越出该作用域
+step4 释放覆盖后：              mcp:probe = "PROBE GLOBAL BODY: …"  ← 回落原文，无需重注册
+step5 目录段原文：              mcp:probe2:tools = "PROBE2 CATALOG: Search(probe2)"
+step6 目录段覆盖成空串：        assemble 的 sections 里仍有 mcp:probe2:tools，text = ""
+step7 渲染后：                  renderPrompt() 不含 "PROBE2 CATALOG"，但含 mcp:probe2 的正文
+```
+
+两条结论：
+
+1. **同名注册是覆盖，后写的赢，且只在自己那一层生效**（`assemble()` 的
+   `visibleLayers = [global, ...scopeLayers]` + `sectionByName.set(...)`；释放后自动回落，因为
+   `layers.effect` 里每个 registration 各自 `splice`，数组空了才删名字）。⇒ 不需要改动宿主那份注册，
+   也不需要重跑装配。
+2. **空文本的过滤发生在渲染阶段，不在装配阶段**：`assemble()` 里那条 `text: ""` 的段落还在
+   `sections` 数组里，`renderPrompt()` 才把它丢掉。因此「目录段覆盖成空串」是安全的，
+   但**不要指望 `assemble()` 的输出里它已消失**（写断言时要看渲染结果或看 `text` 为空，
+   不能断言该 name 不在 `sections` 里）。
+
+另一条与判定相关的实测差异，`assemble()` 时**不传 `session`** 就走不到 `admission.stateOf`，
+`systemUpdates` 也退化为空 —— 探针因此可以只 mock 一个 `sessionProjections.register()` 的空实现。
+真要观察「覆盖之后模型收到什么」，就得传 `session` 并 mock 出 committed 状态。`probe2.mjs` 就是这么做的，
+`stateOf()` 返回 `{ sections: [{ name: 'mcp:probe', order: 3100, text: 'PROBE GLOBAL BODY: …' }] }`：
+
+```
+写法 A  text: () => 'The earlier instructions supplied by MCP server "probe" no longer apply.'
+        已提交会话 → 两条 text：宿主 "The following replaces the earlier instructions from mcp:probe."
+                               + 本插件那句（两行）
+写法 B  text: () => ''（不传 replacement）
+        已提交会话 → 两条 text：宿主 "The earlier instructions from mcp:probe no longer apply." + ""
+写法 C  text: () => '' + replacement: ''
+        已提交会话 → 一条 text: ""（旧节点就地替换，旧说明文字消失）
+        新会话（committed 为空）→ updates: []     ← 零更新，该 server 在 prompt 里零痕迹
+```
+
+结论：`assembleSystemAdmission` 对「committed 文本变了」的段落一律要发一条更新
+（`index.ts:105-110` 的通知句在 `section.replacement === undefined` 时才自动生成），
+所以**光有空串不足以静默**，还必须传 `replacement: ''` 把通知位压空。反过来，只要段落文本是空串，
+新会话里它压根不进 `updates`（`:95` 的 `if (complete || section.text.length > 0) updates.push(section)` 拦住了），
+因此「关掉的 server 在全新会话里没有任何字样」是可靠的，不依赖宿主的通知措辞。
+
 ## 5. Skill 登记表的层序与重名
 
 - `register` 落在**本 Agent 层**（`dsh-skill/lib/index.js:195` 的 `scopeOf(this.ctx)`）。

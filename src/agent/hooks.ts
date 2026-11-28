@@ -4,6 +4,11 @@ import type { PolicyStore } from '../policy/store.ts'
 import { classifyMcp, serverNameOf, type McpToolFace } from '../inventory/mcp.ts'
 import { readAgentSkills, type SkillsServiceLike } from '../inventory/skills.ts'
 import { applyMcpRestriction, denyFor, type RestrictionState, type ScopedToolsFace } from './mcp.ts'
+import {
+  applyPromptSuppression,
+  type ScopedPromptFace,
+  type SuppressionState,
+} from './prompt.ts'
 import { applySkillShadow, type ScopedSkillsFace } from './skills.ts'
 import { AgentStates, reground, serial, type AgentLike, type AgentState } from './state.ts'
 
@@ -16,6 +21,10 @@ import { AgentStates, reground, serial, type AgentLike, type AgentState } from '
  * - 收窄动作**只在 `agent/created` 与该会话后续的清单变化时**执行；本层**不挂**
  *   `agent/pre-step` 或 `system-prompt/assemble`。因此不需要「装配内重建 + 重跑一次装配」
  *   那条链，也不必接管装配瀑布（实测依据见 `docs/dsh-runtime-facts.md` §4）。
+ * - 但「不接管装配瀑布」**不等于**「不碰 system prompt」：MCP server 的说明文字由宿主
+ *   注册成 `mcp:<server>` 段落，`text` 是无参闭包（`server-context.ts:47`），不随工具
+ *   可见性消失。本层因此在同一轮里**覆盖同名段落**（`src/agent/prompt.ts`，设计 5.4）——
+ *   注册段落不是装配瀑布，仍然是「创建时落地、回合边界生效」的同一条时序。
  * - 但这条设计**依赖 `agent/created` 的监听器等到过滤真正落地才返回**：宿主
  *   `announce()` 会 `await ctx.serial(carrier, 'agent/created', …)`，那个 Promise 是
  *   「落地早于首次装配」的唯一屏障。提前返回（`void` 掉）会让首个 `agent/pre-step`
@@ -33,7 +42,14 @@ export interface HookContextLike {
   logger: { warn(message: string): void }
 }
 
-/** `installAgentHooks` 的依赖（v1.2：**不含 `systemPrompt`**）。 */
+/**
+ * `installAgentHooks` 的依赖。
+ *
+ * 仍然**不 inject `systemPrompt`**（`src/index.ts` 的 `inject` 只有三件硬依赖）：
+ * 段落覆盖走 `scopedPrompt` 这个**惰性代理**，它按 Agent 解析
+ * `agent.ctx.get('systemPrompt')`，取不到就 fail-open（见 `src/assembly.ts`）。
+ * 写进 `inject` 反而会让无 `systemPrompt` 的 profile 停在 waiting 状态。
+ */
 export interface HookDeps {
   store: PolicyStore
   states: AgentStates
@@ -44,6 +60,8 @@ export interface HookDeps {
   scoped: ScopedSkillsFace
   /** 当前 Agent 作用域上的工具收窄面（restriction 用）。 */
   scopedTools: ScopedToolsFace
+  /** 当前 Agent 作用域上的 prompt 段落注册面（覆盖被隐藏 server 的说明段）。 */
+  prompt: ScopedPromptFace
   logger: { warn(message: string): void }
 }
 
@@ -162,9 +180,9 @@ function serverNameOrTool(toolName: string, knownServers: ReadonlySet<string>): 
 }
 
 /**
- * 落地一轮收窄：先 shadow，再 restriction，并把 disposer 记进状态。
+ * 落地一轮收窄：先 shadow，再 restriction，最后 prompt 段落撤销，并把 disposer 记进状态。
  *
- * 两件事都经 `serial` 串行，避免同一 Agent 的两个触发源交叉注册；
+ * 三件事都经 `serial` 串行，避免同一 Agent 的两个触发源交叉注册；
  * shadow 的成功名单只在 `applied` 非空时替换 `skillDispose`（`null` 释放器表示「本轮没有任何遮蔽」）。
  */
 async function applyRound(
@@ -259,6 +277,36 @@ async function applyRound(
     state.mcpKey = mcpKey
     state.mcpDispose = next === null ? null : next.release
   }
+
+  // ── Prompt 侧：被隐藏 server 的说明文字**不随工具消失**（`mcp:<server>` 的 text 是
+  // 无参闭包，宿主无法按 Agent 过滤），所以必须覆盖同名段落把它顶掉（设计 5.4）。
+  // `applyPromptSuppression` 同样不接收 `serial`，这次也由本层串行化。
+  if (!isActive()) return
+  const promptKey = hidden.mcps.join(',')
+  if (promptKey !== state.promptKey) {
+    const next = await chain(() =>
+      applyPromptSuppression({
+        prompt: deps.prompt,
+        servers: hidden.mcps,
+        key: promptKey,
+        previous: promptSuppressionOf(state),
+        agent: scope,
+        onReleaseError: (error) => {
+          // 与另外两条释放日志措辞必须不同：同句会让「哪一侧没接线」变得不可判。
+          deps.logger.warn(`dsh-skill-scope: 撤销 prompt 段落失败：${String(error)}`)
+        },
+      }),
+    )
+    if (!isActive()) {
+      releaseOne(deps, 'prompt suppression', next?.release ?? null)
+      // 与 mcp 侧同理：旧覆盖层已被释放，state 不能继续指着死句柄。
+      state.promptKey = ''
+      state.promptDispose = null
+      return
+    }
+    state.promptKey = promptKey
+    state.promptDispose = next === null ? null : next.release
+  }
 }
 
 /**
@@ -271,14 +319,23 @@ function mcpRestrictionOf(state: AgentState): RestrictionState | null {
   return { key: state.mcpKey, release: state.mcpDispose }
 }
 
-/** 释放一个状态上剩下的 list shadow 与 restriction；任何失败只 warn。 */
+/** 同上，用于 prompt 段落撤销的 `previous`。 */
+function promptSuppressionOf(state: AgentState): SuppressionState | null {
+  if (state.promptDispose === null) return null
+  return { key: state.promptKey, release: state.promptDispose }
+}
+
+/** 释放一个状态上剩下的 list shadow、restriction 与 prompt 覆盖；任何失败只 warn。 */
 function releaseState(deps: HookDeps, state: AgentState): void {
   releaseOne(deps, 'skill shadow', state.skillDispose)
   releaseOne(deps, 'mcp restriction', state.mcpDispose)
+  releaseOne(deps, 'prompt suppression', state.promptDispose)
   state.skillDispose = null
   state.mcpDispose = null
+  state.promptDispose = null
   state.skillKey = ''
   state.mcpKey = ''
+  state.promptKey = ''
 }
 
 /** 释放单个 disposer；`null` 表示本轮没有落地任何东西，直接跳过。 */
