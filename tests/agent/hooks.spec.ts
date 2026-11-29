@@ -246,7 +246,7 @@ function makeHarness(options: {
     states,
     skills,
     tools,
-    loaderServers: async () => [],
+    configuredServers: async () => [],
     scoped,
     scopedTools: {
       restrict: (filter) => {
@@ -398,6 +398,31 @@ describe('installAgentHooks', () => {
     // 没有新 restriction，也没有释放旧的。
     expect(harness.restrictCalls).toHaveLength(1)
     expect(harness.restrictReleased).toEqual([])
+  })
+
+  it('可收窄集确实是空的（`[]` 而非 `null`）时按空集合落地：释放旧 restriction，且不报警', async () => {
+    /*
+     * `null` 与 `[]` 的语义**相反**，这是本插件最容易搞错的一处：
+     * - `null` = 宿主这一代读不到面（探测失败）→ 保留旧状态，别误释放。
+     * - `[]` = 读到了、确实一个可收窄工具都没有（例如 PTC 会话里工具全在程序入口下）
+     *   → 按空集合正常求值：策略若没关东西，`deny` 为空，旧 restriction 必须释放。
+     *
+     * 这条用例钉住后半段：否则把 `[]` 也当「未知」的改动不会被任何测试拦住。
+     */
+    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const harness = makeHarness({ workspace: { skills: { demo: false }, mcps: { gbrain: false } } })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
+
+    // 宿主这一代读到了面，但面是空的：没有可收窄的工具了。
+    harness.deps.tools = { names: () => ({ restrictable: new Set<string>() }) }
+    await fire(ctx, 'tools/change')
+
+    // 不是「读不到」→ 不能走「本轮不落地」的降级分支。
+    expect(harness.warn).not.toHaveBeenCalledWith(expect.stringContaining('读不到可收窄工具集'))
+    // 空集合 ⇒ deny 为空 ⇒ `applyMcpRestriction` 释放上一轮那条 restriction。
+    expect(harness.restrictReleased).toEqual(['mcp__gbrain__search'])
   })
 
   it('derives the hidden set from the full inventory even with official skills hidden from the panel', async () => {

@@ -1,6 +1,6 @@
 {
   "name": "@dotdance/dsh-skill-scope",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Skill and MCP visibility manager for DeepSeek Harness: the global layer sets a default, and each workspace can override any name both ways, with a sidebar panel and an input-card entry.",
   "type": "module",
   "main": "lib/index.js",
@@ -15,7 +15,7 @@
   ],
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.2-rc.1 <0.4.0-0"
+    "dsh": ">=0.2.3-alpha.1 <0.4.0-0"
   },
   "scripts": {
     "build": "tsdown",
@@ -43,26 +43,26 @@
     "zod": "^4.6.6"
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "4.0.6-alpha.1 || 4.1.0",
+    "@deepseek-ai/cordis": ">=4.1.0 <5.0.0-0",
     "@deepseek-ai/dsh-agent": ">=0.2.2-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-client-connection": ">=0.2.2-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-host-webserver": ">=0.2.2-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-skill": ">=0.2.2-rc.1 <0.4.0-0",
     "@deepseek-ai/dsh-tools": ">=0.2.2-rc.1 <0.4.0-0",
-    "react": "^18.2.0"
+    "react": "^18.2.0 || ^19.3.1"
   },
   "devDependencies": {
     "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/react": "^16.3.3",
     "@testing-library/user-event": "^14.6.7",
     "@types/node": "^24.0.0",
-    "@types/react": "^18.3.0",
-    "@types/react-dom": "^18.3.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
     "@vitest/coverage-v8": "^5.0.3",
     "jsdom": "^30.1.2",
     "lightningcss": "^1.33.0",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "tsdown": "^0.23.1",
     "typescript": "^7.0.2",
     "vitest": "^5.0.3"
@@ -77,7 +77,8 @@
         "@deepseek-ai/dsh-client-connection",
         "@deepseek-ai/dsh-client-ui-conversation",
         "@deepseek-ai/dsh-client-ui-layout",
-        "@deepseek-ai/dsh-client-locale"
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-primitives"
       ]
     }
   }

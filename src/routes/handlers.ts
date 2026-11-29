@@ -40,7 +40,7 @@ export interface RouteDeps {
   states: AgentStates
   skills: SkillsServiceLike
   tools: McpToolFace
-  loaderServers: () => Promise<string[]>
+  configuredServers: () => Promise<string[]>
   logger: { warn(message: string): void }
   /** 会话解析所需的 ctx（sessionQuery / agents / agentPresets）。 */
   ctx: PluginContextLike
@@ -225,15 +225,17 @@ function internal(error: unknown): Envelope<never> {
 
 /**
  * 读 MCP 清单。
- * `loaderServers()` 可能 reject（loader 注册表本身可能读不出来）——那不是致命错误，
+ * `configuredServers()` 可能 reject（loader 注册表本身可能读不出来）——那不是致命错误，
  * 记一条 warning 并按空列表继续，否则「读一次面板」会因为一个诊断信息失败而整片失败。
  */
 async function readMcpRows(deps: RouteDeps): Promise<McpRow[]> {
-  let loaderServers: string[] = []
+  let configuredServers: string[] = []
   try {
-    loaderServers = await deps.loaderServers()
+    configuredServers = await deps.configuredServers()
   } catch (error) {
-    deps.logger.warn(`dsh-skill-scope: 读取 loader server 列表失败（按空列表处理）：${String(error)}`)
+    deps.logger.warn(
+      `dsh-skill-scope: 读取已配置 MCP server 列表失败（loader 行 + mcpManager，按空列表处理）：${String(error)}`,
+    )
   }
   // 宿主 `tools` 的面跨代漂移（见 `src/inventory/mcp.ts` 的 `McpToolFace`）：这里只做
   // 探测、不做假设。探测失败**不致命**——面板要能画出「有这些 server，但开关只读」，
@@ -253,7 +255,7 @@ async function readMcpRows(deps: RouteDeps): Promise<McpRow[]> {
   return classifyMcp({
     scopeToolNames: scopeToolNames ?? [],
     restrictableNames: restrictableNames ?? new Set<string>(),
-    loaderServers,
+    configuredServers,
   })
 }
 

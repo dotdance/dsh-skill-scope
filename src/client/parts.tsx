@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { Tag } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import styles from './styles.module.css'
 
 /**

@@ -60,37 +60,41 @@ const SERVER_SHAPE = `[A-Za-z0-9_-]{1,${MCP_SERVER_NAME_MAX}}`
 const HEURISTIC_SERVER = new RegExp(`^${MCP_PREFIX}(${SERVER_SHAPE}?)__(.+)$`)
 
 /**
- * `dsh-tools` 服务的最小面。
+ * `dsh-tools` 服务的最小面。成员全部可选，调用方一律走本文件底部的
+ * `toolNamesOf` / `restrictableNamesOf` 探测，不直接点成员。
  *
- * 这个面**跨代漂移过**，所以成员全部可选，调用方一律走本文件底部的
- * `toolNamesOf` / `restrictableNamesOf` 探测，不直接点成员：
+ * ## 代际矩阵（逐版 `npm pack` 实测到的真实形状，别再凭印象改）
  *
- * - 0.2.2 … 0.2.3-alpha.2：`schemas(scope)` 公开；`view(scope)` 返回
- *   `{ visible, registrations, knownNames, restrictableNames }`（TS 上是 `private view`，
- *   运行时存在）。
- * - 0.2.3-alpha.3 起：**两者都不存在**（实测 `deps.tools.schemas is not a function`）。
- *   改为 `getAll(scope)` 取可见定义、`names(scope)` 取
- *   `{ restrictable, known }`——`restrictableNames` 被改名为 `restrictable`。
+ * | 版本 | 可见面 | 可收窄面 |
+ * | --- | --- | --- |
+ * | 0.2.2-rc.5 … 0.2.3-alpha.2 | `schemas(scope)` 公开；`view(scope)` 是 TS `private`、运行时在 prototype，返回 `{ visible, registrations, knownNames, restrictableNames }` | `view(scope).restrictableNames` |
+ * | 0.2.3-alpha.3 起 | 顶层 `visible(scope)`（TS `private`）、`names(scope)`；`schemas`/`view` **已删** | `names(scope).restrictable` |
+ *
+ * 所以 `schemas` / `view` **不是死代码**：在 0.2.2-rc.5（npm `latest`）到 0.2.3-alpha.2
+ * 这段区间里它们是唯一能用的路径，顶层 `visible` 只存在于 0.2.3-alpha.3 之后。
+ * 删掉任何一档，都会让其中一个已发布宿主上的面板或收窄静默失效。
  *
  * **可见面与 `getAll` 不等价**：`visible(scope)` 是纯层视图（已应用 restriction，
  * 不经 root），`getAll(scope)` 还要过 `selectRoot`——`dsh-tools/lib/index.js:663`
  * 写明「a PTC root only its program entry」，所以 PTC profile 下 `getAll` 只回程序
- * 入口，MCP 工具全部看不见。两代都有的 `visible` 才是 `schemas` 的等价物，
- * `getAll` 只当它缺失时的退档（见 `toolNamesOf`）。
+ * 入口，MCP 工具全部看不见。
  *
  * restrictable = **只含继承来的（非 agent 自有层）工具名**，因为直接注册在 agent
  * 自己层上的工具永远不可被收窄，不能拿可见面当「可收窄」全集。
  */
 export interface McpToolFace {
-  /** 两代都有（旧代挂在 `view()` 的返回值里）：可见名 → 定义，不经 root。 */
+  /** ≥0.2.3-alpha.3：可见名 → 定义。只读 layers，**不经 root**（与 `getAll` 的区别就在这）。TS 上是 `private`，运行时存在。 */
   visible?(scope?: unknown): ReadonlyMap<string, unknown>
-  /** ≤0.2.3-alpha.2：可见工具定义。 */
+  /** ≤0.2.3-alpha.2：可见工具定义（本代唯一的公开工具面 API）。宿主在 0.2.3-alpha.3 删除。 */
   schemas?(scope?: unknown): ReadonlyArray<{ name: string }>
-  /** ≤0.2.3-alpha.2：`visible` 与 `restrictableNames` 在这里。 */
+  /** ≤0.2.3-alpha.2：`visible` 与 `restrictableNames` 在这里（TS 上是 `private`）。 */
   view?(scope?: unknown): { visible?: unknown; restrictableNames?: unknown }
-  /** ≥0.2.3-alpha.3：可见工具定义（经 root 解析，PTC root 下只剩程序入口）。 */
+  /**
+   * ≥0.2.3-alpha.3：可见工具定义，**经 root 解析**（`callRoot` + `selectRoot`）：
+   * PTC root 下只回 `run_code` 一条，因此它只能当**最后**一档兜底。
+   */
   getAll?(scope?: unknown): ReadonlyArray<{ name: string }>
-  /** ≥0.2.3-alpha.3：`restrictable` 在这里。 */
+  /** ≥0.2.3-alpha.3：`restrictable` 在这里（TS 上是 `private`）。 */
   names?(scope?: unknown): { restrictable?: unknown; known?: unknown }
 }
 
@@ -125,13 +129,21 @@ function asToolNames(value: unknown): string[] | null {
 /**
  * 某作用域**当前可见**的工具名。
  *
- * 返回 `null` 表示服务面不属于任何已知代（两代成员都没有，或每次探测都抛错、形状
+ * 返回 `null` 表示服务面不属于任何已知代（本代成员一个都没有，或每次探测都抛错、形状
  * 都不对）——调用方据此降级并 warn，**不要**把它当成空清单：两者对面板的含义不同。
  *
  * 探测顺序按「离 `schemas` 的语义有多远」排：`visible` → `view().visible` →
- * `schemas` → `getAll` → `names().known`。前四档都只给**可见面**；最后一档是
- * restriction 之前的全集（含被挡掉的名字、含别的 Agent 的 inclusion 才可见的名字），
- * 只在完全读不到可见面时兜底，面板会因此把不可见工具也画成已加载。
+ * `schemas` → `names().known` → `getAll`。
+ *
+ * 前四档里前两档是「可见面」本义；第三档是旧代唯一公开的同义物；`names().known`
+ * 是 restriction 之前的全集（含被挡掉的名字、含别的 Agent 的 inclusion 才可见的名字），
+ * 会偏多，但**不会偏少**，所以它排在 `getAll` 之前。
+ *
+ * `getAll` 放最后一档，因为它会**静默地少报**：它过 `selectRoot`，PTC profile 下只回
+ * 程序入口（`run_code`），而 `run_code` 没有 `mcp__` 前缀、解析不出 server 名，
+ * 面板会得到「这台 server 一个工具都没有」。它返回的是**非 null**的数组，
+ * 所以只要它排在 `known` 之前，`known` 这一档就永远轮不到——那正是本文件要避免的
+ * 「面板说没有，其实有」。
  */
 export function toolNamesOf(tools: McpToolFace, scope?: unknown): string[] | null {
   if (typeof tools.visible === 'function') {
@@ -158,21 +170,21 @@ export function toolNamesOf(tools: McpToolFace, scope?: unknown): string[] | nul
       // 同上：旧代的 `schemas` 读的是层，通常不抛；抛了也不该让整个面板变 internal。
     }
   }
+  if (typeof tools.names === 'function') {
+    try {
+      const known = asNameSet((tools.names(scope) as { known?: unknown } | null)?.known)
+      if (known !== null) return [...known]
+    } catch {
+      // 本代也读不到：继续试 `getAll`。
+    }
+  }
   if (typeof tools.getAll === 'function') {
     try {
       const names = asToolNames(tools.getAll(scope))
       if (names !== null) return names
     } catch {
       // 没有挂 root registry（`TOOL_REGISTRY_UNAVAILABLE`）或同名多定义
-      // （`ToolCompositionError`）时 `getAll` 会抛——退到 `known`。
-    }
-  }
-  if (typeof tools.names === 'function') {
-    try {
-      const known = asNameSet((tools.names(scope) as { known?: unknown } | null)?.known)
-      if (known !== null) return [...known]
-    } catch {
-      // 本代也读不到：交给调用方按未知代处理。
+      // （`ToolCompositionError`）时 `getAll` 会抛——交给调用方按未知代处理。
     }
   }
   return null
@@ -237,7 +249,7 @@ export interface McpRow {
  * - 拥有工具的 server：`source: 'scope'`、`loaded: true`；`restrictable` 取
  *   「该 server **至少一个**工具出现在 `restrictableNames`」——用「至少一个」而不是「全部」，
  *   因为同一 server 可以同时从继承层与 agent 自有层贡献工具，只要有一条继承工具就该允许收窄。
- * - 只在 `loaderServers` 里出现、没产出任何工具的 server：补一行 `toolCount: 0`、
+ * - 只在 `configuredServers` 里出现、没产出任何工具的 server：补一行 `toolCount: 0`、
  *   `source: 'global'`、`restrictable: false`、`loaded: false`，让用户看见「挂了但没起来」。
  *
  * `toolCount` 按工具名去重——同一工具可能同时出现在两个入参里（继承+自有），重复计入会虚高。
@@ -247,11 +259,11 @@ export interface McpRow {
 export function classifyMcp(input: {
   scopeToolNames: readonly string[]
   restrictableNames: ReadonlySet<string>
-  loaderServers: readonly string[]
+  configuredServers: readonly string[]
   ownToolNames?: readonly string[]
 }): McpRow[] {
   const toolNamesByServer = new Map<string, Set<string>>()
-  const knownServers = new Set(input.loaderServers)
+  const knownServers = new Set(input.configuredServers)
   for (const toolName of [...input.scopeToolNames, ...(input.ownToolNames ?? [])]) {
     const serverName = serverNameOf(toolName, knownServers)
     if (serverName === null) continue
@@ -274,7 +286,7 @@ export function classifyMcp(input: {
     })
   }
 
-  for (const serverName of input.loaderServers) {
+  for (const serverName of input.configuredServers) {
     if (toolNamesByServer.has(serverName)) continue
     rows.push({ serverName, toolCount: 0, toolNames: [], source: 'global', restrictable: false, loaded: false })
   }

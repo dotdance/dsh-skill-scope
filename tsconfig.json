@@ -31,7 +31,7 @@
      * vitest 侧的同名 alias 见 `vitest.config.ts`。
      */
     "paths": {
-      "@deepseek-ai/dsh-client-ui-primitives": ["./tests/support/stubs/dsh-client-ui-primitives.tsx"]
+      "@deepseek-ai/dsh-client-ui-primitives/client": ["./tests/support/stubs/dsh-client-ui-primitives.tsx"]
     }
   },
   "include": ["src", "tests", "tsdown.config.ts", "vitest.config.ts"]

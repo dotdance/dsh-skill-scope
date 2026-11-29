@@ -4,17 +4,18 @@ import { defineConfig } from 'vitest/config'
 export default defineConfig({
   resolve: {
     /**
-     * `@deepseek-ai/dsh-client-ui-primitives` 是 `dsh.client.external`：
-     * 运行期由宿主 client baseline 提供，本仓库不安装它。构建侧（rolldown）把它标成
-     * external 是正确的；但**测试环境里没有这个 require**，Vite 的解析比 Node 严格，
-     * 直接从 `src/client/parts.tsx` import 会让整个 DOM 用例文件加载失败。
+     * `@deepseek-ai/dsh-client-ui-primitives/client` 由宿主 client runtime 在运行期提供
+     * （是 `dsh.client.immediately` 的动态插件包，不在静态种子表里），本仓库**不安装**它。
+     * 构建侧（rolldown）把它标成 `neverBundle` 是对的；但**测试环境里没有这个 require**，
+     * Vite 的解析比 Node 严格，直接从 `src/client/parts.tsx` import 会让整个 DOM 用例文件加载失败。
      *
      * 因此测试里把它指到替身（只含真实用到的成员）。
-     * **不能** alias 到全局 store 里那份真实实现：那份解析出来的 React 是 19.x，
-     * 与仓库钉的 React 18.3.1 冲突，两套 React 会让 hooks 崩掉。
+     * **仍然不要** alias 到全局 store 里那份真实实现：那是另一个安装的副本（`pnpm` 全局 store），
+     * 解析结果不受本仓库 `package.json` 约束，宿主一升级就会让替身与本仓库悄悄分叉；
+     * 替身只提供本插件真正用到的成员（目前只有 `Tag`），用例测的才是我们自己的渲染逻辑。
      */
     alias: {
-      '@deepseek-ai/dsh-client-ui-primitives': fileURLToPath(
+      '@deepseek-ai/dsh-client-ui-primitives/client': fileURLToPath(
         new URL('./tests/support/stubs/dsh-client-ui-primitives.tsx', import.meta.url),
       ),
     },

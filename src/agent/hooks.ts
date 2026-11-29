@@ -60,7 +60,7 @@ export interface HookDeps {
   states: AgentStates
   skills: SkillsServiceLike
   tools: McpToolFace
-  loaderServers: () => Promise<string[]>
+  configuredServers: () => Promise<string[]>
   /** 当前 Agent 作用域上的 skill 注册面（shadow 用）。 */
   scoped: ScopedSkillsFace
   /** 当前 Agent 作用域上的工具收窄面（restriction 用）。 */
@@ -173,9 +173,9 @@ async function computeHidden(
   }
   const toolNames = [...restrictableNames]
   // loader 行给出的 server 名是**权威命名来源**（用户配了什么就是什么），
-  // 用它做最长前缀匹配，避免全靠启发式切分。`loaderServers` 读不到时返回空集，
+  // 用它做最长前缀匹配，避免全靠启发式切分。`configuredServers` 读不到时返回空集，
   // `serverNameOf` 会退化为启发式（见其注释），此时行为与旧版一致。
-  const knownServers = new Set(await deps.loaderServers())
+  const knownServers = new Set(await deps.configuredServers())
   const hidden = hiddenNames(
     { skills: inventory.rows.map((row) => row.name), mcps: toolNames.map((name) => serverNameOrTool(name, knownServers)) },
     effective,
@@ -384,7 +384,11 @@ function releaseOne(deps: HookDeps, label: string, dispose: (() => void) | null)
  *
  * 返回值同时经 `ctx.effect` 纳管：插件卸载时释放全部存活状态。
  *
- * **`reapply` 是第五条路径，且不经事件（承重）**：策略保存走 `Store` 的 `fs.writeFile`，
+ * **两条不经事件的入口**：`reapply` 由路由层显式调用（承重），
+ * 另一条是 `src/assembly.ts` 的 `watchManagerServers` —— MCP server 配置变化同样不发
+ * `tools/change`（那个事件说的是工具注册表变了），只能由 manager 的 `watch()` 流驱动。
+ *
+ * `reapply` 这条路：策略保存走 `Store` 的 `fs.writeFile`，
  * 既不触碰 Skill 注册表也不触碰 Tool 注册表，因此**不会**发出 `skills/change` /
  * `tools/change`——保存这个动作在事件面**没有任何监听者**。设计 `docs/design.md` §3.7
  * 写明的「策略变化由保存驱动」这条边必须由路由层**显式调用** `reapply` 补齐，

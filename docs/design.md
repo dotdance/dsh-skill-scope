@@ -1,8 +1,8 @@
 # dsh-skill-scope 设计文档
 
-- 文档版本：v2.4
-- 日期：2026-10-12（v2.3 修订于 2026-11-22，v2.4 修订于 2026-11-25）
-- 基准：DSH `0.2.2-rc.5`（`@deepseek-ai/cordis` `4.0.6-alpha.1`）；声明兼容范围以 `package.json` 为准（当前为 `>=0.2.2-rc.1 <0.4.0-0`）。
+- 文档版本：v2.7
+- 日期：2026-10-12（v2.3 修订于 2026-11-22，v2.4 于 2026-11-25，v2.5/v2.6 于 2026-11-25/26，v2.7 于 2026-11-29）
+- 基准：DSH `0.2.3-alpha.3`（`@deepseek-ai/cordis` `4.2.0-alpha.2`）；声明兼容范围以 `package.json` 为准（当前为 `>=0.2.3-alpha.1 <0.4.0-0`）。
 - 目标仓库：本仓库（相对路径 `.`）
 - 状态：设计方向已与用户确认；本文件是实施计划的输入。实现已完成，当前代码以本文件的机制与不变量为准。
 - 修订历史见 13 节。本节只记录**当前**口径，不再复述各版本的编辑过程。
@@ -266,12 +266,16 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 
 ### 4.3 MCP 清单
 
-0.2.1 没有 MCP 清单服务。清单由两个来源并集得到，**两个来源的可写权限不同**：
+清单由两个来源并集得到，**两个来源的可写权限不同**：
 
-1. **工具名来源（可关闭）**：可见工具面（两代都有 `visible(scope)`，旧代另有公开的 `schemas(scope)`；`getAll(scope)` **不是**等价物，它经 `selectRoot`，PTC root 下只剩程序入口，只当退档。统一走 `toolNamesOf`）里以 `mcp__` 开头的工具名，按 `mcp__<serverName>__<rawName>` 分组。
-   - **解析优先用「已知 server 名集合」做最长前缀匹配**：官方构造是 `` `mcp__${serverName}__${rawName}` ``，再按 DeepSeek 函数名契约（64 字符、`[A-Za-z0-9_-]`）做字符替换，改动过就截断并追加 12 位 SHA-256 前缀（`dsh-mcp-client/lib/index.js:96-101`）。而 server 名的合法集合是 `/^[A-Za-z0-9_-]{1,32}$/`（`:767`、`:782`、`:793`）——**允许下划线**，所以 `mcp__` 之后「第一个 `__`」并不必然是边界，纯正则解析在构造上就不唯一。已知 server 名有权威来源（第 2 类的 loader 行），用**最长前缀匹配**即确定；只有遇到未知 server 时才退化为「去掉前导 `mcp__` 后取到下一个 `__` 之前」的启发式，并在日志里标注「按启发式解析」。
+1. **工具名来源（可关闭）**：可见工具面（`0.2.3-alpha.3` 起是 `visible(scope)`；`0.2.2-rc.5` … `0.2.3-alpha.2` 是公开的 `schemas(scope)` + TS `private` 的 `view(scope)`；`getAll(scope)` **不是**等价物，它经 `selectRoot`，PTC root 下只剩程序入口，只当最后一档。统一走 `toolNamesOf`）里以 `mcp__` 开头的工具名，按 `mcp__<serverName>__<rawName>` 分组。
+   - **解析优先用「已知 server 名集合」做最长前缀匹配**：官方构造是 `` `mcp__${serverName}__${rawName}` ``，再按 DeepSeek 函数名契约（64 字符、`[A-Za-z0-9_-]`）做字符替换，改动过就截断并追加 12 位 SHA-256 前缀（`dsh-mcp-client/lib/index.js:96-101`）。而 server 名的合法集合是 `/^[A-Za-z0-9_-]{1,32}$/`（`:767`、`:782`、`:793`）——**允许下划线**，所以 `mcp__` 之后「第一个 `__`」并不必然是边界，纯正则解析在构造上就不唯一。已知 server 名有权威来源（第 2 类的配置来源：loader 行 + `mcpManager.list()`），用**最长前缀匹配**即确定；只有遇到未知 server 时才退化为「去掉前导 `mcp__` 后取到下一个 `__` 之前」的启发式，并在日志里标注「按启发式解析」。
    - 不要假设工具名里只有一个 `__`，也不要用「取第一个 `__` 之前」——那会得到 `mcp`。
-2. **loader 行来源（只读）**：loader 行里 `name === '@deepseek-ai/dsh-mcp-client'` 的 `options.config.serverName`（或 `fiber.config.serverName`）。这能覆盖「已配置但没有产出任何工具」的 server（典型是启动失败）。
+2. **配置来源（只读）**：两条配置路径的并集，按首次出现去重 ——
+   - loader 行里 `name === '@deepseek-ai/dsh-mcp-client'` 的 `options.config.serverName`（或 `fiber.config.serverName`）；
+   - `ctx.mcpManager.list()` 里的 `name`（**Settings 里配的 server 只走这条**，不产生 loader 行；跳过 `configured: false` 的残留清理记录）。
+   这能覆盖「已配置但没有产出任何工具」的 server（典型是启动失败）。两条路径都读不到时按空列表处理（fail-open）。
+   同时订阅 `ctx.mcpManager.watch(signal)`：`list()` 只保证「读的时候最新」，没人通知插件重读；新增/删除 server 既不产生 loader 行、也不发 `tools/change`。订阅必须走 `ctx.inject(['mcpManager'], …)` —— 本插件排在 `mcp-manager` 之前装配，同步 `ctx.get` 拿到 `undefined`（实测），订阅会静默不建立。
 
 **只有第 1 类里真实存在的工具名可以进 `restrict({ deny })`**：`restrict` 用可收窄集（旧代 `view(scope).restrictableNames`，新代 `names(scope).restrictable`）校验名字，不在其中直接抛 `tools.restrict() names unknown inherited tool|tools "…"; known inherited tools: …`（`dsh-tools/lib/index.js:581`）。因此：
 
@@ -296,9 +300,9 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 | 名字既是全局 Skill 又是工程 Skill | 全局面板关闭它 → 两处都消失 | 名字键控，见 3.3 |
 | 名字只存在于某个工程 | 全局面板不出现 | 在该工程的工作区面板里关闭；全局面板无「按名称添加」入口，因此**不能**全机器关闭一个只存在于某工程的 Skill |
 | preset 层提供的 Skill | 全局面板不出现，工作区面板出现 | 同上：只能在对应工作区面板里关闭 |
-| MCP（全局 loader 行注册） | 两层清单**分别**列出，不假设相同 | 可见面由作用域决定 |
+| MCP（全局 loader 行或 Settings 注册） | 两层清单**分别**列出，不假设相同 | 可见面由作用域决定；清单来自工具名 ∪ loader 行 ∪ `mcpManager.list()`，见 4.3 |
 | MCP（preset / agent 作用域注册） | 只在工作区层出现 | 归属工作区层；全局层不跨会话枚举 |
-| loader-only MCP server（配置了但没有工具） | 两层都可以只读展示，**都不能关闭** | `restrict` 不认识没有工具的名字，见 4.3 |
+| 配置了但没有工具的 MCP server（loader 行或 Settings） | 两层都可以只读展示，**都不能关闭** | `restrict` 不认识没有工具的名字，见 4.3 |
 | 直接注册在 **Agent 自带层**的 MCP / 工具（实例：ACP 每会话挂载的 MCP `dsh-acp/lib/index.js:216-218`、子 Agent 的结构化输出工具 `dsh-subagent/lib/index.js:914`；**不是** `dsh-plugin-codegraph-project`，它属全局层） | 只出现在工作区层，且**只读、不能关闭**（`guard` 可拦调用，见 5.2） | 它们进 `knownNames` 与 `visible`、但**不进** `restrictableNames`（`dsh-tools/lib/index.js:2969-2975`）；`restrict` 会把它们当「未知名字」抛错，见 4.3、5.2 |
 | 工作区面板里的 MCP 段 | 列**全部** server（全局关闭的也在内，开关为关）+「本作用域注册项」，**不显示关闭计数**（`tests/client/WorkspaceModal.spec.tsx` 明令该元素为 `null`） | 避免「明明有却看不到」的困惑 |
 
@@ -553,10 +557,10 @@ inner.systemPrompt.section({
 | 包名 | `dsh-skill-scope`（与仓库同名） |
 | 许可 | MIT |
 | 模块形态 | `type: "module"`，`exports`: `.` → `lib/index.js`，`./client` → `lib/client.js` |
-| engines | `node: "^22.19.0 || >=24.0.0"`；`dsh: ">=0.2.2-rc.1 <0.4.0-0"`（下限 `0.2.2-rc.1`、上界 `<0.4.0-0`；v2.1 为 `<0.2.3-0`，v2.2 曾去掉上界，v2.3 按用户指令定为 `<0.4.0-0`，见 13.12 / 13.13） |
+| engines | `node: "^22.19.0 || >=24.0.0"`；`dsh: ">=0.2.3-alpha.1 <0.4.0-0"`（下限 `0.2.3-alpha.1` —— v2.7 抬上来，因为 `retirement` 自该代才有；上界 `<0.4.0-0`；v2.1 为 `<0.2.3-0`，v2.2 曾去掉上界，v2.3 定为 `<0.4.0-0`，见 13.12 / 13.13 / 13.17） |
 | 兼容性 | **`engines.dsh`（本版本起采用）** 与 **`peerDependencies` 里的 `@deepseek-ai/dsh-*` 区间**都是被消费的机制，由 `dsh-app-boot` 的 `evaluatePluginCompatibility` 判定。**二者不是并存关系：一旦声明 `engines.dsh`，它单独决定，`peerDependencies` 里的 dsh 项被完全忽略**（`dsh-app-boot/README.md:52`：「When the manifest declares `engines.dsh`, that range alone decides and `peerDependencies` are ignored.」）。`peerDependencies` 里**非 dsh 的项**（`@deepseek-ai/cordis`、`react`）不受影响，仍照常生效。**该机制自 `0.2.1-alpha.4` 起存在**：更早的 `dsh-app-boot` 里没有读 `engines` 的代码，那些宿主只按 `peerDependencies` 判定，所以两条声明必须用**同一区间**，否则会在旧宿主上被判不兼容（见 13.11）。不存在的 `dsh.engines.dsh` / `dsh.compatibility.dshReleases` 仍不采用。 |
 | bundle | `dsh.bundle.patch` → `./cordis.patch.yml`（`insert` 一行 `dsh-skill-scope`） |
-| client | `dsh.client = { platform: 'web', inject: [...包名图...], external: ['@deepseek-ai/dsh-client-ui-slots', '@deepseek-ai/dsh-client-ui-primitives', '@deepseek-ai/dsh-client-runtime/client'] }`（字段语义见 `@deepseek-ai/dsh-package-manifest/lib/types/types.d.ts:75-92`：`inject` 只是信息性包名依赖，**不是** cordis 服务注入；`external` 是「client baseline 之外的精确模块请求」，含 `<pkg>/client` 这类子路径，未声明即运行期失败） |
+| client | `dsh.client = { platform: 'web', inject: ['@deepseek-ai/dsh-client-connection', '@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-client-ui-layout', '@deepseek-ai/dsh-client-locale', '@deepseek-ai/dsh-client-ui-primitives'] }`，**不声明 `external`**（字段语义见 `@deepseek-ai/dsh-package-manifest/lib/types/types.d.ts:75-92`：`inject` 只是信息性包名依赖，**不是** cordis 服务注入；`external` 只列 baseline 之外、来自**别的插件**的 client 半边，本插件没有这类依赖）。`ui-primitives` 必须写在 `inject` 里，因为客户端 import 的正是它的 `/client` 子路径 |
 | 不采用 | `dsh.dynamic`（那是某个插件开发回路的私有约定，官方 `dsh-client-modules` 不读，因此不是可用契约） |
 
 ### 8.2 client bundle 契约
@@ -572,9 +576,9 @@ window.__ModuleLoader__.load({
 ```
 
 - `entryFileNames: 'client.js'`，format CJS，platform browser，`dts: false`，`clean: false`。
-- neverBundle：`react` / `react/jsx-runtime` / `react-dom` / `react-dom/client` / `@deepseek-ai/cordis` / `@deepseek-ai/dsh-client-ui-slots` / `@deepseek-ai/dsh-client-ui-primitives` / `@deepseek-ai/dsh-client-runtime/client`；其余（含 zod）内联。**neverBundle 集合与 `package.json` 的 `dsh.client.external` 必须一致**：与宿主模块表共享的包写成 external，不上表的包（含 zod）必须内联，否则运行期取不到。
+- neverBundle：当前只有一项 `@deepseek-ai/dsh-client-ui-primitives/client`（`tsdown.config.ts` 的 `CLIENT_NEVER_BUNDLE`）。**它不等于 `dsh.client.external`，两者是不同集合**（2026-10-16 实测纠正）：`neverBundle` 是**构建期**指令（命中的模块不解析、不内联，产物里留 `require(...)`）；`external` 是**运行期**声明（只列 baseline 之外、来自别的插件的 client 半边）。`react` / `react/jsx-runtime` / `@deepseek-ai/cordis` 由 tsdown 按 `peerDependencies` 自动外部化，不必重复列入 `neverBundle`；`ui-primitives` 不在本仓库 `dependencies`/`peerDependencies` 里，所以必须显式 neverBundle，否则 `tsconfig.json` 的 `paths` 会让**测试替身被打进发布产物**。
 - 官方 `packages/client/tsdown.client.ts` preset **不随包发布**，所以仓库外必须自己复刻上述 banner/intro/footer。
-- `require('react')` 得到宿主单例；官方 `@deepseek-ai/dsh-client-ui-primitives` 在默认白名单里，**直接 require**，不要写成 external。
+- `require('react')` 得到宿主单例；`require('@deepseek-ai/dsh-client-ui-primitives/client')` 由宿主 client runtime 装载（`dsh.client.immediately` 的动态插件包，loader 的 `stripClientSuffix` 把 `/client` 归一成包 id），**直接 require**，不要写成 external。
 - client bundle 内 `export const inject = ['slots','layout','locale']` 是 **cordis 服务名**，与 `package.json` 的 `dsh.client.inject`（包名图）是两件事。
 - CSS：用 `.module.css` + 主题变量 `--dsw-*`，由构建注入 `<style data-plugin="dsh-skill-scope" data-plugin-css="dsh-skill-scope/styles.module.css">`。**两个属性都要写**：宿主 `window.__ModuleLoader__` 卸载模块时按 `style[data-plugin=<id>]` 找到元素、再用其 `data-plugin-css` 判定归属（`dsh-client-modules/lib/client.js:499`）；首方样板见 `dsh-client-ui-chat/lib/client.js:1383-1389`（`tag.dataset.plugin = '<pkg>'; tag.dataset.pluginCss = '<pkg>/X.module.css'`）。
 - 槽位注册必须走官方两段式 `ctx.slots.inject(key, () => ctx.slots.register({...}, Component))`（首方先例：`dsh-client-ui-chat`、`dsh-client-ui-layout`、`dsh-client-ui-session` 均为该写法）；`register` 做装载期校验并可抛出，卸载级联由它自己管理。
@@ -644,7 +648,7 @@ window.__ModuleLoader__.load({
 
 28. **上游自己禁用模型调用的 Skill 行只读、可标注、不参与 override**。上游写 `disable-model-invocation: true` 时，遮蔽与否都改变不了模型能否调用它（不变量 7 的 shadow 只是把同一个字段置 `false`），因此：① 面板不给开关，行上同时标出原因（**锁形图标 + 短文案**，短文案必须自带「谁禁的」——「skill 内已禁用」，只说「不可由模型调用」会让收起态与「用户亲手关掉的行」长得一样；完整理由进 `title` 与展开区——`title` 需要悬停、且挂在不可聚焦的 `span` 上，触屏与读屏只有展开区）；② 该行状态恒为「关」，并且**计进分母、不计进分子**，使段头数字与可见卡片数一致；③ 不挂「与全局不同」——它的状态不是本工程的决议。两级判定：工作区路由额外返回 `upstreamModelInvocable`（`src/routes/handlers.ts` 的 `upstreamModelInvocableOf`），全局清单行直接采信 `modelInvocable`；**只存在于 agent 层的行**会被本插件的 shadow 覆盖成 `false`，所以要先算「本插件遮蔽集」（`maskedSkillNames` = `hiddenNames` 对当前清单与生效策略的结果）把这一类排除。**残留键**：读取侧忽略它们（行只读，值无意义），保存侧剔除新键（`withoutUpstreamDisabledSkills` / `withoutUpstreamDisabledNames`），历史键保留不删 —— 用户曾经的决定仍可追溯，代价是上游哪天放开时旧偏好会复活一次。
 
-29. **被隐藏 MCP server 的 system prompt 说明段落必须被顶掉**（5.4）。`mcp:<server>` 的 `text` 是无参闭包（`dsh-mcp-client/src/server-context.ts:47`），宿主无法按 Agent 过滤 ⇒ 由本插件在当前 Agent 作用域注册同名段落覆盖它：正文段与 `mcp:<server>:tools` 目录段**都写成空串，并同时传 `replacement: ''`**——空串让段落从渲染结果里消失，`replacement: ''` 压掉宿主自动生成的「上一版不再适用」通知（否则那句会带着内部段落名 `mcp:<server>` 每轮复述），合起来的效果是「该 MCP 的一切文字痕迹都消失」——新会话零更新，已提交过原文的会话收到一条内容为空的 system 更新把旧节点就地替换。隐藏集 key 未变时不重注册；**先注册后释放**；半注册必须回滚再抛。`systemPrompt` 不进 `inject`（无该服务的 profile 会停在 waiting），走 `agent.ctx.get('systemPrompt')` 惰性解析，取不到则 warn + no-op。本插件**不管** `## MCP resource servers` 名单里的 server 名（`dsh-mcp-resources` 只看层），也不改变该 server 的连接状态与计费。
+29. **被隐藏 MCP server 的 system prompt 说明段落必须被顶掉**（5.4）。`mcp:<server>` 的 `text` 是无参闭包（`dsh-mcp-client/src/server-context.ts:47`），宿主无法按 Agent 过滤 ⇒ 由本插件在当前 Agent 作用域注册同名段落覆盖它：正文段与 `mcp:<server>:tools` 目录段**都写成空串，并同时传 `replacement: ''`**——空串让段落从渲染结果里消失，`replacement: ''` 压掉宿主自动生成的「上一版不再适用」通知（否则那句会带着内部段落名 `mcp:<server>` 每轮复述），合起来的效果是「该 MCP 的一切文字痕迹都消失」——新会话零更新，已提交过原文的会话收到一条内容为空的 system 更新把旧节点就地替换。**第二条路径是段落退役**：覆盖注册本身被销毁、且同名已无其他可见注册时，宿主按 `retirement` 发通知；不传就用默认文案（含内部段落名 `mcp:<server>`），传空串会让宿主注册时直接抛错 ⇒ 必须传非空且不含 server 名的通用文案（`src/agent/prompt.ts` 的 `RETIREMENT_NOTICE`）。该字段 `0.2.3-alpha.1` 才有，更早的宿主上被静默忽略（仍印默认文案），见 `docs/host-api-migration.md` §4.4。隐藏集 key 未变时不重注册；**先注册后释放**；半注册必须回滚再抛。`systemPrompt` 不进 `inject`（无该服务的 profile 会停在 waiting），走 `agent.ctx.get('systemPrompt')` 惰性解析，取不到则 warn + no-op。本插件**不管** `## MCP resource servers` 名单里的 server 名（`dsh-mcp-resources` 只看层），也不改变该 server 的连接状态与计费。
 
 ---
 
@@ -1091,7 +1095,7 @@ DSH 由 `0.2.1-alpha.5` 升到 `0.2.1-rc.2`（cordis 由 `4.0.5-alpha.2` 升到 
 | 策略生效时机 | 首次模型请求时锁定工作区策略 | **回合边界生效**（v1.4 修正）：`agent/created` 首次落地，此后每次保存重新落地、下一回合生效；两层一起读，因此运行中会话里改全局策略也从它的下一回合起生效（不再等新会话） |
 | 全局清单 | 无 | 新增，取 `snapshot({})`，不含工程技能 |
 | preset 层技能 | 明示不覆盖 | 并入工作区层视图（关闭能力待探针 1 确认） |
-| MCP 清单 | 只从全局工具名前缀反推，显式排除作用域内 MCP | 工具名前缀（按作用域）∪ loader 行 `serverName`；loader-only 只读；作用域内 MCP 归工作区层 |
+| MCP 清单 | 只从全局工具名前缀反推，显式排除作用域内 MCP | 工具名前缀（按作用域）∪ loader 行 `serverName` ∪ `mcpManager.list()`；无工具的 server 只读；作用域内 MCP 归工作区层 |
 | 生效挂点 | 在装配内注册并重跑一次装配 | 前移到装配之前的注入点，不重跑（见 5.2） |
 
 ---
@@ -1484,3 +1488,45 @@ prompt 里 `### MCP server: stitch\n\n…` 的全文仍在。只做前两层的�
 - **连接与计费不停**：本层只改 prompt 文字，不断开 transport，也不阻止 OAuth/远端计费。
 - **实验只覆盖「段落覆盖」本身**：探针未跑完整 Agent 循环，未验证「首轮装配即生效」在真实会话里的表现
   （按 3.7 的 serial 屏障推断成立，属待实测）。
+
+### 13.17 v2.7（2026-11-29：宿主 API 迁移落地 + 兼容面按实测收紧，发版 0.5.0）
+
+**一、起因**
+
+拿到了宿主升级指南（`docs/upgrade-guide/`）与逐包 `.d.ts` 证据后，对「哪些旧接口会废弃」做了一次全量审计，
+结论落在 `docs/host-api-migration.md`（含速览表、逐条证据与真机验证）。本节只记**改了行为与声明**的部分。
+
+**二、改动**
+
+- **工具面按代探测**：`0.2.3-alpha.3` 删掉了 `tools.view()` / `tools.schemas()`，改为 `visible()` / `names()` / `getAll()`
+  （`getAll` 经 `selectRoot`，PTC root 下只剩程序入口）。`src/inventory/mcp.ts` 的探测链定为
+  `visible → view().visible → schemas → names().known → getAll`：`getAll` 必须排最后，否则它会用一个非 `null`
+  的短列表吞掉 `names().known`，让面板谎报「没有工具」。**不是**「删掉旧档」——`0.2.2-rc.5` … `0.2.3-alpha.2`
+  上 `schemas`/`view` 是**唯一**可用的路径（与 13.9 的「按代探测」同一口径）。
+- **段落退役通知**：覆盖注册被销毁且同名无其他可见注册时，宿主按 `retirement` 发通知；不传就印默认文案
+  （含内部段落名 `mcp:<server>`），传空串则注册时抛 `TypeError`。改为非空通用文案 `RETIREMENT_NOTICE`，见不变量 29。
+- **MCP 清单两个来源 + 订阅**：除 loader 行外并入 `ctx.mcpManager.list()`（Settings 里配的 server 不产生 loader 行），
+  并用 `ctx.mcpManager.watch(signal)` 驱动重落地。订阅**必须**走 `ctx.inject(['mcpManager'], …)`：
+  本插件排在 `mcp-manager` 之前装配，同步 `ctx.get` 拿到 `undefined`，订阅会静默不建立（真机实测抓到的缺陷）。
+- **客户端三件事**：`ui-primitives` 改 `/client` 子路径（宿主 75 个 client 产物一致做法，浏览器侧 `stripClientSuffix` 归一）；
+  React 18 → 19 编译；`dsh.client.inject` 补 `@deepseek-ai/dsh-client-ui-primitives`。
+- **`engines.dsh` 下限抬到 `>=0.2.3-alpha.1`**（上界不变 `<0.4.0-0`）：`retirement` 是 `0.2.3-alpha.1` 才有的字段，
+  更早的宿主上它被静默忽略、退役仍会印含 `mcp:<server>` 的默认文案 ⇒ 既然声明支持，就必须支持得干净。
+- **`peerDependencies.react` 放宽为 `^18.2.0 || ^19.3.1`**：`@deepseek-ai/dsh-web-frontend@0.2.2-rc.5` 的 dist 里实装的是
+  React `18.3.1`，`0.2.3-alpha.3` 起是 19.3；本插件只用 `useState`/`useEffect`/`useCallback`/`useRef`/`useSyncExternalStore`，
+  两代都成立。devDeps 与 `@types/react` 仍是 19.3（只用于编译）。
+- **`peerDependencies.@deepseek-ai/cordis` 改为 `>=4.1.0 <5.0.0-0`**：原值 `4.0.6-alpha.1 || 4.1.0` 排除了
+  `0.2.3-alpha.3` 实装的 `4.2.0-alpha.2`。它不参与加载判定（有 `engines.dsh` 时 peer 被忽略，见 13.8），但声明要真。
+- 版本号 **0.5.0**：抬下限属破坏性变更（不再装到 `0.2.2-rc.x`）。
+
+**三、验证**
+
+- `pnpm run check` 通过：`tsc --noEmit` 干净、build 成功、**25 文件 486 条**全绿。
+- 真机（隔离 home，`DSH_HOME=/tmp/dsh-verify2` + `--port 3099`）：装载、四条路由、清单（3 台 server / 174 条 skill）、
+  客户端产物、watch trace 逐项复现；`relaunched` 出现，启动日志无 unhandled。
+- 变异验证：watch 基线「成功后才推进」、读取 effect 的 `current` 守卫两条都被抓红。
+
+**四、残余风险**
+
+见 `docs/host-api-migration.md` §7（10 条），要点：无浏览器渲染断言；Settings 路径只有单测；
+`names().known` 是 `restrict` 前的全集，若上游删掉前四档会显示回退（不崩）。

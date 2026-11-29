@@ -79,7 +79,7 @@ describe('classifyMcp', () => {
   it('keeps overlapping trailing underscores under their configured server', () => {
     const name = 'mcp__a____lookup'
     expect(classifyMcp({
-      scopeToolNames: [name], restrictableNames: new Set([name]), loaderServers: ['a_', 'a__'],
+      scopeToolNames: [name], restrictableNames: new Set([name]), configuredServers: ['a_', 'a__'],
     }).map(row => [row.serverName, row.toolNames, row.restrictable])).toEqual([
       ['a_', [], false], ['a__', [name], true],
     ])
@@ -88,7 +88,7 @@ describe('classifyMcp', () => {
     const name = 'mcp__foo__bar__lookup'
     expect(classifyMcp({
       scopeToolNames: [name], ownToolNames: [name],
-      restrictableNames: new Set([name]), loaderServers: ['foo', 'foo__bar'],
+      restrictableNames: new Set([name]), configuredServers: ['foo', 'foo__bar'],
     })).toEqual([
       { serverName: 'foo', toolCount: 0, toolNames: [], source: 'global', restrictable: false, loaded: false },
       { serverName: 'foo__bar', toolCount: 1, toolNames: [name], source: 'scope', restrictable: true, loaded: true },
@@ -98,7 +98,7 @@ describe('classifyMcp', () => {
   it('requires an exact separator boundary and falls back for unknown servers', () => {
     const rows = classifyMcp({
       scopeToolNames: ['mcp__foobar__lookup', 'mcp__unknown__nested__lookup'],
-      restrictableNames: new Set(), loaderServers: ['foo'],
+      restrictableNames: new Set(), configuredServers: ['foo'],
     })
     expect(rows.map(row => [row.serverName, row.toolCount])).toEqual([
       ['foo', 0], ['foobar', 1], ['unknown', 1],
@@ -108,7 +108,7 @@ describe('classifyMcp', () => {
     const rows = classifyMcp({
       scopeToolNames: ['mcp__gbrain__search', 'mcp__codegraph__x'],
       restrictableNames: new Set(['mcp__gbrain__search']),
-      loaderServers: [],
+      configuredServers: [],
     })
     expect(rows).toEqual([
       {
@@ -134,7 +134,7 @@ describe('classifyMcp', () => {
     const rows = classifyMcp({
       scopeToolNames: [],
       restrictableNames: new Set(),
-      loaderServers: ['ghost'],
+      configuredServers: ['ghost'],
     })
     expect(rows).toEqual([
       {
@@ -153,7 +153,7 @@ describe('classifyMcp', () => {
     const rows = classifyMcp({
       scopeToolNames: [],
       restrictableNames: new Set(),
-      loaderServers: [],
+      configuredServers: [],
       ownToolNames: ['mcp__local__x'],
     })
     expect(rows).toEqual([
@@ -172,7 +172,7 @@ describe('classifyMcp', () => {
     const rows = classifyMcp({
       scopeToolNames: ['mcp__gbrain__search'],
       restrictableNames: new Set(['mcp__gbrain__search']),
-      loaderServers: ['gbrain'],
+      configuredServers: ['gbrain'],
       ownToolNames: ['mcp__gbrain__search'],
     })
     expect(rows).toEqual([
@@ -193,7 +193,7 @@ describe('classifyMcp', () => {
     const rows = classifyMcp({
       scopeToolNames: ['read_file', 'mcp__ghost__'],
       restrictableNames: new Set(),
-      loaderServers: ['solo'],
+      configuredServers: ['solo'],
     })
     expect(rows).toEqual([
       {
@@ -213,7 +213,7 @@ describe('classifyMcp', () => {
     const rows = classifyMcp({
       scopeToolNames: ['mcp__gbrain__search', 'mcp__gbrain__capture', 'mcp__gbrain__put_page'],
       restrictableNames: new Set(),
-      loaderServers: [],
+      configuredServers: [],
     })
     expect(rows).toEqual([
       {
@@ -231,7 +231,7 @@ describe('classifyMcp', () => {
     const rows = classifyMcp({
       scopeToolNames: ['mcp__zeta__a', 'mcp__alpha__b'],
       restrictableNames: new Set(['mcp__alpha__b']),
-      loaderServers: ['mid'],
+      configuredServers: ['mid'],
     })
     expect(rows.map((row) => row.serverName)).toEqual(['alpha', 'mid', 'zeta'])
   })

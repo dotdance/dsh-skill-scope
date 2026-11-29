@@ -9,7 +9,7 @@ function deps(): RouteDeps {
     states: {} as RouteDeps['states'],
     skills: { snapshot: async () => ({ skills: [], complete: true }) },
     tools: { schemas: () => [], view: () => ({ restrictableNames: new Set<string>() }) },
-    loaderServers: async () => [],
+    configuredServers: async () => [],
     logger: { warn: () => {} },
     ctx: { get: () => undefined, logger: { warn: () => {} } },
     reapplyAfterSave: async () => {},

@@ -36,7 +36,7 @@ function makeDeps(tools: unknown): RouteDeps {
     states: new AgentStates(),
     skills: { snapshot: async () => ({ skills: [], complete: true }) },
     tools: tools as RouteDeps['tools'],
-    loaderServers: async () => [],
+    configuredServers: async () => [],
     logger,
     ctx: { get: () => undefined, logger } as unknown as PluginContextLike,
     reapplyAfterSave: async () => {},
@@ -163,6 +163,23 @@ describe('tools 服务代际兼容', () => {
     if (!result.ok) return
     expect(result.value.inventory.mcps.map((row) => row.serverName)).toEqual(['codegraph'])
     expect(result.value.inventory.mcps[0]?.restrictable).toBe(true)
+  })
+
+  it('names().known 排在 getAll 之前：PTC root 只剩 run_code 时仍能列出 server', async () => {
+    // `getAll` 过 `selectRoot`，PTC profile 只回程序入口（`run_code`）。它返回**非 null**
+    // 的数组，所以只要排在 `names().known` 之前，`known` 就永远轮不到——面板会说
+    // 「这台 server 没有工具」，而实际上工具都在。宁可偏多（known 含被挡掉的名字），
+    // 不能偏少：用户要靠这一行把 server 打开。
+    const tools = {
+      getAll: () => [{ name: 'run_code' }],
+      names: () => ({ known: new Set(['mcp__codegraph__codegraph_explore']) }),
+    }
+    const result = await handleGlobal(null, makeDeps(tools))
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.value.inventory.mcps.map((row) => row.serverName)).toEqual(['codegraph'])
+    // 没有 `restrictable` 就只读：这里 names() 没给 restrictable，面板不该谎称可关。
+    expect(result.value.inventory.mcps[0]?.restrictable).toBe(false)
   })
 
   it('names() 自己抛错时不逃逸成 internal', async () => {

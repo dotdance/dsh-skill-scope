@@ -179,7 +179,7 @@ function makeDeps(options: {
       schemas: () => tools,
       view: () => ({ restrictableNames: new Set(tools.map((tool) => tool.name)) }),
     },
-    loaderServers: async () => [],
+    configuredServers: async () => [],
     logger: { warn: (message) => warnings.push(message) },
     ctx: ctx as unknown as PluginContextLike,
     reapplyAfterSave: async () => {
@@ -248,18 +248,22 @@ describe('handleGlobal', () => {
     })
   })
 
-  it('treats a rejecting loaderServers as an empty list and warns', async () => {
+  it('treats a rejecting configuredServers as an empty list and warns', async () => {
     const { deps, warnings } = makeDeps()
     const failing: RouteDeps = {
       ...deps,
-      loaderServers: async () => {
+      configuredServers: async () => {
         throw new Error('ENOENT: loader registry unreadable')
       },
     }
     const out = await handleGlobal({}, failing)
     expect(out.ok).toBe(true)
-    // 断言真实消息片段（「loader server 列表」），不假设实现用的 Identifier 名。
-    expect(warnings.some((message) => message.includes('loader server'))).toBe(true)
+    /*
+     * 断言真实消息片段，不假设实现用的 Identifier 名。
+     * 文案在 2026-11-29 改过：清单来源已不止 loader 行（还有 `mcpManager.list()`），
+     * 旧文案「读取 loader server 列表失败」说错了来源。
+     */
+    expect(warnings.some((message) => message.includes('已配置 MCP server 列表失败'))).toBe(true)
   })
 
   /*

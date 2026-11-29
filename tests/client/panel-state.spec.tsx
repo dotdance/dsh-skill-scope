@@ -16,16 +16,45 @@ const load = async (): Promise<Value> => ({ revision: 'r1', names: [] })
 const toggle = (v: Value): Value => v
 const strict = ({ children }: { children: ReactNode }): ReactNode => <StrictMode>{children}</StrictMode>
 
-it('loads after StrictMode setup-cleanup-setup and ignores the first setup response', async () => {
+it('loads under StrictMode, where the app shell mounts panels', async () => {
+  const { result } = renderHook(
+    () => usePolicyPanel({ load, save: async (_base, next) => next, toggle }),
+    { wrapper: strict },
+  )
+  await waitFor(() => expect(result.current.value).toEqual({ revision: 'r1', names: [] }))
+})
+
+/*
+ * **为什么这里不测「StrictMode 重放的第一次响应被放弃」**：那要求 React 在挂载期
+ * setup → cleanup → setup 地重放 effect，而该行为在 RTL + React 19.3.1 下**探针结论
+ * 不一致** —— 一个只有 `useEffect(…, [])` 的探针看到重放（`setup, cleanup, setup`），
+ * 同一个树里放 `usePolicyPanel` 却只调了一次 `load`。拿不准的行为不能当测试前提。
+ *
+ * 于是改用与 React 版本无关的确定性触发：一次在途读取被 `refresh()` 顶掉。它测的是
+ * 读取 effect 自己的清理守卫（`src/client/panel-state.ts:131` 的 `current` 与
+ * `:156-158` 的 cleanup）—— 同一道防线，只是触发方式不依赖 React 的内部行为。
+ * 变异验证：把 `if (current && alive.current)` 改成只判 `alive.current`，本用例即红。
+ */
+it('drops an in-flight load superseded by a refresh', async () => {
   const abandoned = deferred<Value>()
   const active = deferred<Value>()
   let reads = 0
-  const read = (): Promise<Value> => ++reads === 1 ? abandoned.promise : active.promise
-  const { result } = renderHook(() => usePolicyPanel({ load: read, save: async (_base, next) => next, toggle }), { wrapper: strict })
+  const read = (): Promise<Value> => (++reads === 1 ? abandoned.promise : active.promise)
+  const { result } = renderHook(() => usePolicyPanel({ load: read, save: async (_base, next) => next, toggle }))
+  expect(reads).toBe(1)
+  await act(async () => {
+    await result.current.refresh()
+  })
   expect(reads).toBe(2)
-  await act(async () => { active.resolve({ revision: 'new', names: ['active'] }); await active.promise })
+  await act(async () => {
+    active.resolve({ revision: 'new', names: ['active'] })
+    await active.promise
+  })
   expect(result.current.value).toEqual({ revision: 'new', names: ['active'] })
-  await act(async () => { abandoned.resolve({ revision: 'old', names: [] }); await abandoned.promise })
+  await act(async () => {
+    abandoned.resolve({ revision: 'old', names: [] })
+    await abandoned.promise
+  })
   expect(result.current.value).toEqual({ revision: 'new', names: ['active'] })
 })
 

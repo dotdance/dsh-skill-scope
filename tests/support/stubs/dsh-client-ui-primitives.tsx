@@ -5,17 +5,18 @@ import type { ReactNode } from 'react'
  *
  * ## 为什么需要它
  *
- * 这个包属于宿主 client baseline 的**种子模块**：官方语义是「由宿主 shell 在**运行期**
- * 提供，插件不安装它、也不打包它」，因此它**不需要**出现在 `dsh.client.external` 里。
+ * 这个包由宿主 client runtime 在**运行期**提供（`dsh.client.immediately` 的动态插件包），
+ * 插件不安装它、也不打包它，因此它**不需要**出现在 `dsh.client.external` 里。
  * 构建侧（rolldown）把它标成 neverBundle，产物里留下
- * `require("@deepseek-ai/dsh-client-ui-primitives")`，这是对的。
+ * `require("@deepseek-ai/dsh-client-ui-primitives/client")`，这是对的。
  *
  * 但**测试环境里没有这个 require**。实测：
  * - 本仓库的 `node_modules/@deepseek-ai/` 下**没有**这个包（它只出现在全局 pnpm store）；
  * - Vite 的解析比 Node 严格，直接从 `src/client/parts.tsx` import 它会报
  *   `Failed to resolve import "@deepseek-ai/dsh-client-ui-primitives"`，整个 DOM 用例文件无法加载；
- * - 就算把它 alias 到全局 store 里那份真实实现也不可行：那份解析出来的 **React 是 19.x**，
- *   而本仓库钉的是 React 18.3.1 —— 两套 React 同时加载会让 hooks 直接崩。
+ * - 就算把它 alias 到全局 store 里那份真实实现也不可行：那是另一个安装的副本，
+ *   解析结果不受本仓库 `package.json` 约束（React 版本已与仓库同为 19.x，但副本内容随宿主升级而变），
+ *   用例会跟着宿主漂移。
  *
  * 所以替身是正解：只提供本插件真正用到的成员（目前只有 `Tag`），保持 DOM 结构最小，
  * 让面板用例测的是**我们自己的**渲染逻辑（「来源标签」文案与位置），而不是第三方组件的内部分支。

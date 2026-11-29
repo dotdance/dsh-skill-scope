@@ -49,7 +49,7 @@ import { defineConfig, type UserConfig } from 'tsdown'
 const PLUGIN_ID = '@dotdance/dsh-skill-scope'
 
 const CLIENT_NEVER_BUNDLE = [
-  '@deepseek-ai/dsh-client-ui-primitives',
+  '@deepseek-ai/dsh-client-ui-primitives/client',
 ] as const
 
 /**

@@ -50,6 +50,13 @@ describe('覆盖内容', () => {
     // `replacement: ''` 是**必须**的：不传的话宿主会补一句
     // `The earlier instructions from mcp:stitch no longer apply.`，连内部段落名一起写进 prompt。
     expect(registered.map((section) => section.replacement)).toEqual(['', ''])
+    // `retirement` 是**另一条**通知路径：段落一个同名可见注册都不剩时，宿主取最后一次
+    // 被销毁的定义上的 `retirement`（`dsh-system-prompt/lib/index.js:636`）。给通用文案，
+    // 既不留 server 名，也不会踩「空串抛 TypeError」那条（`:483`）。
+    const retirement = registered.map((section) => section.retirement)
+    expect(retirement).toEqual(['This MCP server is no longer available.', 'This MCP server is no longer available.'])
+    // 段落名不在这句文案里（内部名 `mcp:<server>` 会原样进 prompt）。
+    expect(retirement.some((text) => text?.includes('mcp:'))).toBe(false)
   })
 })
 

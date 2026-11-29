@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it, vi } from 'vitest'
-import { assemble, readLoaderServers, type AssemblyContext } from '../src/assembly.ts'
+import { assemble, readConfiguredServers, watchManagerServers, type AssemblyContext } from '../src/assembly.ts'
 import { apply, inject, name } from '../src/index.ts'
 import { makeFakeCtx, type FakeContext } from './support/fake-ctx.ts'
 
@@ -207,12 +207,18 @@ describe('assemble：路由接线', () => {
 
     const assembly = assemble(ctx as unknown as AssemblyContext)
     expect(registered).toEqual([])
-    expect(ctx.pendingInjects).toHaveLength(1)
+    /*
+     * 两条可选嵌套注入：`connection`（4 条路由）与 `mcpManager`（配置变化订阅）。
+     * 后者不能退回同步 `ctx.get('mcpManager')`：真机上 manager 比本插件晚挂载，
+     * 同步读只会拿到 undefined，订阅静默不建立（真机实测 `manager=undefined`）。
+     */
+    expect(ctx.pendingInjects).toHaveLength(2)
 
     // 宿主在装配之后才提供 connection：依赖齐了，回调才跑。
     ctx.provide('connection', perRouteConnection(registered, []))
     expect(registered).toHaveLength(4)
-    expect(ctx.pendingInjects).toEqual([])
+    // `mcpManager` 仍未到位 → 订阅还没建，只剩这一条待办。
+    expect(ctx.pendingInjects).toHaveLength(1)
 
     await assembly.disposeRoutes()
   })
@@ -259,7 +265,7 @@ describe('assemble：事件接线', () => {
   })
 })
 
-describe('readLoaderServers', () => {
+describe('readConfiguredServers', () => {
   it('keeps only @deepseek-ai/dsh-mcp-client rows and reads their serverName', async () => {
     const ctx = makeFakeCtx(
       hostServices({
@@ -273,13 +279,55 @@ describe('readLoaderServers', () => {
       }),
     )
 
-    const rows = await readLoaderServers(ctx as unknown as AssemblyContext)()
+    const rows = await readConfiguredServers(ctx as unknown as AssemblyContext)()
     expect([...rows].sort()).toEqual(['context7', 'gbrain'])
   })
 
   it('returns an empty list when the loader is absent', async () => {
     const ctx = makeFakeCtx(hostServices())
-    await expect(readLoaderServers(ctx as unknown as AssemblyContext)()).resolves.toEqual([])
+    await expect(readConfiguredServers(ctx as unknown as AssemblyContext)()).resolves.toEqual([])
+  })
+
+  it('merges mcpManager entries and skips retained records of removed servers', async () => {
+    // Settings 暴露的是 manager 的 `Config.servers`，那条路径**不产生 loader 行**：
+    // 只读 loader 会把这类 server 当成不存在，既不收窄工具也不撤 prompt 段落。
+    // `list()` 还会带出「条目已删、实例没能确认关闭」的残留记录（`configured: false`），
+    // 那些名字不该出现在面板里。
+    const ctx = makeFakeCtx(
+      hostServices({
+        loader: {
+          entries: () => [{ options: { name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'gbrain' } } }],
+        },
+        mcpManager: {
+          list: () => [
+            { name: 'gbrain', configured: true, status: { state: 'connected' } },
+            { name: 'from-settings', configured: true, status: { state: 'connected' } },
+            { name: 'gone', configured: false, status: { state: 'failed', reason: 'cleanup' } },
+          ],
+        },
+      }),
+    )
+
+    const rows = await readConfiguredServers(ctx as unknown as AssemblyContext)()
+    // 去重：`gbrain` 同时来自 loader 行与 manager，只出现一次。
+    expect(rows).toEqual(['gbrain', 'from-settings'])
+  })
+
+  it('ignores a mcpManager whose list() throws', async () => {
+    const ctx = makeFakeCtx(
+      hostServices({
+        loader: {
+          entries: () => [{ options: { name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'gbrain' } } }],
+        },
+        mcpManager: {
+          list: () => {
+            throw new Error('manager exploded')
+          },
+        },
+      }),
+    )
+
+    await expect(readConfiguredServers(ctx as unknown as AssemblyContext)()).resolves.toEqual(['gbrain'])
   })
 
   it('returns an empty list when the loader throws, instead of failing the route', async () => {
@@ -294,7 +342,7 @@ describe('readLoaderServers', () => {
     )
 
     // loader 读不出来只该少几行只读项，不能让整条 `/workspace` 路由 500。
-    await expect(readLoaderServers(ctx as unknown as AssemblyContext)()).resolves.toEqual([])
+    await expect(readConfiguredServers(ctx as unknown as AssemblyContext)()).resolves.toEqual([])
   })
 })
 
@@ -314,9 +362,10 @@ describe('plugin entry：apply 接线', () => {
 
     expect(registered.length).toBe(4)
     expect(ctx.listeners.has('agent/created')).toBe(true)
-    // 三条 effect：`apply` 自己的两条（disposeHooks / disposeRoutes）
-    // 加 `installAgentHooks` 内部那条 `ctx.effect(() => stopAll)`（src/agent/hooks.ts:331）。
-    expect(ctx.effects.length).toBe(3)
+    // 四条 effect：`apply` 自己的两条（disposeHooks / disposeRoutes）、
+    // `installAgentHooks` 内部那条 `ctx.effect(() => stopAll)`（src/agent/hooks.ts:331），
+    // 以及本次新增的 `mcpManager.watch` 订阅（配置变化即时生效）。
+    expect(ctx.effects.length).toBe(4)
   })
 
   it('applies without any optional service present', () => {
@@ -325,5 +374,298 @@ describe('plugin entry：apply 接线', () => {
     expect(() => apply(ctx as unknown as Context)).not.toThrow()
     // 硬依赖缺失是宿主 inject 的责任；这里只验证可选缺失不炸。
     expect(ctx.listeners.has('agent/created')).toBe(true)
+  })
+})
+
+/**
+ * 可控的 `AsyncIterable`：测试自己决定什么时候推下一批视图，以及什么时候结束。
+ *
+ * 不用真实 `mcpManager`：要测的是「名字集合变了才回调」这条判据，与连接状态机无关。
+ * 手写而不是攒数组，是因为要断言「推送 → 回调」的**时序**（推一批、让出微任务、再看结果），
+ * 攒数组只能测到最终值、测不到「状态变化不触发回调」。
+ */
+function pushable<T>(): { push(value: T): void; end(): void; iterable: AsyncIterable<T> } {
+  const buffer: T[] = []
+  let wake: (() => void) | null = null
+  let done = false
+  const iterable: AsyncIterable<T> = {
+    [Symbol.asyncIterator](): AsyncIterator<T> {
+      return {
+        async next(): Promise<IteratorResult<T>> {
+          for (;;) {
+            const value = buffer.shift()
+            if (value !== undefined) return { value, done: false }
+            if (done) return { value: undefined, done: true }
+            await new Promise<void>((resolve) => {
+              wake = resolve
+            })
+          }
+        },
+        async return(): Promise<IteratorResult<T>> {
+          done = true
+          wake?.()
+          return { value: undefined, done: true }
+        },
+      }
+    },
+  }
+  return {
+    push: (value) => {
+      buffer.push(value)
+      wake?.()
+    },
+    end: () => {
+      done = true
+      wake?.()
+    },
+    iterable,
+  }
+}
+
+/** 让出若干次微任务：`for await` 的推进与 `await onChange()` 都在微任务里。 */
+async function flush(times = 4): Promise<void> {
+  for (let index = 0; index < times; index += 1) await Promise.resolve()
+}
+
+/**
+ * 装配 ctx 的最小替身。
+ *
+ * `inject` **同步**执行回调：`watchManagerServers` 用的是 `ctx.inject(['mcpManager'], …)`
+ * 订阅，不是同步 `ctx.get('mcpManager')` —— 真机上 `mcpManager` 在本插件装配**之后**才挂载，
+ * 同步读只会拿到 `undefined`（真机实测 `manager=undefined watch=absent`），于是订阅静默不建立。
+ * 替身若不同步跑回调，就把被测的那条边整段跳过了：测试全绿而线上毫无作用。
+ *
+ * 与真 cordis 一致，替身**收下并转发回调返回的 disposer**（`disposeInjections`），
+ * 也支持 `replaceManager`：服务换人时先跑旧 disposer、再用新服务跑一次注入回调 ——
+ * 「每代订阅各用一个 `AbortController`」那条约束只有这样才测得到。
+ */
+type WatchCtx = AssemblyContext & {
+  disposeInjections: () => void
+  replaceManager: (next: unknown) => void
+}
+
+function watchCtx(
+  manager: unknown,
+  logger: { info: () => void; warn: (message: string) => void } = { info: () => {}, warn: () => {} },
+): WatchCtx {
+  let current = manager
+  const callbacks: Array<() => () => unknown> = []
+  let disposers: Array<() => unknown> = []
+  const ctx = {
+    get: (service: string): unknown => (service === 'mcpManager' ? current : undefined),
+    inject: (_names: readonly string[], callback: () => () => unknown): void => {
+      callbacks.push(callback)
+      disposers.push(callback())
+    },
+    logger,
+    /** 模拟 cordis 卸载注入回调。 */
+    disposeInjections: (): void => {
+      for (const dispose of disposers) dispose()
+      disposers = []
+    },
+    /** 模拟 cordis 在服务换人时的两段动作：先跑旧 disposer，再用新服务注入一次。 */
+    replaceManager: (next: unknown): void => {
+      for (const dispose of disposers) dispose()
+      disposers = []
+      current = next
+      for (const callback of callbacks) disposers.push(callback())
+    },
+  }
+  return ctx as unknown as WatchCtx
+}
+
+describe('watchManagerServers：配置变化驱动', () => {
+  it('只有在**名字集合**变化时回调，状态变化不算变化', async () => {
+    const stream = pushable<unknown[]>()
+    const calls: number[] = []
+    const ctx = watchCtx({ list: () => [{ name: 'codegraph', configured: true }], watch: () => stream.iterable })
+
+    const dispose = watchManagerServers(ctx, async () => {
+      calls.push(1)
+    })
+    // 首个快照与 `list()` 相同 → 不回放：否则每次插件加载都白做一次全量重落地。
+    stream.push([{ name: 'codegraph', configured: true }])
+    await flush()
+    expect(calls).toHaveLength(0)
+
+    // 纯状态变化（连接中 → 已连接）名字集合没变 → 不回调。
+    stream.push([{ name: 'codegraph', configured: true, status: 'ready' }])
+    await flush()
+    expect(calls).toHaveLength(0)
+
+    // 新增一台 server → 一次回调。
+    stream.push([
+      { name: 'codegraph', configured: true, status: 'ready' },
+      { name: 'context7', configured: true },
+    ])
+    await flush()
+    expect(calls).toHaveLength(1)
+
+    // 同一批 server 换了顺序（用户在 Settings 里调整条目顺序）→ 可见性没变，不再回调。
+    stream.push([
+      { name: 'context7', configured: true },
+      { name: 'codegraph', configured: true },
+    ])
+    await flush()
+    expect(calls).toHaveLength(1)
+
+    dispose()
+    stream.end()
+  })
+
+  it('删除 server 与新增 server 一样触发；`configured: false` 的残留记录不算变化', async () => {
+    const stream = pushable<unknown[]>()
+    const calls: number[] = []
+    const ctx = watchCtx({
+      list: () => [{ name: 'a', configured: true }, { name: 'b', configured: true }],
+      watch: () => stream.iterable,
+    })
+    const dispose = watchManagerServers(ctx, async () => {
+      calls.push(1)
+    })
+
+    // 与 `list()` 相同的首个快照 → 不回放。
+    stream.push([{ name: 'a', configured: true }, { name: 'b', configured: true }])
+    await flush()
+    expect(calls).toHaveLength(0)
+
+    // 删掉一台 → 变化，回调一次。
+    stream.push([{ name: 'a', configured: true }])
+    await flush()
+    expect(calls).toHaveLength(1)
+
+    // 残留清理记录（用户已删、实例没关干净）**不进**名字集合 → 不算变化。
+    // 这一条是必须的：`list()` 会把这类记录一起带出来，若不过滤，删掉的 server
+    // 会每隔几次状态推送就重新触发一次重落地，而且面板上会重新出现。
+    stream.push([{ name: 'a', configured: true }, { name: 'b', configured: false }])
+    await flush()
+    expect(calls).toHaveLength(1)
+
+    dispose()
+    stream.end()
+  })
+
+  it('释放后不再回调', async () => {
+    const stream = pushable<unknown[]>()
+    const calls: number[] = []
+    const ctx = watchCtx({
+      list: () => [],
+      // 真实 `watch(signal)` 在 signal 中止时结束流（`dsh-mcp-manager` 的类型注释：
+      // "aborting ends only this stream"），替身照做。
+      watch: (signal: AbortSignal) => {
+        signal.addEventListener('abort', () => stream.end())
+        return stream.iterable
+      },
+    })
+    const dispose = watchManagerServers(ctx, async () => {
+      calls.push(1)
+    })
+    stream.push([])
+    await flush()
+    dispose()
+    // 让流真正结束再去推：真实 `watch` 的中止是异步收尾（manager 侧先中止、再结束迭代器），
+    // 同步推一条「结束之后」的视图并不存在，那样测到的是替身的缓冲语义而不是被测方的行为。
+    await flush()
+    stream.push([{ name: 'late', configured: true }])
+    await flush()
+    expect(calls).toHaveLength(0)
+  })
+
+  it('没有 mcpManager 或它没有 watch 时静默降级', () => {
+    const bare = watchCtx(undefined)
+    expect(() => watchManagerServers(bare, async () => {})()).not.toThrow()
+    // manager 在册但没有 `watch`（老 profile）：同样静默，不抛错、不订阅。
+    const managerOnlyList = watchCtx({ list: () => [] })
+    expect(() => watchManagerServers(managerOnlyList, async () => {})()).not.toThrow()
+  })
+
+  it('订阅断开时降级为 warn，不让异常冒出装配', async () => {
+    const warnings: string[] = []
+    const ctx = watchCtx(
+      {
+        list: () => [],
+        // 真实 manager 在 dispose 之后会结束流；这里模拟「流本身报错」。
+        watch: (): AsyncIterable<unknown> => ({
+          [Symbol.asyncIterator]: () => ({ next: async () => { throw new Error('manager disposed') } }),
+        }),
+      },
+      { info: () => {}, warn: (message: string) => warnings.push(message) },
+    )
+    const dispose = watchManagerServers(ctx, async () => {})
+    await flush(6)
+    expect(warnings.join('\n')).toContain('订阅 mcpManager 配置变化失败')
+    dispose()
+  })
+
+  it('重落地失败后**不推进基线**：同一名字集合的下一次推送仍会重试', async () => {
+    // 回归用例（2026-11-29 审查）：`last` 曾经在 `await onChange()` **之前**就被写成新值，
+    // 于是一次失败会把这个名字集合永久标成「已落地」，warn 里承诺的重试永不发生。
+    const stream = pushable<unknown[]>()
+    const calls: number[] = []
+    const warnings: string[] = []
+    let fail = true
+    const ctx = watchCtx(
+      { list: () => [], watch: () => stream.iterable },
+      { info: () => {}, warn: (message: string) => warnings.push(message) },
+    )
+    const dispose = watchManagerServers(ctx, async () => {
+      calls.push(1)
+      if (fail) throw new Error('policy store locked')
+    })
+
+    stream.push([{ name: 'codegraph', configured: true }])
+    await flush()
+    expect(calls).toHaveLength(1)
+    expect(warnings.join('\n')).toContain('下次推送时重试')
+
+    // 同一批 server 再推一次（真实场景：连接状态变化也会推全量）→ 必须重试。
+    fail = false
+    stream.push([{ name: 'codegraph', configured: true, status: 'ready' }])
+    await flush()
+    expect(calls).toHaveLength(2)
+
+    // 这次成功了，基线才前进：同一集合再推不重复落地。
+    stream.push([{ name: 'codegraph', configured: true, status: 'failed' }])
+    await flush()
+    expect(calls).toHaveLength(2)
+
+    dispose()
+    stream.end()
+  })
+
+  it('manager 被替换时旧订阅中止、新订阅接管（每代一个 AbortController）', async () => {
+    const first = pushable<unknown[]>()
+    const second = pushable<unknown[]>()
+    const calls: string[] = []
+    const ctx = watchCtx({
+      list: () => [],
+      watch: (signal: AbortSignal) => {
+        signal.addEventListener('abort', () => first.end())
+        return first.iterable
+      },
+    })
+    const dispose = watchManagerServers(ctx, async () => {
+      calls.push('first')
+    })
+    first.push([{ name: 'a', configured: true }])
+    await flush()
+    expect(calls).toEqual(['first'])
+
+    // 换人：cordis 先跑旧 disposer（旧 controller abort → 旧流结束），再注入新 manager。
+    ctx.replaceManager({
+      list: () => [],
+      watch: () => second.iterable,
+    })
+    /*
+     * 旧流这里不再推进：`pushable` 的 `end()` 之后还能塞值，测到的是替身的缓冲语义，
+     * 不是被测方的行为（真实 `watch` 在中止后不会再 yield）。要测的只有一件事 ——
+     * 新订阅拿到的是**新的** controller：共用同一个 signal 的话，它到这里已经哑掉。
+     */
+    second.push([{ name: 'b', configured: true }])
+    await flush()
+    expect(calls).toEqual(['first', 'first'])
+
+    dispose()
+    second.end()
   })
 })

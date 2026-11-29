@@ -35,6 +35,17 @@
  * | 已提交过原文的会话 | 产生一条 system 更新，把旧节点就地替换成空内容，旧的说明文字随之消失 |
  *
  * 目录段（`mcp:<server>:tools`）同理：空串 + `replacement: ''`。
+ *
+ * ## 还有第二条通知路径：段落退役
+ *
+ * `replacement` 只管「同名注册还在、文本变了」。当**一个同名可见注册都不剩**时（例如隐藏期间
+ * 那个 server 自己也被卸载了），宿主改用 `retirement`（`dsh-system-prompt/lib/index.js:636`）：
+ * 取「最后一次被销毁的定义」上的 `retirement`，没有就用默认文案
+ * `The earlier instructions from mcp:<server> no longer apply.`——同样把内部段落名带进 prompt。
+ *
+ * 这里**不能**用空串静默：注册时宿主会直接抛
+ * `TypeError: retirement for prompt section "…" requires nonempty literal text`（`:483`）。
+ * 所以给一句不含 server 名的通用文案（`RETIREMENT_NOTICE`），两头都满足。
  */
 
 /** systemPrompt 的段落定义最小面（只声明本插件用到的字段）。 */
@@ -52,7 +63,27 @@ export interface PromptSectionDefinition {
    * 连内部段落名一起写进 prompt）。本插件一律传空串：被隐藏的 server 不该留下任何字样。
    */
   replacement?: string
+  /**
+   * **段落彻底消失**（宿主不再看到任何同名可见注册）时发给「曾 admission 过它」的会话的通知。
+   *
+   * 与 `replacement` 不是同一路：`replacement` 管「同名注册仍在、文本变了」，`retirement`
+   * 管「一个都不剩了」。不传时宿主用默认文案 `The earlier instructions from mcp:<server>
+   * no longer apply.`——把 server 名写进 prompt。
+   *
+   * **不能传空串**：宿主在注册时直接抛
+   * `TypeError: retirement for prompt section "…" requires nonempty literal text`
+   * （`dsh-system-prompt/lib/index.js:483`）。所以这里给一句不含 server 名、不含内部段落名的
+   * 通用文案，达到「不留字样」的目的又不会触发校验。
+   */
+  retirement?: string
 }
+
+/**
+ * 段落退役通知的通用文案：不提 server 名、不提 `mcp:` 内部段落名。
+ *
+ * 只在「同名注册一个都不剩」时用得上（例如隐藏期间该 server 又被卸载）。
+ */
+const RETIREMENT_NOTICE = 'This MCP server is no longer available.'
 
 /**
  * 逐 Agent 惰性解析的 systemPrompt 注册面。
@@ -130,6 +161,8 @@ export async function applyPromptSuppression(input: {
             text: () => '',
             // 空串通知位：宿主不会再补「The earlier instructions from … no longer apply.」。
             replacement: '',
+            // 段落彻底消失时的通知：给通用文案，避免宿主默认那句把 server 名写进 prompt。
+            retirement: RETIREMENT_NOTICE,
           },
           input.agent,
         ),
@@ -142,6 +175,7 @@ export async function applyPromptSuppression(input: {
             interpolate: false,
             text: () => '',
             replacement: '',
+            retirement: RETIREMENT_NOTICE,
           },
           input.agent,
         ),

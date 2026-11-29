@@ -9,6 +9,35 @@ import type { McpToolFace } from './inventory/mcp.ts'
 import { registerRoutes, type FetchRegisterFace } from './routes/register.ts'
 import type { RouteDeps } from './routes/handlers.ts'
 import { asRecord, readFunction } from './shared/unknown.ts'
+import { appendFileSync } from 'node:fs'
+
+/**
+ * 真机排查用的可选追踪：设了 `DSH_SKILL_SCOPE_TRACE=<路径>` 才写文件，否则完全静默。
+ *
+ * 存在理由：`ctx.logger.info` 在 daemon 形态下不进 stdout（本机实测），
+ * 而「订阅是否真的建起来」这类判断只能靠外部可观测的落点。
+ *
+ * 同步写（`appendFileSync`）是刻意的：事件顺序是这段追踪唯一有价值的信息，
+ * 异步排队会把「先订阅后推送」这类顺序证据打散。代价是每次写阻塞事件循环一瞬，
+ * 因此仅在显式设了环境变量时启用。
+ * 写失败**不静默**：第一次失败报一次 `process.emitWarning` 后整体停用，
+ * 免得「开关看着生效、其实一个字都没写下来」。
+ */
+let traceFailed = false
+function traceWatch(line: string): void {
+  if (traceFailed) return
+  const path = process.env['DSH_SKILL_SCOPE_TRACE']
+  if (path === undefined || path === '') return
+  try {
+    appendFileSync(path, `${new Date().toISOString()} watch ${line}\n`)
+  } catch (error) {
+    // 追踪失败不能影响装配，但也不能假装写成功了。
+    traceFailed = true
+    process.emitWarning(
+      `dsh-skill-scope: DSH_SKILL_SCOPE_TRACE 写入失败，追踪已停用：${String(error)}`,
+    )
+  }
+}
 
 /**
  * Host 半边的装配（设计 5.3 / 6.1 / 8.5）。
@@ -58,39 +87,182 @@ export interface AssemblyContext extends ServiceGetter {
 }
 
 /**
- * 读 `loader` 行里配置的 MCP server 名（设计 4.3，**只读**）。
+ * 读**已配置**的 MCP server 名（设计 4.3，**只读**）。两个来源合并、按首次出现去重：
  *
- * 依据：loader 行里 `options.name === '@deepseek-ai/dsh-mcp-client'` 的
- * `options.config.serverName`。这能覆盖「已配置但没有产出任何工具」的 server
- * （典型是启动失败），它们只能只读展示、不可 `restrict`。
+ * 1. `loader` 行：`options.name === '@deepseek-ai/dsh-mcp-client'` 时的
+ *    `options.config.serverName`。本插件历史上只有这一个来源。
+ * 2. `mcpManager`：`list()` 里 `configured !== false` 的条目名。**这一条不是锦上添花**：
+ *    manager 的 `Config.servers`（Settings 暴露的那条路径）直接挂在 manager 自己 fiber 下，
+ *    **不产生 loader 行**，所以只读 loader 会把这类 server 当成不存在——既不收窄它的工具，
+ *    也不撤它的 prompt 段落。`list()` 返回「配置项 → 注册项 → 已移除但残留清理失败的记录」，
+ *    最后一类 `configured: false`，必须排除，否则会画出用户早就删掉的 server。
  *
- * 失败一律返回空数组：loader 不可读时清单里少几行只读项，不影响可关闭项的正确性；
- * 但**绝不能**因为读不到 loader 就抛错，那会让整条路由失败。
+ * 两处都只读；任一来源读不到就少几行只读项，不影响可关闭项的正确性。
+ * **绝不抛错**：这条异常会冒到路由层，让整条只读接口变成 `路由处理失败`。
  */
-export function readLoaderServers(getter: ServiceGetter): () => Promise<string[]> {
+export function readConfiguredServers(getter: ServiceGetter): () => Promise<string[]> {
   return async (): Promise<string[]> => {
-    try {
-      const loader = getter.get('loader')
-      const entries = readFunction(loader, 'entries')
-      if (entries === null) return []
-      const rows = entries.call(loader) as unknown
-      if (rows === null || typeof rows !== 'object' || typeof (rows as Iterable<unknown>)[Symbol.iterator] !== 'function') {
-        return []
-      }
-      const names: string[] = []
-      for (const entry of rows as Iterable<unknown>) {
-        const options = asRecord(asRecord(entry)?.['options'])
-        if (options === null) continue
-        if (options['name'] !== '@deepseek-ai/dsh-mcp-client') continue
-        const config = asRecord(options['config'])
-        const serverName = config?.['serverName']
-        if (typeof serverName === 'string' && serverName !== '') names.push(serverName)
-      }
-      return names
-    } catch {
-      // loader 不可读只少几行只读项，不影响可关闭项的正确性；绝不抛错。
+    const names: string[] = []
+    const seen = new Set<string>()
+    const push = (name: unknown): void => {
+      if (typeof name !== 'string' || name === '' || seen.has(name)) return
+      seen.add(name)
+      names.push(name)
+    }
+    for (const name of readLoaderServerNames(getter)) push(name)
+    for (const name of readManagerServerNames(getter)) push(name)
+    return names
+  }
+}
+
+/** loader 行里的 server 名；`loader` 缺失或形状不符时返回空数组。 */
+function readLoaderServerNames(getter: ServiceGetter): string[] {
+  try {
+    const loader = getter.get('loader')
+    const entries = readFunction(loader, 'entries')
+    if (entries === null) return []
+    const rows = entries.call(loader) as unknown
+    if (rows === null || typeof rows !== 'object' || typeof (rows as Iterable<unknown>)[Symbol.iterator] !== 'function') {
       return []
     }
+    const names: string[] = []
+    for (const entry of rows as Iterable<unknown>) {
+      const options = asRecord(asRecord(entry)?.['options'])
+      if (options === null) continue
+      if (options['name'] !== '@deepseek-ai/dsh-mcp-client') continue
+      const config = asRecord(options['config'])
+      const serverName = config?.['serverName']
+      if (typeof serverName === 'string') names.push(serverName)
+    }
+    return names
+  } catch {
+    // loader 不可读只少几行只读项，不影响可关闭项的正确性；绝不抛错。
+    return []
+  }
+}
+
+/**
+ * `mcpManager.list()` 里仍被配置的 server 名；manager 未挂载（headless 老配置）时返回空数组。
+ *
+ * 只取 `configured !== false`：`list()` 还会带出「条目已移除、但实例没能确认关闭」的残留记录，
+ * 那些名字不该出现在面板里，也不该被当成可收窄对象。
+ */
+function readManagerServerNames(getter: ServiceGetter): string[] {
+  try {
+    const manager = getter.get('mcpManager')
+    const list = readFunction(manager, 'list')
+    if (list === null) return []
+    return serverNamesOfViews(list.call(manager))
+  } catch {
+    // manager 不可读同上：少几行只读项，绝不抛错。
+    return []
+  }
+}
+
+/** 从 `list()` / `watch()` 的视图数组里取 server 名，跳过 `configured === false` 的残留记录。 */
+function serverNamesOfViews(views: unknown): string[] {
+  if (!Array.isArray(views)) return []
+  const names: string[] = []
+  for (const view of views) {
+    const record = asRecord(view)
+    if (record === null) continue
+    if (record['configured'] === false) continue
+    const name = record['name']
+    if (typeof name === 'string') names.push(name)
+  }
+  return names
+}
+
+/**
+ * 订阅 `mcpManager.watch(signal)`，在**配置的 server 名集合**变化时回调一次。
+ *
+ * ## 为什么需要这条订阅
+ *
+ * 只读函数（`readConfiguredServers`）保证「读的时候一定是最新的」，但没人告诉插件「该重读了」。
+ * Settings 里新增/删除 MCP server 只改 manager 的 `Config`：不产生 loader 行，
+ * 也不发 `tools/change`（那个事件说的是工具注册表变了，不是 server 配置变了）。
+ * 没有这条边，用户加完 server 要等新会话才生效——面板上却已经能看到它，是明显的自相矛盾。
+ *
+ * ## 为什么只比「名字集合」而不是每次通知都重落地
+ *
+ * `watch()` 的推送时机是「状态或条目变化」（连接中 → 已连接 → 重连），状态变化与可见性无关。
+ * 重落地会重写 prompt 段落、重算每个 live agent 的收窄面，代价不小；
+ * 只在名字集合真的变了（新增/删除 server）才做一次。
+ *
+ * ## 约定
+ *
+ * - 首个快照视为「订阅时的现状」：先读一次 `list()` 做基线，相等就不回调 ——
+ *   否则每次插件加载都会白做一次全量重落地。
+ * - **必须用 `ctx.inject(['mcpManager'], …)` 订阅**，不能在 `assemble()` 里直接
+ *   `ctx.get('mcpManager')`：本插件在 profile 里排在 `mcp-manager` 之前装配，
+ *   同步读到的永远是 `undefined`（真机实测：`manager=undefined watch=absent`，
+ *   而同一时刻后挂载的探针插件已经能 `get` 到 object）。那样订阅会**静默不建立**，
+ *   功能看起来"实现了"、测试也全绿（替身直接返回 manager），线上却毫无作用。
+ * - 取不到 `mcpManager` 或它没有 `watch`（老 profile / headless）：返回 no-op，静默降级。
+ * - `onChange` 的异常只 warn：这是收敛动作，不能反过来影响 manager 的生命周期。
+ *
+ * @param ctx - 装配 ctx（只用 `get` 与 `logger`）
+ * @param onChange - 名字集合变化后的回调；同一时刻最多一个在跑
+ * @returns 中止订阅的 disposer
+ */
+export function watchManagerServers(ctx: AssemblyContext, onChange: () => Promise<void>): () => void {
+  /*
+   * 每一代订阅一个自己的 controller：`mcpManager` 被替换时 cordis 会先跑旧回调的 disposer
+   * 再跑新的，两代不能共用同一个 signal（旧的一 abort，新的订阅就跟着哑掉）。
+   */
+  const controllers = new Set<AbortController>()
+  ctx.inject(['mcpManager'], () => {
+    const manager = asRecord(ctx.get('mcpManager'))
+    const watch = readFunction(manager, 'watch')
+    traceWatch(`subscribe: watch=${watch === null ? 'absent' : 'present'}`)
+    if (watch === null) return () => {}
+
+    const controller = new AbortController()
+    controllers.add(controller)
+    // 用**排序后**的名字拼接做比较键：`watch()` 推的是「配置文档顺序 + 注册项」的全量列表，
+    // 用户在 Settings 里调整条目顺序不会改变可见性，不该触发重落地。
+    const key = (views: unknown): string => serverNamesOfViews(views).sort().join('\u0000')
+    let last = readManagerServerNames(ctx).sort().join('\u0000')
+    void (async () => {
+      try {
+        const stream = watch.call(manager, controller.signal) as AsyncIterable<unknown>
+        traceWatch('stream opened')
+        for await (const views of stream) {
+          const next = key(views)
+          traceWatch(`push: names=[${serverNamesOfViews(views).join(',')}] changed=${next !== last}`)
+          if (next === last) continue
+          try {
+            await onChange()
+            /*
+             * **成功之后才推进基线**：`onChange` 抛错时 `last` 保持旧值，下一次同名推送会重试。
+             * 反过来（先推进再回调）会让一次失败把这个名字集合永久标成「已落地」，
+             * 而 warn 里承诺的重试永远不会发生。
+             */
+            last = next
+            traceWatch('relaunched')
+          } catch (error) {
+            ctx.logger.warn(
+              `dsh-skill-scope: MCP server 配置变化后重新落地失败（下次推送时重试）：${String(error)}`,
+            )
+          }
+        }
+      } catch (error) {
+        // 中止是自己主动收手，不是异常；其余情况说明订阅断了，配置变化不再即时生效。
+        if (!controller.signal.aborted) {
+          ctx.logger.warn(
+            `dsh-skill-scope: 订阅 mcpManager 配置变化失败，新增/删除 server 需新会话生效：${String(error)}`,
+          )
+        }
+      }
+    })()
+    return () => {
+      controllers.delete(controller)
+      controller.abort()
+    }
+  })
+  return () => {
+    for (const controller of controllers) controller.abort()
+    controllers.clear()
   }
 }
 
@@ -253,7 +425,7 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
   // `src/inventory/mcp.ts`），缺省即「本代成员一个都没有」，探测层随后按未知代降级并 warn。
   const safeTools: McpToolFace = tools ?? {}
 
-  const loaderServers = readLoaderServers(ctx)
+  const configuredServers = readConfiguredServers(ctx)
 
   // --- Agent 钩子（设计 5.3：只在 agent/created 与清单变化时落地） ---
   const hookCtx: HookContextLike = {
@@ -267,7 +439,7 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
     states,
     skills: safeSkills,
     tools: safeTools,
-    loaderServers,
+    configuredServers,
     // 两个 scoped 面都**按 agent 惰性解析**：作用域由被调用的服务实例决定，
     // 注册期还不知道 agent，见 makeScopedSkills 的说明。
     scoped: makeScopedSkills(ctx.logger),
@@ -293,13 +465,26 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
     }
   }
 
+  /*
+   * 配置变化驱动：Settings 里新增/删除 MCP server 之后立刻重新落地一次。
+   *
+   * 与 `reapplyAfterSave` 分开写而不是复用它：那条的 warn 文案说「保存后」，
+   * 而这里根本没有保存动作，混用会让日志把「用户在 Settings 改了 server」误报成保存路径。
+   */
+  ctx.effect(() =>
+    watchManagerServers(ctx, async () => {
+      ctx.logger.info('dsh-skill-scope: MCP server 配置变化，重新落地可见性')
+      await disposeHooks.reapply()
+    }),
+  )
+
   // --- 路由（设计 6.1：connection 可选嵌套注入） ---
   const routeDeps: RouteDeps = {
     store,
     states,
     skills: safeSkills,
     tools: safeTools,
-    loaderServers,
+    configuredServers,
     logger: ctx.logger,
     // `resolveSession` 只需 `get` + `logger.warn`；`AssemblyContext` 两者都有，
     // 因此 `ctx` 本身就直接满足该接口，不必再包一层转发对象。

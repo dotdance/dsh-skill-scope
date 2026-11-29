@@ -101,8 +101,14 @@ register registered restrict selectRoot setRoot visible` —— **没有** `sche
 - **`getAll` 不是 `schemas` 的等价物**：`dsh-tools/lib/index.js:663` 的文档写
   「a PTC root only its program entry」，`:670-672` 走 `callRoot(() => selectRoot(scope).getAll(scope))`。
   所以 PTC profile 下 `getAll` 只回程序入口（如 `run_code`），MCP 工具一个都看不见。
-  `visible(scope)`（`:591-605`）是 `this.read(...)` 的纯层视图，不选 root，才是旧 `schemas` 的对应物；
+  `visible(scope)`（`:591-605`）是 `this.read(...)` 的纯层视图，不选 root，是旧 `schemas` 的语义对应物；
   它在 TS 上是 `private`，运行时存在——与本插件此前依赖 `private view` 是同一类依赖。
+- **顶层 `visible` 不是「两代都有」的**（2026-11-29 逐包 `npm pack` 复核）：`0.2.2-rc.5`、
+  `0.2.3-alpha.1`、`0.2.3-alpha.2` 的 `dsh-tools/lib/types/index.d.ts` 里**都没有** `visible`，
+  只有公开的 `schemas()` 加 TS `private view()`（运行时在 prototype，`0.2.2-rc.5/lib/index.js:477`
+  `view(scope) { … }`、`:464` 读 `restrictableNames`）。顶层 `visible` / `names` / `getAll`
+  是 `0.2.3-alpha.3` 才出现的。所以 `schemas` / `view` 两档在 `0.2.2-rc.5`（npm `latest`）上
+  是**唯一**可用路径，删掉即等于放弃对最新发布版的支持。
 - `names(scope).known` 含「restriction 之前」的全集（`:606-608` 原文：「before restrictions,
   including every entry its inclusions offer to any Agent」），**不能当可见面**：被挡掉的工具、
   只有别的 Agent 的 inclusion 才可见的工具都在里面。只能做可见面的最后一档兜底。
@@ -119,9 +125,14 @@ register registered restrict selectRoot setRoot visible` —— **没有** `sche
 
 本插件的对策（`src/inventory/mcp.ts`）：`McpToolFace` 的成员全部**可选**，取面一律走
 `toolNamesOf` / `restrictableNamesOf` 两个探测函数，可见面按
-`visible` → `view().visible` → `schemas` → `getAll` → `names().known` 逐档尝试，
+`visible` → `view().visible` → `schemas` → `names().known` → `getAll` 逐档尝试，
 可收窄集按 `names().restrictable` → `view().restrictableNames` 尝试；
 每档各自兜错，全部读不到才返回 `null`，由调用方 warn 后**放弃本轮**（不是当成空清单）。
+
+`getAll` 排在 `names().known` **之后**（2026-11-29 调整）：它返回非 `null` 数组但会**静默少报**
+（PTC root 只回 `run_code`，而 `run_code` 没有 `mcp__` 前缀、解析不出 server 名），
+排在 `known` 之前会让面板得到「这台 server 一个工具都没有」。`known` 偏多（含被挡掉的名字、
+含别的 Agent 的 inclusion 才可见的名字），但永不偏少——面板的第一职责是让用户看见并关掉它。
 
 ### 两个 own 层实例（不是理论可能性）
 
@@ -365,6 +376,104 @@ services.ready: {"ready":true,"waitedMs":142}
 MCP 工具名形如 `mcp__<server>__<raw>`。解析必须**去掉前导 `mcp__` 后取到下一个 `__` 之前**；
 写成「第一个 `__` 之前」会得到 `mcp`。`serverName` 的官方正则是 `^[A-Za-z0-9_-]{1,32}$`（不允许 `__`）。
 用 loader 行做交叉校验即可拿到权威 server 名集合。
+
+## 9. MCP server 清单：两个来源，只有一个是可订阅的
+
+「现在配置了哪些 MCP server」有两条互不覆盖的来源：
+
+| 来源 | 读法 | 覆盖谁 | 变更通知 |
+| --- | --- | --- | --- |
+| `loader` 行 | `loader.entries()` 里 `options.name === '@deepseek-ai/dsh-mcp-client'` → `config.serverName` | `cordis.patch.yml` 里手写的 `mcp-client` 行 | **无**。行在启动时确定，改了要重启 |
+| `mcpManager` | `ctx.get('mcpManager')?.list()` | `Config.servers`（Settings 暴露的那条路径）+ `register()` 进来的条目 | `watch(signal): AsyncIterable<McpManagedServerView[]>` |
+
+两条都必须读：只读 loader 会把 Settings 里配的 server 当成不存在（既不收窄它的工具，也不撤它的 prompt 段落）。
+
+`list()` 与 `watch()` 的元素是 `McpManagedServerView`（`dsh-mcp-manager/lib/types/index.d.ts:27` 附近）：
+`{ name, configured, status }`。`list()` 的顺序是「配置项 → 注册项 → **已移除但残留清理失败**的记录」，
+最后一类 `configured: false`，必须排除——否则画面上会出现用户早就删掉的 server。
+
+`watch(signal)` 的推送语义（实测 + 类型注释一致）：订阅时先给当前列表，之后**每次状态或条目变化给全量**。
+两条判据因此是硬要求：
+
+1. 比较「名字集合」而不是每次推送都重落地——`connecting → ready` 这类状态变化与可见性无关；
+2. 比较前**排序**——推送顺序跟着配置文档顺序，用户只调顺序不该触发。
+
+中止 `signal` 只结束这一个流（"aborting ends only this stream"）；manager 自身 dispose 时所有流一起结束。
+
+### 9.1 `mcpManager` 比本插件晚挂载：必须用 `ctx.inject` 订阅，不能同步 `get`
+
+**实测结论（2026-11-29，隔离 web 实例）**：本插件 `assemble()` 执行时
+`ctx.get('mcpManager')` 返回 `undefined`；同一进程里一个**排在后面的**探针插件（`--patch` 插入的行）
+在 `apply()` 里已经能拿到 `object`。差 0.8 秒，够把订阅整段跳过。
+
+后果不是抛错而是**静默失效**：`readFunction(manager, 'watch') === null` → 返回 no-op，
+功能看起来实现了、单测也全绿（替身直接返回 manager），线上却永不订阅。
+正确写法是可选嵌套注入，与路由那条 `connection` 一致：
+
+```ts
+ctx.inject(['mcpManager'], () => {
+  const manager = ctx.get('mcpManager')
+  // …订阅；回调必须 return disposer
+  return () => controller.abort()
+})
+```
+
+两代订阅各用各的 `AbortController`：manager 被替换时 cordis 先跑旧 disposer 再跑新回调，
+共用一个 signal 会让新订阅立刻哑掉。
+
+### 9.2 `ctx.logger.info` 不进 stdout
+
+`dsh web` 常驻形态下，插件用 `ctx.logger.info()` 打的东西**看不到**（`ctx.logger.warn` 同级也一样）；
+启动日志里能看到的 `[rtk-workbench]` / `[dsh-cost-meter]` 那些行是插件自己 `console.log` 的。
+判断「订阅建没建起来」这类装配事实必须靠外部可观测落点，本仓库用环境变量门控的
+`DSH_SKILL_SCOPE_TRACE=<文件路径>`（`src/assembly.ts` 的 `traceWatch`）。
+
+## 10. 客户端运行时（`0.2.3-alpha.3`）
+
+三条与「打包后能不能跑」直接相关的事实：
+
+- **静态种子表只剩 8 项**：`react`、`react/jsx-runtime`、`react-dom`、`react-dom/client`、`@deepseek-ai/cordis`、`zod`、
+  `@tanstack/react-virtual`、`@deepseek-ai/dsh-client-store`。`ui-slots` / `ui-primitives` / `ui-dockkit` 已改成
+  `dsh.client.immediately: true` 的**动态插件包**（前端用 `prefetchImmediateTier` 装载），
+  「在种子表里查得到才算可用」这条判据已失效。
+- **specifier 的 `/client` 后缀会被剥掉**：`dsh-client-modules/lib/client.js` 的 `resolveModuleId` 对未登记的
+  specifier 走 `stripClientSuffix`（`endsWith('/client')` 就切掉 7 个字符），所以
+  `require('@deepseek-ai/dsh-client-ui-primitives/client')` 在浏览器侧归一到包 id。
+  宿主全部 75 个 client 产物也都这么写，不写包根。
+- **StrictMode 到底重不重放挂载期 effect，取决于树里放了什么 —— 实测结论不一致，别拿它当测试前提**。
+  react-dom 19.3.1 + RTL 19 的两个探针：只有 `useEffect(…, [])` 的钩子看到 `setup, cleanup, setup`
+  （**确实重放**）；同一个 StrictMode wrapper 里换成 `usePolicyPanel` 就只调了一次 `load`（**没重放**）。
+  所以「靠重放让在途请求作废」写不成稳定用例，要改测组件/hook 自己的清理守卫
+  （本仓库用 `refresh()` 顶掉在途加载：`tests/client/panel-state.spec.tsx`）。
+- **`usePolicyPanel` 的读取 effect 依赖 `[nonce, load, refresh]`**（`src/client/panel-state.ts:159`）：
+  调用方必须传**稳定引用**的 `load`。写内联箭头的话，每次渲染换 identity → 无限重读
+  （探针实测 `reads = 1186`）。这是调用方契约，不是 hook 的 bug。
+
+## 11. 真机 web 启动验证：隔离实例的做法
+
+重启日常 profile 会**杀掉当前会话所在的进程**（本会话就跑在 `dsh web --no-open` 里）。
+既能验证真机行为、又不打断手上的会话的做法是复制一份 home 到独立目录、换端口起第二个实例：
+
+```bash
+mkdir -p /tmp/dsh-verify && cd /tmp/dsh-verify
+cp -a ~/.dsh/profiles ./profiles && cp -a ~/.dsh/cordis.patch.yml ./cordis.patch.yml
+# 关键一步：profile 里的本地插件是**相对**符号链接，复制后必须改成绝对，否则启动即跳过该 bundle
+ln -sfn /Users/go/proj/dsh-skill-scope ./profiles/web/node_modules/@dotdance/dsh-skill-scope
+DSH_HOME=/tmp/dsh-verify dsh --profile web --no-open --port 3099
+```
+
+跳过符号链接这一步的症状是 `dsh: skipping profile bundle "@dotdance/dsh-skill-scope": cannot resolve …`——
+bundle 静默缺席，插件像没装。
+
+验证时的四个接口事实：
+
+1. **401 是常态**：`GET /api/...` 无 cookie 一律 `401 unauthorized`。
+2. **令牌换 cookie**：`GET /?token=<启动日志里的 token>` 返回 303 并 `Set-Cookie: dsh-auth-…`（HttpOnly、SameSite=Strict），
+   带这个 cookie 才能进 `/api`。
+3. **本插件的四条路由只认 POST**（`methods: ['POST']`）；`GET /api/skill-scope/global` 落到宿主的 404，不是路由没注册。
+4. **客户端产物在 `/plugins/`**：`__DSH_BOOT__` 里条目的 `url` 形如
+   `plugins/??<包名>/client.js&rev=<rev>`，按 `/plugins/??…&rev=…` 取回的就是打进 `lib/client.js` 的那份代码；
+   同一份 boot 数据里 `entry.inject` 直接来自 `package.json` 的 `dsh.client.inject`，是「声明生效了没有」的直接证据。
 
 ---
 

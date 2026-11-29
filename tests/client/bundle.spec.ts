@@ -138,10 +138,14 @@ describe('client bundle contract (design 8.2)', () => {
      *
      * 真实语义（2026-10-16 用官方语料实测定案）：`external` 是
      * 「**client baseline 之外**的精确模块请求」——即「我 require 了**别的插件**的 client 半边」。
-     * baseline 指宿主前端内建的种子模块表 `SZ()`，共 11 项（`react`、`react/jsx-runtime`、
-     * `react-dom`、`react-dom/client`、`@deepseek-ai/cordis`、`zod`、`@tanstack/react-virtual`、
-     * `@deepseek-ai/dsh-client-store`、`@deepseek-ai/dsh-client-ui-slots`、
-     * `@deepseek-ai/dsh-client-ui-primitives`、`@deepseek-ai/dsh-client-ui-dockkit`）。
+     * baseline 指宿主前端内建的种子模块表 `SC()`（`dsh-web-frontend` 产物内）。
+     * **2026-11-29 复核修正**：`0.2.3-alpha.3` 的种子表只有 **8** 项——`react`、
+     * `react/jsx-runtime`、`react-dom`、`react-dom/client`、`@deepseek-ai/cordis`、`zod`、
+     * `@tanstack/react-virtual`、`@deepseek-ai/dsh-client-store`。`ui-slots`、`ui-primitives`、
+     * `ui-dockkit` 已改为 `dsh.client.immediately: true` 的**动态插件包**，由 loader 的
+     * `prefetchImmediateTier` 按包 id 装载，所以它们仍属「不写 external」的那一类。
+     * loader 的 `resolveModuleId` 对未登记 specifier 走 `stripClientSuffix`，
+     * 因此 `require('@deepseek-ai/dsh-client-ui-primitives/client')` 会归一到包 id。
      * 这些模块**不在** `node_modules` 里，由宿主 shell 直接提供，声明进 `external` 是多余的。
      *
      * 官方语料印证：宿主安装内 60+ 个声明 `dsh.client` 的包绝大多数不写 `external`；
@@ -157,7 +161,9 @@ describe('client bundle contract (design 8.2)', () => {
      * 它只是清单里一个悬空项，静默无用（且它本就非 baseline 又非真实依赖）。
      * 真正需要保证的是：产物里出现的每个 require 都能在运行期被解析到。
      */
-    expect(requested).toContain('@deepseek-ai/dsh-client-ui-primitives')
+    // 子路径 `/client` 是官方写法：宿主 75 个 client 产物**全部**这么 require，
+    // 没有一个用包根（包根 `lib/index.js` 只有 797 B，是空 Host 入口）。
+    expect(requested).toContain('@deepseek-ai/dsh-client-ui-primitives/client')
     expect(requested).toContain('react')
     expect(requested).toContain('react/jsx-runtime')
   })
@@ -181,6 +187,9 @@ describe('client bundle contract (design 8.2)', () => {
      * baseline 种子表（`dsh-web-frontend` 产物内 `SZ()`），权威且版本相关。
      * 这里只钉住本插件实际会碰到的子集之外也不需要——清单为空，断言最简。
      */
+    /* 含动态立即装载的插件包（`ui-slots`/`ui-primitives`/`ui-dockkit`）：它们不在静态种子表里，
+       但对插件而言同样是「宿主提供、不写 external」。`ui-primitives` 写 `/client` 子路径：
+       宿主所有 client 产物都这么 require，loader 的 `stripClientSuffix` 会把它归一成包 id。 */
     const BASELINE = new Set([
       'react',
       'react/jsx-runtime',
@@ -191,7 +200,7 @@ describe('client bundle contract (design 8.2)', () => {
       '@tanstack/react-virtual',
       '@deepseek-ai/dsh-client-store',
       '@deepseek-ai/dsh-client-ui-slots',
-      '@deepseek-ai/dsh-client-ui-primitives',
+      '@deepseek-ai/dsh-client-ui-primitives/client',
       '@deepseek-ai/dsh-client-ui-dockkit',
     ])
 
@@ -225,7 +234,7 @@ describe('client bundle contract (design 8.2)', () => {
     expect(source).not.toContain('测试替身')
 
     // 反向确认：该包必须以 require 形式交给运行期，而不是被内联。
-    expect(loadBundle(source).requested).toContain('@deepseek-ai/dsh-client-ui-primitives')
+    expect(loadBundle(source).requested).toContain('@deepseek-ai/dsh-client-ui-primitives/client')
   })
 
   it('injects the compiled CSS module with both pinned data attributes', () => {
