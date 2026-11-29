@@ -66,7 +66,7 @@
 | 生效集 | 逐名字求值的结果：`工程层表里有这项 ? 表里的值 : 全局是否启用`。表里没有 = 跟随全局（见 3.1）。 |
 | shadow | 在 Agent 作用域注册一个同名 Skill，`modelInvocable: false`，压住更外层同名 Skill。 |
 | restriction | 通过 `tools.restrict({deny})` 在 Agent 作用域上屏蔽一组工具名。 |
-| restrictableNames | 该作用域**继承面**上可被 `restrict` 合法屏蔽的工具名集合；`restrict` 用它做校验，不在其中的名字会抛错（见 5.2）。它只存在于**非 public** 的 `tools.view(scope)`（`dsh-tools/lib/types/index.d.ts:680` 声明 `private view;`），public 面只有 `schemas(scope)`；取舍见 5.2。 |
+| restrictableNames | 该作用域**继承面**上可被 `restrict` 合法屏蔽的工具名集合；`restrict` 用它做校验，不在其中的名字会抛错（见 5.2）。取值位置**随宿主版本换代**：≤`0.2.3-alpha.2` 是非 public 的 `tools.view(scope).restrictableNames`（`dsh-tools/lib/types/index.d.ts:680` 声明 `private view;`），≥`0.2.3-alpha.3` 是 `tools.names(scope).restrictable`；两代成员全部可选，取面走 `src/inventory/mcp.ts` 的 `toolNamesOf` / `restrictableNamesOf` 探测（事实与行号见 `docs/dsh-runtime-facts.md` §2）。 |
 | loader-only server | 在 loader 行里配置了 `@deepseek-ai/dsh-mcp-client`、但没有产出任何 `mcp__` 工具（通常启动失败）的 MCP server。只能只读展示，不可用 `restrict` 关闭。 |
 | 非实时视图 | 没有 live Agent 时（`agents.get(sessionId)` 取不到），用全局 registry + preset 作用域拼出的**预演**视图；不等于该会话的实际生效集（见 6.3、7.2）。空白会话**不属于**这一情形，它已有 live Agent。 |
 | fail-closed | 收窄动作失败时选择「保持关闭」并显式抛错，而不是静默放行。 |
@@ -268,17 +268,17 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 
 0.2.1 没有 MCP 清单服务。清单由两个来源并集得到，**两个来源的可写权限不同**：
 
-1. **工具名来源（可关闭）**：`schemas(scope)` 里以 `mcp__` 开头的工具名，按 `mcp__<serverName>__<rawName>` 分组。
+1. **工具名来源（可关闭）**：可见工具面（两代都有 `visible(scope)`，旧代另有公开的 `schemas(scope)`；`getAll(scope)` **不是**等价物，它经 `selectRoot`，PTC root 下只剩程序入口，只当退档。统一走 `toolNamesOf`）里以 `mcp__` 开头的工具名，按 `mcp__<serverName>__<rawName>` 分组。
    - **解析优先用「已知 server 名集合」做最长前缀匹配**：官方构造是 `` `mcp__${serverName}__${rawName}` ``，再按 DeepSeek 函数名契约（64 字符、`[A-Za-z0-9_-]`）做字符替换，改动过就截断并追加 12 位 SHA-256 前缀（`dsh-mcp-client/lib/index.js:96-101`）。而 server 名的合法集合是 `/^[A-Za-z0-9_-]{1,32}$/`（`:767`、`:782`、`:793`）——**允许下划线**，所以 `mcp__` 之后「第一个 `__`」并不必然是边界，纯正则解析在构造上就不唯一。已知 server 名有权威来源（第 2 类的 loader 行），用**最长前缀匹配**即确定；只有遇到未知 server 时才退化为「去掉前导 `mcp__` 后取到下一个 `__` 之前」的启发式，并在日志里标注「按启发式解析」。
    - 不要假设工具名里只有一个 `__`，也不要用「取第一个 `__` 之前」——那会得到 `mcp`。
 2. **loader 行来源（只读）**：loader 行里 `name === '@deepseek-ai/dsh-mcp-client'` 的 `options.config.serverName`（或 `fiber.config.serverName`）。这能覆盖「已配置但没有产出任何工具」的 server（典型是启动失败）。
 
-**只有第 1 类里真实存在的工具名可以进 `restrict({ deny })`**：`restrict` 用 `view(scope).restrictableNames` 校验名字，不在其中直接抛 `names unknown global tool(s) …`（`dsh-tools/lib/index.js:2893-2907`）。因此：
+**只有第 1 类里真实存在的工具名可以进 `restrict({ deny })`**：`restrict` 用可收窄集（旧代 `view(scope).restrictableNames`，新代 `names(scope).restrictable`）校验名字，不在其中直接抛 `tools.restrict() names unknown inherited tool|tools "…"; known inherited tools: …`（`dsh-tools/lib/index.js:581`）。因此：
 
 - 调 `restrict` 前，deny 集必须先与 `restrictableNames` 取交集；等价做法是把 server 名展开成它当前真实的工具名。后者成本低、无需私有成员，但**列不出没有工具的 server**，本设计用第 2 类来源补上这个盲区。两件事都要做：第 2 类来源负责「让用户看见」，交集负责「让 `restrict` 不抛错」。
 - loader-only server 只能**只读展示**，不提供开关。**不渲染原因文案**：`toMcpRows` 只设 `readonly: true`，`readonlyReason` 从未实现（与 7.1 同口径）。
 
-**两层清单不一定相同**：`schemas()` 的可见面由作用域决定，与 Skill 同理。全局层用插件自身的全局视图（`schemas()`，不含任何 Agent 作用域）；工作区层用 `agent.ctx.get('tools').schemas(agent)`，它包含 preset / agent 作用域注册的 MCP。0.2.1 **支持**作用域内 MCP：`dsh-mcp-client` 的 `activeServerNames` 注释（`:769-773`）说明 server 名预留是**按注册作用域隔离**的（「Agent-scoped MCP servers may reuse a namespace in another Agent」）；**但「作用域内 MCP」不等于「Agent 层注册」** —— 一个易犯的错误举例是：本机 `dsh-plugin-codegraph-project` 的 MCP 工具**注册在根 ctx（GLOBAL 层）**，因此**可以**被 `restrict` 收窄（见 10 节）。它的 per-session 行为不是靠分层注册，而是靠「按工具名引用计数的**一份**全局注册」加「按 `agent.id` 路由 + **一个根 guard**」（`lib/agent-tools.js:233`、`:248`、`:299`、`:383`）。
+**两层清单不一定相同**：可见工具面由作用域决定，与 Skill 同理。全局层用插件自身的全局视图（不带 scope 的 `toolNamesOf(tools)`，不含任何 Agent 作用域）；工作区层用带 `agent` 的同一调用，它包含 preset / agent 作用域注册的 MCP。0.2.1 **支持**作用域内 MCP：`dsh-mcp-client` 的 `activeServerNames` 注释（`:769-773`）说明 server 名预留是**按注册作用域隔离**的（「Agent-scoped MCP servers may reuse a namespace in another Agent」）；**但「作用域内 MCP」不等于「Agent 层注册」** —— 一个易犯的错误举例是：本机 `dsh-plugin-codegraph-project` 的 MCP 工具**注册在根 ctx（GLOBAL 层）**，因此**可以**被 `restrict` 收窄（见 10 节）。它的 per-session 行为不是靠分层注册，而是靠「按工具名引用计数的**一份**全局注册」加「按 `agent.id` 路由 + **一个根 guard**」（`lib/agent-tools.js:233`、`:248`、`:299`、`:383`）。
 
 因此工作区层清单里会出现三类行，UI 必须区分：**可关闭**（继承面：global / preset / 祖先作用域注册）、**只读-未加载**（loader 行配置了但没产出工具；行上无开关、也无标注）、**只读-本会话自有**（直接注册在 Agent 自带的那一层，`restrict` 从定义上就管不到，见 5.2）。
 第三类**有真实实例**：凡是把工具注册进 `agentCtx` 的路径都落在这一层，本机至少两处 ——
@@ -356,12 +356,12 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
   - `tools/change` 是我们自己的写入也会触发的通知 ⇒ 回调必须遵循「隐藏集 key 未变则不动」，否则会自激（每次 `restrict` 都会再次触发 `tools/change`）。
 - 契约（官方 doc）：只过滤调用方作用域**继承**的工具（全局层与祖先层），不碰它**自己层**注册的；空过滤器、未知名字、作用域本地名字、保留的传输名会**抛错**。
 - 来源判定（0.2.1 源码核实）：`view(scope)` 里 `restrictableNames` 只收 global 与祖先层；`own` 层（直接注册在该 Agent 层上的工具）既不进 `restrictableNames`，又恒在 `visible` 里（`dsh-tools/lib/index.js:2957-2985`）。**preset 作用域挂载的 MCP 属祖先贡献，因此在可 restrict 之列**——这是 4.3 能把作用域内 MCP 纳入管理的前提；反过来，任何直接注册在 Agent 层上的工具都**关不掉**，遇到这种工具只能记入文档、不做开关。
-- **deny 必须先过 `restrictableNames`**：用 `tools.view(agent).restrictableNames`（`dsh-tools/lib/index.js:2957-2985`）过滤，或把 server 名展开成当前真实工具名。loader-only server 绝不进 deny 集，只做只读展示。
-  - **这个访问器是 private**：类型上只声明了 `private view;`（`dsh-tools/lib/types/index.d.ts:680`），public 面只有 `schemas(scope?)`。`schemas` 返回的是**可见**面，比 `restrictableNames` 多出「本层注册的工具」、少掉「被 restriction 挡住的工具」，两者语义不同，因此不能用它替代。本插件在**自有的、窄的**接口类型里声明 `view(scope)`，并在注释里标明「依赖非 public 成员，升级时优先复验探针 2/7」。替代口径（不推荐）：`restrict` 抛出的 `names unknown global tool(s) …; known global tools: …` 消息里列出了已知名，可以解析它——但那等于依赖错误消息文本，比依赖一个名为 `view` 的方法更脆。
+- **deny 必须先过可收窄集**：用 `restrictableNamesOf(tools, agent)`（两代自适应，见 `src/inventory/mcp.ts`）过滤，或把 server 名展开成当前真实工具名。loader-only server 绝不进 deny 集，只做只读展示。
+  - **这个访问器在旧代是 private**：≤`0.2.3-alpha.2` 类型上只声明 `private view;`（`dsh-tools/lib/types/index.d.ts:680`），public 面只有 `schemas(scope?)`；`schemas` 返回**可见**面，比 `restrictableNames` 多出「本层注册的工具」、少掉「被 restriction 挡住的工具」，两者语义不同，因此不能用它替代。≥`0.2.3-alpha.3` 换成 `names(scope).restrictable`（同样非 public）。本插件在**自有的、窄的**接口类型里把两代成员都声明为可选，运行时探测，不假设存在哪一代。替代口径（不推荐）：`restrict` 抛出的 `names unknown inherited tool(s) …; known inherited tools: …` 消息里列出了已知名，可以解析它——但那等于依赖错误消息文本，比依赖一个方法名更脆。
   - **真正安全的兜底是 `restrict()` 自己的校验**：即使过滤有偏差，`restrict` 也会在写入前抛错并保持现状（fail-closed）。插件捕获该错误、记日志、**不宣称该 server 已关闭**，并把失败反映到 UI（不变量 13）。
 - **不是所有 MCP 都能关**：能不能关取决于**该工具注册在哪一层**。`restrictableNames` 只收 global 与祖先层；**判据是「该名字注册在哪一层」，而不是「它是不是 MCP」，也不是「哪个插件装的」**。注意不要拿 `dsh-plugin-codegraph-project` 当「Agent 层注册」的例子 —— 它的 MCP **注册在根 ctx**，属 GLOBAL 层，**可关**；`lib/index.js:268` 的 `agent.ctx` 只用于会话记账，`lib/pool.js` 更是纯传输层客户端池、**不注册任何工具**。仍然成立的部分：**直接注册在 Agent 自带那一层上的工具关不掉**，只能按**只读行**展示，文案说明「由当前会话自己的作用域注册，本插件无法屏蔽」。这一层的判据原文（`dsh-tools/lib/index.js:2957-2978`）：`:2960` 继承面起点是 global，`:2962` 的 `if (layer === own) continue;` 把**own 层排除在继承面之外**，`:2969-2971` 只给继承面加 `knownNames` + `restrictableNames` + `visible`，`:2973-2975` 给 own 层只加 `knownNames` + `visible`。**本机实例**：ACP 每会话 MCP（`dsh-acp/lib/index.js:216-218`，发布前挂载）、子 Agent 结构化输出工具（`dsh-subagent/lib/index.js:914`）。preset 作用域挂载的 MCP 属**祖先**贡献，仍可关 —— 同一函数上方的注释 `:2948-2952` 正是这段历史：「Once presets moved them onto the agent plane they became an ANCESTOR contribution, so a child's filter silently stopped constraining anything it was given.」
 
-因此在实现上必须**逐名探测**，不得推断：读 `view(scope).restrictableNames`（私有面，见下条），或对 `restrict` 做 try/catch 并解析 `names unknown global tool(s) …; known global tools: …`。探测结果决定该行走开关还是只读。
+因此在实现上必须**逐名探测**，不得推断：读 `restrictableNamesOf(tools, scope)`（旧代 `view().restrictableNames`，新代 `names().restrictable`，两代都是非公开面，见下条），或对 `restrict` 做 try/catch 并解析 `tools.restrict() names unknown inherited tool|tools "…"; known inherited tools: …`。探测结果决定该行走开关还是只读。
 
 **探测到不可收窄时的退化路是 agent 作用域的 `guard`**：`dsh-tools/lib/index.js:2910-2913` 的原文是「A plain-context guard applies globally; **one registered through `agent.ctx` applies only to that agent**」，`:2925-2931` 的 `guardReason(exec)` 先查全局层、再按作用域链从最远祖先到本层逐层查 ⇒ **agent 级 guard 确可生效**。注意能力差异，UI 必须如实告知：**`restrict` 遮的是模型可见列表，`guard` 只拦调用、不遮列表**。
 
@@ -621,7 +621,7 @@ window.__ModuleLoader__.load({
 8. shadow 更新前必须先释放上一轮同层注册，再注册新的。同层重名是 **first-wins + 无效 disposer**（`dsh-skill/lib/index.js:196-201`），所以顺序写反就只剩告警噪声。
 9. 隐藏后必须用一次全新 snapshot 复验（`verifyStillVisible: true`，生产路径已启用）；**复验失败只记警告并保留其余生效项，不回滚、不抛错**。
 10. 读清单不完整（`complete === false`）时不改变当前生效状态。
-11. restriction 每次隐藏集变化都重建（不得依赖替换语义，`tools.restrict` 的语义是追加求交）；deny 集先与 `view(scope).restrictableNames` 取交集；隐藏集 key 未变时**不写 restriction**（`tools/change` 是全局未过滤通知，写成循环会自激）。
+11. restriction 每次隐藏集变化都重建（不得依赖替换语义，`tools.restrict` 的语义是追加求交）；deny 集先与 `restrictableNamesOf(tools, scope)`（旧代 `view().restrictableNames`，新代 `names().restrictable`）取交集；读不到这个集合时**整轮不落地**（空 deny 会释放旧 restriction，等于放行）；隐藏集 key 未变时**不写 restriction**（`tools/change` 是全局未过滤通知，写成循环会自激）。
 12. 无 `connection` 服务时插件正常工作、不注册路由、不报错。
 13. 无 live Agent 时工作区路由返回只读视图，不抛错，并标记为非实时。
 14. `revision` 不匹配时拒绝保存并回 `409`，不写入。
@@ -668,7 +668,7 @@ window.__ModuleLoader__.load({
 其他风险：
 
 - **MCP 名字解析**：`mcp__<server>__<raw>` 必须**去掉前导 `mcp__` 后取到下一个 `__` 之前**；写成「第一个 `__` 之前」会得到 `mcp`。若 `serverName` 含 `__`（官方正则 `^[A-Za-z0-9_-]{1,32}$` 禁止），解析会偏——用 loader 行做交叉校验。
-- **`schemas()` 规模**：MCP 工具多时每次重读清单都要分组；结果按隐藏集 key 缓存，只在变化时重算。
+- **可见面规模**：MCP 工具多时每次重读清单都要分组；结果按隐藏集 key 缓存，只在变化时重算。
 - **多会话并发保存**：同进程串行化 + revision 检查覆盖。
 - **符号链接 Skill**：可列出、可启停；本插件不做文件操作，所以「原子改写会替换符号链接」的风险不存在。
 - **不再有「装配重跑」代价**：注入点移到装配之前，因此不再重跑 `assemble()`、不再让其他插件的 assemble 监听器跑两遍。新代价是注入时机必须早于装配（探针 8）。
@@ -721,7 +721,7 @@ window.__ModuleLoader__.load({
 | `guardReason(exec)` 先查全局层、再按作用域链**从最远祖先到本层**逐层查 | `<PKG>/dsh-tools/lib/index.js:2925-2931` |
 | preset 移入 agent 平面后成为 **ANCESTOR** 贡献（所以 preset 的 MCP 可 restrict） | `<PKG>/dsh-tools/lib/index.js:2948-2952` |
 | `view(scope)`：`:2960` 继承面起点 global、`:2962` `if (layer === own) continue;`、`:2969-2971` 继承面进 `knownNames`+`restrictableNames`+`visible`、`:2973-2975` **own 层只进 `knownNames`+`visible`** | `<PKG>/dsh-tools/lib/index.js:2957-2978` |
-| `schemas(scope)`：`@param scope - the viewing scope (the agent); omitted = the global view` | `<PKG>/dsh-tools/lib/index.js:3015-3022` |
+| `schemas(scope)`（≤`0.2.3-alpha.2`）：`@param scope - the viewing scope (the agent); omitted = the global view`；≥`0.2.3-alpha.3` 对应 `getAll(scope)`（`<PKG>/dsh-tools/lib/index.js:670-672`，需 root registry，缺则抛 `TOOL_REGISTRY_UNAVAILABLE`） | `<PKG>/dsh-tools/lib/index.js:3015-3022` |
 | **`assemble()` 先收工具、最后广播 `system-prompt/assemble`** | `<PKG>/dsh-system-prompt/lib/index.js:362-372`、`:388` |
 | `assembleContextFor` 返回 `{agent, scope: agent}` | `<PKG>/dsh-agent/lib/index.js:291-297` |
 | `agent/created` 派发点 | `<PKG>/dsh-agent/lib/index.js:579` |

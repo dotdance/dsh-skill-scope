@@ -61,13 +61,151 @@ const HEURISTIC_SERVER = new RegExp(`^${MCP_PREFIX}(${SERVER_SHAPE}?)__(.+)$`)
 
 /**
  * `dsh-tools` 服务的最小面。
- * - `schemas(scope)`：某层可见的工具定义，只需要名字。
- * - `view(scope).restrictableNames`：**只含继承来的（非 agent 自有层）工具名**。
- *   直接注册在 agent 自己层上的工具永远不可被收窄，所以不能拿它当「可收窄」的全集。
+ *
+ * 这个面**跨代漂移过**，所以成员全部可选，调用方一律走本文件底部的
+ * `toolNamesOf` / `restrictableNamesOf` 探测，不直接点成员：
+ *
+ * - 0.2.2 … 0.2.3-alpha.2：`schemas(scope)` 公开；`view(scope)` 返回
+ *   `{ visible, registrations, knownNames, restrictableNames }`（TS 上是 `private view`，
+ *   运行时存在）。
+ * - 0.2.3-alpha.3 起：**两者都不存在**（实测 `deps.tools.schemas is not a function`）。
+ *   改为 `getAll(scope)` 取可见定义、`names(scope)` 取
+ *   `{ restrictable, known }`——`restrictableNames` 被改名为 `restrictable`。
+ *
+ * **可见面与 `getAll` 不等价**：`visible(scope)` 是纯层视图（已应用 restriction，
+ * 不经 root），`getAll(scope)` 还要过 `selectRoot`——`dsh-tools/lib/index.js:663`
+ * 写明「a PTC root only its program entry」，所以 PTC profile 下 `getAll` 只回程序
+ * 入口，MCP 工具全部看不见。两代都有的 `visible` 才是 `schemas` 的等价物，
+ * `getAll` 只当它缺失时的退档（见 `toolNamesOf`）。
+ *
+ * restrictable = **只含继承来的（非 agent 自有层）工具名**，因为直接注册在 agent
+ * 自己层上的工具永远不可被收窄，不能拿可见面当「可收窄」全集。
  */
 export interface McpToolFace {
-  schemas(scope?: unknown): Array<{ name: string }>
-  view(scope?: unknown): { restrictableNames: ReadonlySet<string> }
+  /** 两代都有（旧代挂在 `view()` 的返回值里）：可见名 → 定义，不经 root。 */
+  visible?(scope?: unknown): ReadonlyMap<string, unknown>
+  /** ≤0.2.3-alpha.2：可见工具定义。 */
+  schemas?(scope?: unknown): ReadonlyArray<{ name: string }>
+  /** ≤0.2.3-alpha.2：`visible` 与 `restrictableNames` 在这里。 */
+  view?(scope?: unknown): { visible?: unknown; restrictableNames?: unknown }
+  /** ≥0.2.3-alpha.3：可见工具定义（经 root 解析，PTC root 下只剩程序入口）。 */
+  getAll?(scope?: unknown): ReadonlyArray<{ name: string }>
+  /** ≥0.2.3-alpha.3：`restrictable` 在这里。 */
+  names?(scope?: unknown): { restrictable?: unknown; known?: unknown }
+}
+
+/** 把某代 `names()` 的返回值收成名字集；形状不符时返回 `null`。 */
+function asNameSet(value: unknown): ReadonlySet<string> | null {
+  return value instanceof Set ? (value as ReadonlySet<string>) : null
+}
+
+/** 把 `visible()` 的名字表收成名字；非 `Map` 时返回 `null`。 */
+function asMapNames(value: unknown): string[] | null {
+  if (!(value instanceof Map)) return null
+  const names: string[] = []
+  for (const name of value.keys()) {
+    if (typeof name !== 'string') return null
+    names.push(name)
+  }
+  return names
+}
+
+/** 把工具定义数组收成名字；非数组或元素无 `name` 时返回 `null`。 */
+function asToolNames(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null
+  const names: string[] = []
+  for (const entry of value) {
+    const name = (entry as { name?: unknown } | null)?.name
+    if (typeof name !== 'string') return null
+    names.push(name)
+  }
+  return names
+}
+
+/**
+ * 某作用域**当前可见**的工具名。
+ *
+ * 返回 `null` 表示服务面不属于任何已知代（两代成员都没有，或每次探测都抛错、形状
+ * 都不对）——调用方据此降级并 warn，**不要**把它当成空清单：两者对面板的含义不同。
+ *
+ * 探测顺序按「离 `schemas` 的语义有多远」排：`visible` → `view().visible` →
+ * `schemas` → `getAll` → `names().known`。前四档都只给**可见面**；最后一档是
+ * restriction 之前的全集（含被挡掉的名字、含别的 Agent 的 inclusion 才可见的名字），
+ * 只在完全读不到可见面时兜底，面板会因此把不可见工具也画成已加载。
+ */
+export function toolNamesOf(tools: McpToolFace, scope?: unknown): string[] | null {
+  if (typeof tools.visible === 'function') {
+    try {
+      const names = asMapNames(tools.visible(scope))
+      if (names !== null) return names
+    } catch {
+      // 作用域已释放、层正在重建时可能抛；退下一档。
+    }
+  }
+  if (typeof tools.view === 'function') {
+    try {
+      const names = asMapNames((tools.view(scope) as { visible?: unknown } | null)?.visible)
+      if (names !== null) return names
+    } catch {
+      // 同上。
+    }
+  }
+  if (typeof tools.schemas === 'function') {
+    try {
+      const names = asToolNames(tools.schemas(scope))
+      if (names !== null) return names
+    } catch {
+      // 同上：旧代的 `schemas` 读的是层，通常不抛；抛了也不该让整个面板变 internal。
+    }
+  }
+  if (typeof tools.getAll === 'function') {
+    try {
+      const names = asToolNames(tools.getAll(scope))
+      if (names !== null) return names
+    } catch {
+      // 没有挂 root registry（`TOOL_REGISTRY_UNAVAILABLE`）或同名多定义
+      // （`ToolCompositionError`）时 `getAll` 会抛——退到 `known`。
+    }
+  }
+  if (typeof tools.names === 'function') {
+    try {
+      const known = asNameSet((tools.names(scope) as { known?: unknown } | null)?.known)
+      if (known !== null) return [...known]
+    } catch {
+      // 本代也读不到：交给调用方按未知代处理。
+    }
+  }
+  return null
+}
+
+/**
+ * 某作用域**可被 `restrict` 收窄**的工具名（继承面）。
+ *
+ * 同 `toolNamesOf`：`null` = 未知代 / 形状不符。这个名字集比可见面小，缺了它
+ * 开关只能退化成只读，但**不能**用可见面顶替——`restrict` 会对未知名字抛错。
+ */
+export function restrictableNamesOf(tools: McpToolFace, scope?: unknown): ReadonlySet<string> | null {
+  // 每档各自兜错：`names` 在但形状不符（混合代服务）时不能就此判定「未知代」，
+  // 还要试 `view`——否则同一台宿主上「新代签名 + 旧代实现」会被整段跳过。
+  if (typeof tools.names === 'function') {
+    try {
+      const restrictable = asNameSet((tools.names(scope) as { restrictable?: unknown } | null)?.restrictable)
+      if (restrictable !== null) return restrictable
+    } catch {
+      // 探测本身抛错（服务未就绪、作用域已释放）＝ 这一档读不到。
+    }
+  }
+  if (typeof tools.view === 'function') {
+    try {
+      const restrictable = asNameSet(
+        (tools.view(scope) as { restrictableNames?: unknown } | null)?.restrictableNames,
+      )
+      if (restrictable !== null) return restrictable
+    } catch {
+      // 同上。
+    }
+  }
+  return null
 }
 
 /** 面板渲染的一行 MCP server。 */

@@ -147,6 +147,11 @@ function makeHarness(options: {
   rejectRestrictRelease?: boolean
   /** 这些名字在清单里带官方路径（`@deepseek-ai` 作用域），见 `makeSkills`。 */
   officialPaths?: readonly string[]
+  /**
+   * 宿主的 `tools` 面取哪一代。缺省 `legacy`（`schemas`/`view`，≤0.2.3-alpha.2）；
+   * `alpha3` 造 `getAll`/`names`（0.2.3-alpha.3 起，`schemas`/`view` 已删）。
+   */
+  toolsGeneration?: 'legacy' | 'alpha3'
 } = {}) {
   const services: Record<string, unknown> = {}
   const agent = makeAgent('a1', '/proj', services)
@@ -191,10 +196,14 @@ function makeHarness(options: {
   for (const name of options.agentSkills ?? ['demo']) definitions[name] = fullDefinition(name)
   for (const name of options.globalSkills ?? ['demo']) definitions[name] = definitions[name] ?? fullDefinition(name)
 
-  const tools = {
-    schemas: () => (options.toolNames ?? ['mcp__gbrain__search']).map((toolName) => ({ name: toolName })),
-    view: () => ({ restrictableNames: new Set(options.toolNames ?? ['mcp__gbrain__search']) }),
-  } satisfies McpToolFace
+  const toolList = (): Array<{ name: string }> =>
+    (options.toolNames ?? ['mcp__gbrain__search']).map((toolName) => ({ name: toolName }))
+  // 两代宿主面各造一份：默认跑旧代（`schemas`/`view`），`toolsGeneration: 'alpha3'`
+  // 跑 0.2.3-alpha.3（`getAll`/`names`）。见 `src/inventory/mcp.ts` 的 `McpToolFace`。
+  const tools: McpToolFace =
+    options.toolsGeneration === 'alpha3'
+      ? { getAll: toolList, names: () => ({ restrictable: new Set(toolList().map((tool) => tool.name)) }) }
+      : { schemas: toolList, view: () => ({ restrictableNames: new Set(toolList().map((tool) => tool.name)) }) }
 
   /**
    * prompt 段落替身：记账每次注册的段落（名字、排序值、正文工厂）与每次释放。
@@ -334,6 +343,61 @@ describe('installAgentHooks', () => {
     expect(harness.verifyCalls.every((call) => call.scope === harness.agent)).toBe(true)
     // 没有 workspace 层的 mcp 关闭项 ⇒ 空 deny 不调 restrict（否则宿主抛 no-op）。
     expect(harness.restrictCalls).toEqual([])
+  })
+
+  it('works with the 0.2.3-alpha.3 tools surface (getAll/names, no schemas/view)', async () => {
+    /*
+     * 用户实测报错：`路由处理失败：TypeError: deps.tools.schemas is not a function`
+     * —— 0.2.3-alpha.3 起宿主 `tools` 面删掉了 `schemas`/`view`，改为
+     * `getAll(scope)` 与 `names(scope).restrictable`。
+     *
+     * 本层是**第二处**受害者：`deps.tools.view(scope)` 抛错会被 `drainAgent` 的
+     * try/catch 吞成一条 warn，于是连 skill shadow 都不落地（静默失效，比面板报错更难发现）。
+     * 这条用例同时钉住两侧：skill 遮蔽照常落地、MCP deny 集仍来自 restrictable。
+     */
+    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const harness = makeHarness({
+      toolsGeneration: 'alpha3',
+      workspace: { skills: { demo: false }, mcps: { gbrain: false } },
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    expect(harness.shadowed.has('demo')).toBe(true)
+    expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
+    // 面探测成功时不得留下「读不到可收窄工具集」的降级告警。
+    expect(harness.warn).not.toHaveBeenCalledWith(expect.stringContaining('读不到可收窄工具集'))
+  })
+
+  it('读不到可收窄集时放弃本轮，旧 restriction 不被释放', async () => {
+    /*
+     * 反例的后果是静默的：`restrictableNamesOf` 返回 `null` 时若把工具名当空清单，
+     * `deny` 就是空集，`applyMcpRestriction` 会释放上一轮的 restriction
+     * （`src/agent/mcp.ts:100-103`）—— 策略里关掉的 server **重新可见**，面板上没有任何变化。
+     *
+     * 所以这一轮必须整轮不落地（与「skill 清单不完整」同一口径，见 `computeHidden` 注释）。
+     */
+    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const harness = makeHarness({ workspace: { skills: { demo: false }, mcps: { gbrain: false } } })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
+
+    // 宿主服务这一轮读不到：每次探测都抛错。
+    harness.deps.tools = {
+      names: () => {
+        throw new Error('tools service not ready')
+      },
+      view: () => {
+        throw new Error('tools service not ready')
+      },
+    }
+    await fire(ctx, 'tools/change')
+
+    expect(harness.warn).toHaveBeenCalledWith(expect.stringContaining('读不到可收窄工具集'))
+    // 没有新 restriction，也没有释放旧的。
+    expect(harness.restrictCalls).toHaveLength(1)
+    expect(harness.restrictReleased).toEqual([])
   })
 
   it('derives the hidden set from the full inventory even with official skills hidden from the panel', async () => {

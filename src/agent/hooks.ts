@@ -1,7 +1,12 @@
 import type { EffectivePolicy } from '../policy/evaluate.ts'
 import { hiddenNames } from '../policy/evaluate.ts'
 import type { PolicyStore } from '../policy/store.ts'
-import { classifyMcp, serverNameOf, type McpToolFace } from '../inventory/mcp.ts'
+import {
+  classifyMcp,
+  restrictableNamesOf,
+  serverNameOf,
+  type McpToolFace,
+} from '../inventory/mcp.ts'
 import { readAgentSkills, type SkillsServiceLike } from '../inventory/skills.ts'
 import { applyMcpRestriction, denyFor, type RestrictionState, type ScopedToolsFace } from './mcp.ts'
 import {
@@ -122,9 +127,13 @@ async function evaluate(deps: HookDeps, agent: AgentLike): Promise<EffectivePoli
 /**
  * 读当前清单并算隐藏集。
  *
- * `complete !== true` 是**承重判断**：服务没能枚举完整时清单是残缺的，
- * 用它去重算隐藏集会把「本来关着的名字」当成「清单里不存在」而悄悄放行。
- * 所以这里返回 `null` 让调用方放弃本轮，绝不降级成「按残缺清单执行」。
+ * 两条路都返回 `null` 让调用方放弃本轮，绝不降级成「按残缺清单执行」：
+ *
+ * - `complete !== true`：服务没能枚举完整，清单是残缺的，用它重算隐藏集会把
+ *   「本来关着的名字」当成「清单里不存在」而悄悄放行；
+ * - `restrictableNamesOf` 为 `null`：可收窄集读不到，`deny` 会退化成空集，
+ *   `applyMcpRestriction` 随即释放旧 restriction（`src/agent/mcp.ts:100-103`）
+ *   ⇒ 策略里关掉的 server **静默重开**。宁可这一轮什么都不落地，也不能放行。
  */
 async function computeHidden(
   deps: HookDeps,
@@ -146,11 +155,23 @@ async function computeHidden(
     )
     return null
   }
-  // `schemas(scope)` only contains currently visible tools. After this plugin hides
-  // an MCP server, those tools disappear from that view and the next `tools/change`
-  // pass would incorrectly release the restriction. `restrictableNames` is the
-  // upstream pre-restriction inherited-tool inventory and remains stable.
-  const toolNames = [...deps.tools.view(scope).restrictableNames]
+  // 可见面（`schemas` / `getAll`）only contains currently visible tools. After this
+  // plugin hides an MCP server, those tools disappear from that view and the next
+  // `tools/change` pass would incorrectly release the restriction. 可收窄集
+  // （`view().restrictableNames` / `names().restrictable`）是 upstream
+  // pre-restriction inherited-tool inventory and remains stable.
+  //
+  // 面相按代探测（见 `src/inventory/mcp.ts`）：`deps.tools.view` 在 0.2.3-alpha.3
+  // 上不存在，直接点它会抛 TypeError——那个异常会顺着 `drainAgent` 的 try/catch
+  // 变成一条 warn，**连本轮的 skill shadow 也一起不落地**，所以两侧都必须探测。
+  const restrictableNames = restrictableNamesOf(deps.tools, scope)
+  if (restrictableNames === null) {
+    deps.logger.warn(
+      `dsh-skill-scope: 宿主 tools 服务既无 names/view，读不到可收窄工具集；本轮不改变收窄状态（agent=${agent.id}）`,
+    )
+    return null
+  }
+  const toolNames = [...restrictableNames]
   // loader 行给出的 server 名是**权威命名来源**（用户配了什么就是什么），
   // 用它做最长前缀匹配，避免全靠启发式切分。`loaderServers` 读不到时返回空集，
   // `serverNameOf` 会退化为启发式（见其注释），此时行为与旧版一致。
@@ -246,7 +267,10 @@ async function applyRound(
   // ── MCP 侧：隐藏的 server 名展开成可收窄工具名后比较 key。
   // `applyMcpRestriction` **不**接收 `serial`，所以这次必须由本层串行化。
   if (!isActive()) return
-  const restrictable = deps.tools.view(scope).restrictableNames
+  // 直接复用本轮 `computeHidden` 探到的名字集，不再二次探测：同一次调用、同一个
+  // scope 必然得到同一结果，重复探测只会多一条失败路径（且两档结论一旦分叉，
+  // `deny` 与 `hidden.mcps` 就会按不同口径算）。
+  const restrictable: ReadonlySet<string> = new Set(toolNames)
   // 与 `computeHidden` 同一个 `knownServers`（本函数由它算出隐藏集后调用），
   // 两边口径必须一致，否则会出现「隐藏集里有这个 server，却展开不出它的工具」。
   const deny = denyFor(toolNames, restrictable, hidden.mcps, knownServers)
@@ -407,8 +431,9 @@ export function installAgentHooks(
     if (schedule.disposed || schedule.applying || stopped) return
     schedule.applying = true
     const isActive = (): boolean => !stopped && !schedule.disposed
-    // 持续不完整的 provider 不得让 agent/created 永久挂起；一次有限重读后等后续通知。
-    let retriedIncomplete = false
+    // 持续读不全的 provider 不得让 agent/created 永久挂起；一次有限重读后等后续通知。
+    // 「读不全」含两种：skill 清单 `complete !== true`，与宿主 tools 面读不到可收窄集。
+    let retriedUnreadable = false
     try {
       do {
         schedule.pending = false
@@ -419,8 +444,8 @@ export function installAgentHooks(
             const computed = await computeHidden(deps, state.agent, effective)
             if (!isActive()) return
             if (computed === null) {
-              if (!retriedIncomplete) {
-                retriedIncomplete = true
+              if (!retriedUnreadable) {
+                retriedUnreadable = true
                 schedule.pending = true
               }
               return

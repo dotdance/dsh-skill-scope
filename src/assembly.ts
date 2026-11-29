@@ -249,7 +249,9 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
   // 硬依赖缺失时只记 warning 并继续：`inject` 已保证它们到场，
   // 但测试替身与未来的降级 profile 可能不带，此处不抛错（fail-open）。
   const safeSkills: SkillsServiceLike = skills ?? { snapshot: async () => ({ skills: [], complete: false }) }
-  const safeTools: McpToolFace = tools ?? { schemas: () => [], view: () => ({ restrictableNames: new Set<string>() }) }
+  // 空对象而不是造一代假面：`McpToolFace` 的成员全部可选（宿主跨代漂移，见
+  // `src/inventory/mcp.ts`），缺省即「本代成员一个都没有」，探测层随后按未知代降级并 warn。
+  const safeTools: McpToolFace = tools ?? {}
 
   const loaderServers = readLoaderServers(ctx)
 

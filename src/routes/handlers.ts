@@ -4,7 +4,13 @@ import type { WorkspacePolicy } from '../policy/workspace-schema.ts'
 import { validateWorkspaceInput } from '../policy/workspace-schema.ts'
 import type { PolicyStore, SaveOutcome } from '../policy/store.ts'
 import type { AgentStates } from '../agent/state.ts'
-import { classifyMcp, type McpRow, type McpToolFace } from '../inventory/mcp.ts'
+import {
+  classifyMcp,
+  restrictableNamesOf,
+  toolNamesOf,
+  type McpRow,
+  type McpToolFace,
+} from '../inventory/mcp.ts'
 import {
   groupKeyOf,
   groupLabelOf,
@@ -229,10 +235,24 @@ async function readMcpRows(deps: RouteDeps): Promise<McpRow[]> {
   } catch (error) {
     deps.logger.warn(`dsh-skill-scope: 读取 loader server 列表失败（按空列表处理）：${String(error)}`)
   }
-  const scopeToolNames = deps.tools.schemas().map((schema) => schema.name)
+  // 宿主 `tools` 的面跨代漂移（见 `src/inventory/mcp.ts` 的 `McpToolFace`）：这里只做
+  // 探测、不做假设。探测失败**不致命**——面板要能画出「有这些 server，但开关只读」，
+  // 而不是整片 `internal`（用户实测报错：`deps.tools.schemas is not a function`）。
+  const scopeToolNames = toolNamesOf(deps.tools)
+  if (scopeToolNames === null) {
+    deps.logger.warn(
+      'dsh-skill-scope: 宿主 tools 服务既无 getAll/schemas，读不到可见工具清单（MCP 面板按空清单展示）',
+    )
+  }
+  const restrictableNames = restrictableNamesOf(deps.tools)
+  if (scopeToolNames !== null && restrictableNames === null) {
+    deps.logger.warn(
+      'dsh-skill-scope: 宿主 tools 服务既无 names/view，读不到可收窄工具集（MCP 开关退化为只读）',
+    )
+  }
   return classifyMcp({
-    scopeToolNames,
-    restrictableNames: deps.tools.view().restrictableNames,
+    scopeToolNames: scopeToolNames ?? [],
+    restrictableNames: restrictableNames ?? new Set<string>(),
     loaderServers,
   })
 }

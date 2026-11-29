@@ -4,7 +4,8 @@
 在已装 `0.2.1-alpha.2` 上实测过，并给出可复读的源码位置。它们解释了插件为什么写成现在的样子；
 改动本插件前先读本文件，可以避免重新踩一遍这些坑。
 
-基准：DSH `0.2.1-alpha.2`（`@deepseek-ai/cordis` `4.0.5-alpha.1`）。引用格式 `<包>/lib/<文件>:<行号>`。
+基准：DSH `0.2.3-alpha.3`（2026-11-28 装机版）；标 `0.2.1-alpha.2` 的行号出自升级前的实测，升级后
+可能位移。引用格式 `<包>/lib/<文件>:<行号>`。
 
 ---
 
@@ -79,6 +80,48 @@ view(scope) {
 MCP **可** `restrict`；只有**该 Agent 自己那一层**不可。
 
 **判据是「该名字注册在哪一层」，不是「它是不是 MCP」，也不是「哪个插件装的」。**
+
+### `0.2.3-alpha.3`：`schemas` / `view` 已被删除，语义同样被保留
+
+**结论：上面的分层语义没变，变的是取它的方法名。** 升级到 `0.2.3-alpha.3` 后，插件面板报
+`路由处理失败：TypeError: deps.tools.schemas is not a function` —— 宿主 `tools` 面的公开方法里
+`schemas` 与 `view` 都已不存在。
+
+实测（`ToolsService.prototype` 的属性表，`@deepseek-ai/dsh-tools/lib/index.js`）：
+`callRoot checkGuards constructor execute get getAll guard guidanceText include names ownLayer read
+register registered restrict selectRoot setRoot visible` —— **没有** `schemas`，**没有** `view`。
+
+| 旧（≤`0.2.3-alpha.2`） | 新（≥`0.2.3-alpha.3`） | 语义 |
+|---|---|---|
+| `schemas(scope?).map(s => s.name)` | `visible(scope?)`（`Map` 的键） | 当前**可见**工具名：纯层视图，restriction 已应用，**不经 root** |
+| —（无等价物，见下条） | `getAll(scope?)` | 经 `selectRoot` 解析的可见定义：**PTC root 下只剩程序入口** |
+| `view(scope).restrictableNames` | `names(scope).restrictable` | **只含继承面**（own 层除外），`restrict` 用它校验 |
+| `view(scope).knownNames` | `names(scope).known` | 继承面 + own 层，即「注册过的全部名字」 |
+
+- **`getAll` 不是 `schemas` 的等价物**：`dsh-tools/lib/index.js:663` 的文档写
+  「a PTC root only its program entry」，`:670-672` 走 `callRoot(() => selectRoot(scope).getAll(scope))`。
+  所以 PTC profile 下 `getAll` 只回程序入口（如 `run_code`），MCP 工具一个都看不见。
+  `visible(scope)`（`:591-605`）是 `this.read(...)` 的纯层视图，不选 root，才是旧 `schemas` 的对应物；
+  它在 TS 上是 `private`，运行时存在——与本插件此前依赖 `private view` 是同一类依赖。
+- `names(scope).known` 含「restriction 之前」的全集（`:606-608` 原文：「before restrictions,
+  including every entry its inclusions offer to any Agent」），**不能当可见面**：被挡掉的工具、
+  只有别的 Agent 的 inclusion 才可见的工具都在里面。只能做可见面的最后一档兜底。
+- `names(scope)`：`dsh-tools/lib/index.js:612-623`，`restrictable` 由
+  `inheritedLayers.flatMap(layer => layer.names())` 构成，`own` 层只进 `known`（`:620`）——
+  与本文件 §2 的 `0.2.1-alpha.2` 结论逐条一致。
+- `restrict(filter)`：`:579` `const known = this.names(scope).restrictable;`，未知名字抛
+  `tools.restrict() names unknown inherited tool …; known inherited tools: …`（措辞从 `global tool` 改成
+  `inherited tool`）。
+- `getAll(scope)`：`:670-672`，走 `callRoot(() => selectRoot(scope).getAll(scope))`。
+  **没有挂 root registry 时会抛 `TOOL_REGISTRY_UNAVAILABLE`**（实测：裸 Cordis `Context` 里
+  `ctx.plugin(ToolsService)` 后直接 `getAll()` 即抛）。所以「读可见面」这一步必须容错，
+  面板不能因为它整片变成 `internal`；`names()` 只读层，不受此影响。
+
+本插件的对策（`src/inventory/mcp.ts`）：`McpToolFace` 的成员全部**可选**，取面一律走
+`toolNamesOf` / `restrictableNamesOf` 两个探测函数，可见面按
+`visible` → `view().visible` → `schemas` → `getAll` → `names().known` 逐档尝试，
+可收窄集按 `names().restrictable` → `view().restrictableNames` 尝试；
+每档各自兜错，全部读不到才返回 `null`，由调用方 warn 后**放弃本轮**（不是当成空清单）。
 
 ### 两个 own 层实例（不是理论可能性）
 
