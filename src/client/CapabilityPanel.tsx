@@ -84,37 +84,6 @@ export function OfficialSkillsToggle({
 
 // --- 面板主体 ---
 
-/** 两段列表共用的词条包，避免改文案时两处漂移。 */
-function listLabels(t: Translate): {
-  searchPlaceholder: string
-  emptyText: string
-  enabledLabel: string
-  disabledLabel: string
-  overriddenLabel: string
-  detailStateKey: string
-  detailSourceKey: string
-  detailToolsKey: string
-  expandLabel: string
-  collapseLabel: string
-  ungroupedLabel: string
-  ungroupedOriginLabel: string
-} {
-  return {
-    searchPlaceholder: t('search.placeholder'),
-    emptyText: t('state.empty'),
-    enabledLabel: t('state.enabled'),
-    disabledLabel: t('state.disabled'),
-    overriddenLabel: t('state.overridden'),
-    detailStateKey: t('detail.state'),
-    detailSourceKey: t('detail.source'),
-    detailToolsKey: t('detail.tools'),
-    expandLabel: t('action.expand'),
-    collapseLabel: t('action.collapse'),
-    ungroupedLabel: t('group.ungrouped'),
-    ungroupedOriginLabel: t('detail.originRuntime'),
-  }
-}
-
 /**
  * 面板主体的数据与回调。接口只声明真正会被用到的成员：多出的字段是假接口，会让读代码的
  * 人去找不存在的分支。搜索框由本组件渲染，`searchInputId` 由外壳给出、各自唯一。
@@ -136,7 +105,6 @@ type CapabilityPanelBodyProps<TValue> = {
 /** 搜索框 + 错误条 + 两段列表：查询值只有一个（`panel.query`），经 `externalQuery` 喂给两段。 */
 export function CapabilityPanelBody<TValue>(props: CapabilityPanelBodyProps<TValue>): ReactNode {
   const { t, panel } = props
-  const labels = listLabels(t)
   // 视图过滤在此统一做，避免两壳各写一份漂移；视图只筛行，不碰开关，也不发保存请求。
   const visible = (rows: readonly CapabilityRow[]): readonly CapabilityRow[] => {
     if (panel.view === 'all') return rows
@@ -159,25 +127,21 @@ export function CapabilityPanelBody<TValue>(props: CapabilityPanelBodyProps<TVal
       )}
 
       <CapabilityList
-        title={t('section.skills')}
-        sectionTitleId="skill-scope-skills-title"
+        domain="skills"
         rows={visible(props.skills)}
-        {...labels}
+        t={t}
         externalQuery={panel.query}
         testIdPrefix={props.skillTestIdPrefix}
-        countLabel={t('count.unit')}
         onToggle={(name, next) => {
           panel.toggle(name, next, 'skills')
         }}
       />
       <CapabilityList
-        title={t('section.mcps')}
-        sectionTitleId="skill-scope-mcps-title"
+        domain="mcps"
         rows={visible(props.mcps)}
-        {...labels}
+        t={t}
         externalQuery={panel.query}
         testIdPrefix={props.mcpTestIdPrefix}
-        countLabel={t('count.unit')}
         onToggle={(name, next) => {
           panel.toggle(name, next, 'mcps')
         }}

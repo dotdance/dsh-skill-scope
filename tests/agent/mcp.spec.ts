@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { applyMcpRestriction, denyFor, type RestrictionState, type ScopedToolsFace } from '../../src/agent/mcp.ts'
+import { applyMcpRestriction, type RestrictionState, type ScopedToolsFace } from '../../src/agent/mcp.ts'
 
 /** 替身：`tools.restrict` 记下每次入参，返回一个计入 `releases` 的 disposer。 */
 function makeDeps() {
@@ -21,30 +21,6 @@ function makeDeps() {
   }
   return { tools, restrictCalls, releases, handles }
 }
-
-describe('denyFor', () => {
-  it('uses the longest configured prefix without widening the deny list', () => {
-    const short = 'mcp__foo__lookup'
-    const long = 'mcp__foo__bar__lookup'
-    const names = [short, long]
-    const known = new Set(['foo', 'foo__bar'])
-    expect(denyFor(names, ['foo__bar'], known)).toEqual([long])
-    expect(denyFor(names, ['foo'], known)).toEqual([short])
-  })
-
-  it('expands server names into the tool names it is given', () => {
-    expect(denyFor(['mcp__gbrain__search', 'mcp__codegraph__x'], ['gbrain', 'codegraph'])).toEqual([
-      'mcp__codegraph__x',
-      'mcp__gbrain__search',
-    ])
-  })
-
-  it('keeps a name the host may no longer know, because the caller owns that guarantee', () => {
-    // `deny` 里的未知名字是惰性的：`restrict` 只校验 `allow`，匹配只看 `filter.deny`。
-    // 调用方传进来的就是可收窄集，二次过滤会在读短一轮时丢掉已生效的 deny。
-    expect(denyFor(['mcp__ghost__x'], ['ghost'])).toEqual(['mcp__ghost__x'])
-  })
-})
 
 describe('applyMcpRestriction', () => {
   it('reuses the previous restriction when the hidden key is unchanged', async () => {
@@ -89,7 +65,8 @@ describe('applyMcpRestriction', () => {
       key: 'skills=|mcps=',
       previous: { key: 'skills=|mcps=gbrain', release: oldRelease },
     })
-    expect(out).toBeNull()
+    // 句柄仍要留下 key：置空会让「已知的空状态」退化成「尚未装配」，每轮重装。
+    expect(out).toEqual({ key: 'skills=|mcps=', release: null })
     expect(oldReleaseCalls).toBe(1)
     expect(restrictCalls).toEqual([])
   })
@@ -123,8 +100,8 @@ describe('applyMcpRestriction', () => {
     expect(oldReleaseCalls).toBe(0)
   })
 
-  /* 空 deny 是第二条释放路径；释放失败仍须返回 `null`，且不得调 `restrict({deny: []})`（宿主抛 `is a no-op`）。 */
-  it('returns null when the list empties and the old disposer throws', async () => {
+  /* 空 deny 是第二条释放路径；释放失败仍须交出空句柄，且不得调 `restrict({deny: []})`（宿主抛 `is a no-op`）。 */
+  it('returns an empty seal when the list empties and the old disposer throws', async () => {
     const { tools, restrictCalls } = makeDeps()
     const errors: unknown[] = []
     const out = await applyMcpRestriction({
@@ -134,7 +111,7 @@ describe('applyMcpRestriction', () => {
       previous: { key: 'skills=|mcps=gbrain', release: () => { throw new Error('listener boom') } },
       onReleaseError: (error) => errors.push(error),
     })
-    expect(out).toBeNull()
+    expect(out).toEqual({ key: 'skills=|mcps=', release: null })
     expect(restrictCalls).toEqual([])
     expect(errors).toHaveLength(1)
   })

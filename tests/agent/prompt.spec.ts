@@ -116,7 +116,7 @@ describe('applyPromptSuppression', () => {
     // 而调用方还留着旧 key。断言时序而非「各自发生过」，否则先释放后注册仍全绿。
     expect(registered).toHaveLength(2)
     expect(order).toEqual(['registered', 'registered', 'released'])
-    out?.release()
+    out.release?.()
     expect(releases).toEqual(['mcp:stitch', 'mcp:stitch:tools'])
   })
 
@@ -129,7 +129,7 @@ describe('applyPromptSuppression', () => {
       key: '',
       previous: { key: 'stitch', release },
     })
-    expect(out).toBeNull()
+    expect(out).toEqual({ key: '', release: null })
     expect(release).toHaveBeenCalledTimes(1)
     expect(registered).toEqual([])
   })
@@ -162,7 +162,7 @@ describe('applyPromptSuppression', () => {
       previous: null,
       onReleaseError,
     })
-    out?.release()
+    out.release?.()
     // 一层炸掉不能让另一层永久留在可见链上（那是「目录段消失但声明句常驻」的镜像缺陷）。
     expect(onReleaseError).toHaveBeenCalledWith(new Error('release boom'))
     expect(registered).toEqual(['mcp:stitch', 'mcp:stitch:tools'])

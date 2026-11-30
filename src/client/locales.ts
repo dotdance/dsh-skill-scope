@@ -106,6 +106,51 @@ export const en: Record<keyof typeof zh, string> = {
   'workspace.intro': 'By default everything inherits the global configuration; you can override any skill switch here. Changes apply only to new sessions in this workspace.',
 }
 
+/** 一段能力列表要的两类词条：分区标题按领域变，其余十三条与领域无关。 */
+export type ListDomain = 'skills' | 'mcps'
+
+/**
+ * 一段列表自己的文案包。
+ *
+ * 为什么放在词条模块而不是调用方：这些串的键名只有列表自己知道用在哪（开关状态 tag、
+ * 展开区四个键、两个无障碍标签），调用方拼一个 12 字段的对象只是在替列表记键名——漏传一条
+ * 的症状是界面上出现裸 key，而两处调用方各拼一份就可能一处对一处错。领域只决定标题。
+ */
+export interface ListCopy {
+  title: string
+  countUnit: string
+  empty: string
+  enabled: string
+  disabled: string
+  overridden: string
+  detailState: string
+  detailSource: string
+  detailTools: string
+  expand: string
+  collapse: string
+  ungrouped: string
+  ungroupedOrigin: string
+}
+
+/** 取一段列表的完整文案包。 */
+export function listCopy(t: Translate, domain: ListDomain): ListCopy {
+  return {
+    title: t(domain === 'skills' ? 'section.skills' : 'section.mcps'),
+    countUnit: t('count.unit'),
+    empty: t('state.empty'),
+    enabled: t('state.enabled'),
+    disabled: t('state.disabled'),
+    overridden: t('state.overridden'),
+    detailState: t('detail.state'),
+    detailSource: t('detail.source'),
+    detailTools: t('detail.tools'),
+    expand: t('action.expand'),
+    collapse: t('action.collapse'),
+    ungrouped: t('group.ungrouped'),
+    ungroupedOrigin: t('detail.originRuntime'),
+  }
+}
+
 /** 无宿主 i18n 时的兜底词条；与宿主 i18n 的取值器共用 `withParams`，两条路径行为一致。 */
 export function createDefaultTranslate(): Translate {
   const dictionary: Record<string, string> = zh

@@ -14,6 +14,7 @@
  */
 
 import { releaseOnce } from './dispose.ts'
+import { swap, type Seal } from './seal.ts'
 
 /** systemPrompt 的段落定义最小面（只声明本插件用到的字段）。 */
 export interface PromptSectionDefinition {
@@ -50,11 +51,11 @@ export interface ScopedPromptFace {
   sectionOrder(name: string, agent?: unknown): number | null
 }
 
-/** 一轮段落撤销的句柄：`key` 是当时隐藏集的规范化字符串。 */
-export interface SuppressionState {
-  key: string
-  release: () => void
-}
+/**
+ * 一轮段落撤销的句柄：`key` 是当时隐藏集的规范化字符串。交接规则与 MCP 通道共用
+ * （见 `seal.ts` 的 `swap`）。
+ */
+export type SuppressionState = Seal
 
 /** 一个 server 在 prompt 里占两个段落名（正文与 on-demand 目录）。 */
 export function sectionNamesOf(server: string): { instructions: string; catalog: string } {
@@ -62,11 +63,11 @@ export function sectionNamesOf(server: string): { instructions: string; catalog:
 }
 
 /**
- * 应用一轮段落撤销。`key` 相同表示隐藏集没变：复用上一轮句柄，**不重注册**（重注册会追加一层新
- * 覆盖层，旧层 disposer 又不在手里，释放不完整）。隐藏集为空时不注册任何东西。
+ * 应用一轮段落撤销。
  *
- * **先注册新的、再释放旧的**：反过来时注册一旦抛错，旧覆盖已撤掉——被隐藏 server 的完整说明立刻
- * 回到 prompt，而调用方仍留着旧 `key`，下轮复用**已释放**的句柄，此后永不撤销。
+ * 交接协议（同 key 复用 / 空集即释放 / 先装新后放旧 / 装失败不动旧的）全在 `swap` 里；
+ * 本函数只负责这个通道的私有事实：隐藏集为空时不装任何东西，以及「每个 server 两个段落、
+ * 装到一半自己撤干净」。
  */
 export async function applyPromptSuppression(input: {
   prompt: ScopedPromptFace
@@ -77,15 +78,27 @@ export async function applyPromptSuppression(input: {
   agent?: unknown
   /** 旧句柄释放失败的上报口；省略时静默吞掉。 */
   onReleaseError?: (error: unknown) => void
-}): Promise<SuppressionState | null> {
-  if (input.previous !== null && input.previous.key === input.key) {
-    return input.previous
-  }
-  if (input.servers.length === 0) {
-    releasePrevious(input)
-    return null
-  }
+}): Promise<SuppressionState> {
+  return swap({
+    previous: input.previous,
+    key: input.key,
+    install: () => (input.servers.length === 0 ? null : installSections(input)),
+    onReleaseError: input.onReleaseError,
+  })
+}
 
+/**
+ * 为每个被隐藏的 server 注册正文与目录两段空正文段落，返回一个复合释放函数。
+ *
+ * 装到一半抛错时必须自己撤干净：异常抛出去后调用方拿不到句柄（`swap` 的第 4 步只保证
+ * 旧句柄不动）。此处释放失败不能再抛，会盖掉首个错误。
+ */
+function installSections(input: {
+  prompt: ScopedPromptFace
+  servers: readonly string[]
+  agent?: unknown
+  onReleaseError?: (error: unknown) => void
+}): () => void {
   const order = input.prompt.sectionOrder('MCP_SERVERS', input.agent) ?? 0
   const releases: Array<() => void> = []
   try {
@@ -121,7 +134,6 @@ export async function applyPromptSuppression(input: {
       )
     }
   } catch (error) {
-    // 半注册状态必须自己撤干净：异常抛出去后调用方拿不到句柄。释放失败不能再抛出，会盖掉首个错误。
     for (const release of releases) {
       try {
         releaseOnce(release)
@@ -132,31 +144,14 @@ export async function applyPromptSuppression(input: {
     throw error
   }
 
-  releasePrevious(input)
-  return {
-    key: input.key,
-    release: () => {
-      for (const release of releases) {
-        // 逐个释放：一层抛错不能让别人永久留在可见链上。
-        try {
-          releaseOnce(release)
-        } catch (error) {
-          input.onReleaseError?.(error)
-        }
+  return () => {
+    for (const release of releases) {
+      // 逐个释放：一层抛错不能让别人永久留在可见链上。
+      try {
+        releaseOnce(release)
+      } catch (error) {
+        input.onReleaseError?.(error)
       }
-    },
-  }
-}
-
-/** 释放旧句柄，**失败只上报、不抛**：状态更新由调用方负责，不能被释放异常打断。 */
-function releasePrevious(input: {
-  previous: SuppressionState | null
-  onReleaseError?: (error: unknown) => void
-}): void {
-  if (input.previous === null) return
-  try {
-    releaseOnce(input.previous.release)
-  } catch (error) {
-    input.onReleaseError?.(error)
+    }
   }
 }

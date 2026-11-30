@@ -377,7 +377,7 @@ describe('installAgentHooks', () => {
     expect(harness.warn).not.toHaveBeenCalledWith(expect.stringContaining('遮蔽未生效'))
     // 依赖作用域的查询与注册都必须拿到宿主本体。
     expect(harness.registerScopes).toContain(harness.agent)
-    expect(harness.registerScopes).not.toContain(harness.states.get('a1')?.agent)
+    expect(harness.registerScopes).not.toContain(harness.states.inspect('a1')?.agent)
     expect(harness.verifyCalls.every((call) => call.scope === harness.agent)).toBe(true)
     // 没有 workspace 层的 mcp 关闭项 ⇒ 空 deny 不调 restrict（否则宿主抛 no-op）。
     expect(harness.restrictCalls).toEqual([])
@@ -447,7 +447,7 @@ describe('installAgentHooks', () => {
     // `gbrain` 仍在隐藏集 ⇒ deny 不变 ⇒ key 不变 ⇒ 不重建、也不释放。
     expect(harness.restrictCalls).toHaveLength(1)
     expect(harness.restrictReleased).toEqual([])
-    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__search']))
+    expect(harness.states.inspect('a1')?.deniedTools).toEqual(['mcp__gbrain__search'])
   })
 
   it('derives the hidden set from the full inventory even with official skills hidden from the panel', async () => {
@@ -494,13 +494,13 @@ describe('installAgentHooks', () => {
     // 一个封条都没释放，三张全在，也没有任何名字被重新注册。
     expect(harness.released).toEqual([])
     expect(harness.shadowed.size).toBe(3)
-    expect(harness.states.get('a1')?.skillShadows.size).toBe(3)
+    expect(harness.states.inspect('a1')?.sealedSkills.length).toBe(3)
     expect(harness.shadowCalls).toEqual(['demo', 'other', 'third'])
   })
 
   it('rebuilds when the same hidden server gains a tool, even though the hidden set is unchanged', async () => {
     /*
-     * `mcpKey` 的两个分量都承重：`hiddenMcps` 与展开后的 `deny`。隐藏集没变、但某个已在
+     * `mcpSeal.key` 的两个分量都承重：`hiddenMcps` 与展开后的 `deny`。隐藏集没变、但某个已在
      * 隐藏集里的 server 新加载出一个工具时，只有 `|deny=` 分量能让 key 变化——否则这一轮
      * 早退，新工具永远不会被 deny（要等到隐藏集下次变化才补上）。
      */
@@ -521,7 +521,7 @@ describe('installAgentHooks', () => {
     await fire(ctx, 'tools/change', {})
     await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
 
-    expect(harness.states.get('a1')?.mcpHidden).toEqual(['gbrain'])
+    expect(harness.states.inspect('a1')?.hiddenMcps).toEqual(['gbrain'])
     expect(harness.restrictCalls.at(-1)?.deny).toEqual(['mcp__gbrain__fetch', 'mcp__gbrain__search'])
   })
 
@@ -538,14 +538,14 @@ describe('installAgentHooks', () => {
     })
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
-    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__fetch', 'mcp__gbrain__search']))
+    expect(harness.states.inspect('a1')?.deniedTools).toEqual(['mcp__gbrain__fetch', 'mcp__gbrain__search'])
 
     // 工具面读短：只剩一个工具可见。key 未变时不该重建，两个名字都留着。
     toolNames.length = 1
     let roundsBefore = harness.rounds.length
     await fire(ctx, 'tools/change', {})
     await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
-    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__fetch', 'mcp__gbrain__search']))
+    expect(harness.states.inspect('a1')?.deniedTools).toEqual(['mcp__gbrain__fetch', 'mcp__gbrain__search'])
 
     // 再新禁一个 server ⇒ 必须重建：`derived` 只能从读短的工具面展开，`kept` 要把上轮两个
     // 名字补回来，否则 `mcp__gbrain__search` 永久解禁。
@@ -560,7 +560,7 @@ describe('installAgentHooks', () => {
     await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
     // 重建会先挂新层、后撤旧层，所以只看新层：它必须同时含本轮展开的 `fetch` 与靠 `kept` 补回的 `search`。
     expect(harness.restrictCalls.at(-1)?.deny).toEqual(['mcp__gbrain__fetch', 'mcp__gbrain__search'])
-    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__fetch', 'mcp__gbrain__search']))
+    expect(harness.states.inspect('a1')?.deniedTools).toEqual(['mcp__gbrain__fetch', 'mcp__gbrain__search'])
   })
 
   it('keeps the existing restriction when the tool surface is read short', async () => {
@@ -612,8 +612,8 @@ describe('installAgentHooks', () => {
     await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
 
     // 名字仍在隐藏集里，deny 一个字都没少 ⇒ 不重建、不释放。
-    expect(harness.states.get('a1')?.mcpHidden).toEqual(['foo__bar'])
-    expect(harness.states.get('a1')?.mcpDeny.has('mcp__foo__bar__lookup')).toBe(true)
+    expect(harness.states.inspect('a1')?.hiddenMcps).toEqual(['foo__bar'])
+    expect(harness.states.inspect('a1')?.deniedTools.includes('mcp__foo__bar__lookup')).toBe(true)
     expect(harness.restrictCalls.length).toBe(callsBefore)
     expect(harness.restrictReleased).toEqual([])
   })
@@ -629,7 +629,7 @@ describe('installAgentHooks', () => {
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
     await vi.waitFor(() => expect(harness.restrictCalls.length).toBeGreaterThan(0))
-    expect(harness.states.get('a1')?.mcpHidden).toEqual(['foo__bar'])
+    expect(harness.states.inspect('a1')?.hiddenMcps).toEqual(['foo__bar'])
     expect(harness.restrictCalls[0]?.deny).toEqual(['mcp__foo__bar__lookup'])
   })
 
@@ -641,7 +641,7 @@ describe('installAgentHooks', () => {
     harness.state.workspace = { skills: { demo: false }, mcps: {} }
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
-    await vi.waitFor(() => expect(harness.states.get('a1')?.skillShadows.size).toBe(1))
+    await vi.waitFor(() => expect(harness.states.inspect('a1')?.sealedSkills.length).toBe(1))
 
     // 一次什么都没变的通知。
     const before = harness.verifyCalls.length
@@ -668,7 +668,7 @@ describe('installAgentHooks', () => {
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
     await vi.waitFor(() => expect(harness.restrictCalls.length).toBeGreaterThan(0))
-    expect(harness.states.get('a1')?.mcpDeny.has('mcp__foo__bar__lookup')).toBe(true)
+    expect(harness.states.inspect('a1')?.deniedTools.includes('mcp__foo__bar__lookup')).toBe(true)
 
     // 工具面整轮读空，策略没变。
     toolNames.length = 0
@@ -678,7 +678,7 @@ describe('installAgentHooks', () => {
     await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
 
     // deny 一个字都没少 ⇒ 不重建、不释放。
-    expect(harness.states.get('a1')?.mcpDeny.has('mcp__foo__bar__lookup')).toBe(true)
+    expect(harness.states.inspect('a1')?.deniedTools.includes('mcp__foo__bar__lookup')).toBe(true)
     expect(harness.restrictCalls.length).toBe(callsBefore)
     expect(harness.restrictReleased).toEqual([])
   })
@@ -704,13 +704,13 @@ describe('installAgentHooks', () => {
     const harness = makeHarness({ agentSkills: ['demo', 'other'] })
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
-    await vi.waitFor(() => expect(harness.states.get('a1')?.policy).not.toBeNull())
-    expect(harness.states.get('a1')?.policy).not.toBeNull()
+    await vi.waitFor(() => expect(harness.states.inspect('a1')?.policy).not.toBeNull())
+    expect(harness.states.inspect('a1')?.policy).not.toBeNull()
 
     // 保存后 store 返回新策略，且变化通过 skills/change 到达。
     harness.state.workspace = { skills: { other: false }, mcps: {} }
     await fire(ctx, 'skills/change', {})
-    expect(harness.states.get('a1')?.policy?.workspace).toEqual({ skills: { other: false }, mcps: {} })
+    expect(harness.states.inspect('a1')?.policy?.workspace).toEqual({ skills: { other: false }, mcps: {} })
   })
 
   /**
@@ -726,7 +726,7 @@ describe('installAgentHooks', () => {
     // 先让一个 agent 建起来（onChange 只遍历已存在的 agent 状态），再改策略。
     ctx.emit('agent/created', { agent: harness.agent, source: 'session' })
     await vi.waitFor(() => {
-      expect(harness.states.get('a1')?.policy).not.toBeNull()
+      expect(harness.states.inspect('a1')?.policy).not.toBeNull()
     })
 
     harness.state.workspace = { skills: { other: false }, mcps: {} }
@@ -734,7 +734,7 @@ describe('installAgentHooks', () => {
     ctx.emit('skills/change')
     // 回调是 async 且经 serial 链派发；等链尾跑完。
     await vi.waitFor(() => {
-      expect(harness.states.get('a1')?.policy?.workspace).toEqual({ skills: { other: false }, mcps: {} })
+      expect(harness.states.inspect('a1')?.policy?.workspace).toEqual({ skills: { other: false }, mcps: {} })
     })
   })
 
@@ -851,7 +851,7 @@ describe('installAgentHooks', () => {
     const changed = fire(ctx, 'skills/change', {})
     releaseRegister()
     await Promise.all([created, changed])
-    expect(harness.states.get('a1')?.policy?.workspace).toEqual({ skills: { other: false }, mcps: {} })
+    expect(harness.states.inspect('a1')?.policy?.workspace).toEqual({ skills: { other: false }, mcps: {} })
     expect(maxActiveRegisters).toBe(1)
   })
 
@@ -889,7 +889,7 @@ describe('installAgentHooks', () => {
       await created
       expect(createdFinished).toBe(true)
       expect(harness.shadowCalls).toEqual(['other'])
-      expect(harness.states.get('a1')?.policy?.workspace).toEqual({ skills: { other: false }, mcps: {} })
+      expect(harness.states.inspect('a1')?.policy?.workspace).toEqual({ skills: { other: false }, mcps: {} })
     } finally {
       releaseSnapshot()
       hooks.stopAll()
@@ -1067,7 +1067,7 @@ describe('installAgentHooks', () => {
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
     expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
     expect(harness.restrictReleased).toEqual(['mcp__gbrain__search'])
-    expect(harness.states.get('a1')).toBeUndefined()
+    expect(harness.states.inspect('a1')).toBeNull()
   })
 
   // Prompt 侧同型：`section()` 已挂上覆盖段之后才收到 `agent/disposed`，若不看 `isActive()`
@@ -1099,7 +1099,7 @@ describe('installAgentHooks', () => {
         'mcp:gbrain:tools',
       ])
       expect(harness.promptReleased).toEqual(['mcp:gbrain', 'mcp:gbrain:tools'])
-      expect(harness.states.get('a1')).toBeUndefined()
+      expect(harness.states.inspect('a1')).toBeNull()
     },
   )
 
@@ -1138,7 +1138,7 @@ describe('installAgentHooks', () => {
     await fire(ctx, 'tools/change')
 
     expect([...counts.values()]).toEqual([1, 1])
-    expect(harness.states.get('a1')).toBeUndefined()
+    expect(harness.states.inspect('a1')).toBeNull()
   })
 
   // Prompt 侧同型：组闭包逐段释放本层、`releasePrevious` 释放上一组，两条路径在「重建途中
@@ -1172,7 +1172,7 @@ describe('installAgentHooks', () => {
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
     expect(counts.size).toBe(0)
 
-    // 第二轮由 `ghost` 进入隐藏集触发：`promptKey` 变 ⇒ 重新注册整组段落。
+    // 第二轮由 `ghost` 进入隐藏集触发：`promptSeal.key` 变 ⇒ 重新注册整组段落。
     harness.state.workspace = { skills: {}, mcps: { gbrain: false, ghost: false } }
     await fire(ctx, 'skills/change')
 
@@ -1227,11 +1227,11 @@ describe('installAgentHooks', () => {
     await fire(ctx, 'tools/change', {})
     // 释放覆盖层就回落到宿主注册的那份原文（同名注册按 scope 层叠，见 prompt.ts 头注释）。
     expect(harness.promptReleased).toEqual(['mcp:gbrain', 'mcp:gbrain:tools'])
-    expect(harness.states.get('a1')?.promptKey).toBe('')
+    expect(harness.states.inspect('a1')?.promptKey).toBe('')
     // 策略解除的另一半：这一轮必须真的撤掉旧层，否则一旦关过就再也回不来
     // （`kept` 若不过滤隐藏集，这条断言会红）。
     expect(harness.restrictReleased).toEqual(['mcp__gbrain__search'])
-    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set())
+    expect(harness.states.inspect('a1')?.deniedTools).toEqual([])
   })
 
   it('keeps a failed prompt registration from blocking the mcp restriction', async () => {
@@ -1249,7 +1249,7 @@ describe('installAgentHooks', () => {
     // （那会让会话创建失败）。异常由 `drainAgent` 的 catch 降级成 `ctx.logger` 一条 warn。
     expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
     expect(ctx.warnings.join('\n')).toContain('落地失败')
-    expect(harness.states.get('a1')?.promptKey).toBe('')
+    expect(harness.states.inspect('a1')?.promptKey).toBeNull()
   })
 
   it('logs when the old mcp restriction refuses to release', async () => {
@@ -1308,7 +1308,7 @@ describe('installAgentHooks', () => {
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
     expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__fetch', 'mcp__gbrain__search'] }])
-    expect(harness.states.get('a1')?.denyStrict).toBe(false)
+    expect(harness.states.inspect('a1')?.denyStrict).toBe(false)
 
     // `search` 这一轮读不到（并集照旧保留），策略新禁 `alpha` ⇒ 必须重下发，而并集里带着
     // 宿主不认识的 `search`。
@@ -1324,10 +1324,10 @@ describe('installAgentHooks', () => {
     await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
 
     expect(harness.warn).toHaveBeenCalledWith(expect.stringContaining('宿主校验 deny 里的名字'))
-    expect(harness.states.get('a1')?.denyStrict).toBe(true)
+    expect(harness.states.inspect('a1')?.denyStrict).toBe(true)
     // 重试成功：新层只含此刻真实存在的名字。
     expect(harness.restrictCalls.at(-1)).toEqual({ deny: ['mcp__gbrain__fetch'] })
-    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__fetch']))
+    expect(harness.states.inspect('a1')?.deniedTools).toEqual(['mcp__gbrain__fetch'])
   })
 
   it('keeps the old restriction on a strict host rather than narrowing to nothing', async () => {
@@ -1362,7 +1362,7 @@ describe('installAgentHooks', () => {
     expect(harness.restrictCalls).toHaveLength(1)
     expect(harness.restrictReleased).toEqual([])
     // prompt 段的说明文字当轮就撤：restriction 被挂起，不能连带把 prompt 那段也拖到下一轮。
-    expect(harness.states.get('a1')?.promptKey).toBe('alpha,gbrain')
+    expect(harness.states.inspect('a1')?.promptKey).toBe('alpha,gbrain')
 
     // 下一轮工具面仍读空：`denyStrict` 已锁存，不许再走「求交后为空 ⇒ 下发空 deny」那条释放
     // 路径；旧层继续留着，`mcpDeny` 不许被清空。
@@ -1371,12 +1371,12 @@ describe('installAgentHooks', () => {
     await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsAfterHold))
     expect(harness.restrictCalls).toHaveLength(1)
     expect(harness.restrictReleased).toEqual([])
-    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__search']))
+    expect(harness.states.inspect('a1')?.deniedTools).toEqual(['mcp__gbrain__search'])
   })
 
   it('treats an empty deny as a real answer on a host that does not validate deny names', async () => {
     // `heldBackOnStrictHost` 的第一个判据（`state.denyStrict`）：只有严格代宿主才把「隐藏集非空、切出的 `deny` 为空」当读短。
-    // 受支持代不校验 `deny`，空集合法 ⇒ 照常落盘 `alpha|deny=`、不写 warn；删判据则 `mcpKey` 停在空串、MCP 状态不落地。
+    // 受支持代不校验 `deny`，空集合法 ⇒ 照常落盘 `alpha|deny=`、不写 warn；删判据则 `mcpSeal` 停在 `null`、MCP 状态不落地。
     const ctx = makeFakeCtx()
     const harness = makeHarness({
       global: { mode: 'blacklist', skills: [], mcps: ['alpha'], showOfficialSkills: false },
@@ -1387,9 +1387,9 @@ describe('installAgentHooks', () => {
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
 
-    expect(harness.states.get('a1')?.mcpKey).toBe('alpha|deny=')
-    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set())
-    expect(harness.states.get('a1')?.mcpHidden).toEqual(['alpha'])
+    expect(harness.states.inspect('a1')?.mcpKey).toBe('alpha|deny=')
+    expect(harness.states.inspect('a1')?.deniedTools).toEqual([])
+    expect(harness.states.inspect('a1')?.hiddenMcps).toEqual(['alpha'])
     expect(harness.warn).not.toHaveBeenCalledWith(expect.stringContaining('保留旧 restriction 不重建'))
   })
 
@@ -1403,7 +1403,7 @@ describe('installAgentHooks', () => {
     })
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
-    expect(harness.states.get('a1')?.skillShadows.size).toBe(1)
+    expect(harness.states.inspect('a1')?.sealedSkills.length).toBe(1)
 
     harness.state.global = { mode: 'blacklist', skills: [], mcps: [], showOfficialSkills: false }
     const before = harness.rounds.length
@@ -1412,12 +1412,12 @@ describe('installAgentHooks', () => {
     // 释放那一轮 + 由 `changed` 触发的复查轮 ⇒ 至少两轮。
     await vi.waitFor(() => expect(harness.rounds.length - before).toBeGreaterThanOrEqual(2))
     expect(harness.released).toEqual(['demo'])
-    expect(harness.states.get('a1')?.skillShadows.size).toBe(0)
+    expect(harness.states.inspect('a1')?.sealedSkills.length).toBe(0)
   })
 
   it('re-reads the inventory after a round that only registered a seal', async () => {
     // `changed` 的 `registered.length > 0` 这一半：隐藏的 MCP server 从第一轮就在，之后只新增一个被策略
-    // 遮蔽的 skill，`mcpKey` 与 `promptKey` 都不变 ⇒ `changed` 只能来自 `registered`；去掉那半 `rounds` 只 +1。
+    // 遮蔽的 skill，`mcpSeal` 与 `promptSeal` 都不变 ⇒ `changed` 只能来自 `registered`；去掉那半 `rounds` 只 +1。
     const ctx = makeFakeCtx()
     const harness = makeHarness({
       global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
@@ -1425,8 +1425,8 @@ describe('installAgentHooks', () => {
     })
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
-    expect(harness.states.get('a1')?.skillShadows.size).toBe(0)
-    expect(harness.states.get('a1')?.mcpDeny.size).toBe(1)
+    expect(harness.states.inspect('a1')?.sealedSkills.length).toBe(0)
+    expect(harness.states.inspect('a1')?.deniedTools.length).toBe(1)
 
     harness.state.global = {
       mode: 'blacklist',
@@ -1439,7 +1439,7 @@ describe('installAgentHooks', () => {
 
     await vi.waitFor(() => expect(harness.rounds.length - before).toBeGreaterThanOrEqual(2))
     expect(harness.shadowed).toEqual(new Set(['demo']))
-    expect(harness.states.get('a1')?.mcpDeny.size).toBe(1)
+    expect(harness.states.inspect('a1')?.deniedTools.length).toBe(1)
   })
 
   it('re-reads the inventory after a round that only re-issued the restriction', async () => {
@@ -1479,10 +1479,10 @@ describe('installAgentHooks', () => {
     // 兜底走 `ctx.logger`（不是 `deps.logger`）：这条属于「这一轮落地失败」，来源不同。
     expect(ctx.warnings.some((line) => line.includes('落地失败'))).toBe(true)
     expect(harness.warn.mock.calls.map((call) => String(call[0])).some((line) => line.includes('宿主校验 deny'))).toBe(false)
-    expect(harness.states.get('a1')?.denyStrict).toBe(false)
+    expect(harness.states.inspect('a1')?.denyStrict).toBe(false)
     expect(harness.restrictCalls).toHaveLength(0)
-    // `restrict` 落地失败 ⇒ 状态一律不动，`mcpKey` 还是初始值。
-    expect(harness.states.get('a1')?.mcpKey).toBe('')
+    // `restrict` 落地失败 ⇒ 状态一律不动，`mcpSeal` 还是初始值。
+    expect(harness.states.inspect('a1')?.mcpKey).toBeNull()
   })
 
   it('keeps the seals of the other names when the host refuses to register one', async () => {
@@ -1497,18 +1497,18 @@ describe('installAgentHooks', () => {
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
 
-    const state = harness.states.get('a1')
-    expect([...(state?.skillShadows.keys() ?? [])].sort()).toEqual(['demo', 'other'])
+    const state = harness.states.inspect('a1')
+    expect(state?.sealedSkills).toEqual(['demo', 'other'])
     expect(harness.shadowed).toEqual(new Set(['demo', 'other']))
     expect(harness.warn.mock.calls.some(([line]) => String(line).includes('注册 skill「ghost」的遮蔽失败'))).toBe(true)
 
     // 第二轮：已贴好的不再注册，失败的那个仍会被再试一次。断言落在「尝试次数」上：
     // `shadowCalls` 按名去重，用它写 `>=` 是恒真式。
     await fire(ctx, 'skills/change', {})
-    await vi.waitFor(() => expect(harness.states.get('a1')?.skillShadows.size).toBe(2))
+    await vi.waitFor(() => expect(harness.states.inspect('a1')?.sealedSkills.length).toBe(2))
     expect(harness.registerAttempts.filter((name) => name === 'ghost').length).toBeGreaterThanOrEqual(2)
     expect(harness.registerAttempts.filter((name) => name === 'demo')).toHaveLength(1)
-    expect(harness.states.get('a1')?.skillShadows.has('ghost')).toBe(false)
+    expect(harness.states.inspect('a1')?.sealedSkills.includes('ghost')).toBe(false)
   })
 
   it('skips a name whose definition cannot be read, without touching the other seals', async () => {
@@ -1524,7 +1524,7 @@ describe('installAgentHooks', () => {
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
 
     expect(harness.shadowed).toEqual(new Set(['demo']))
-    expect(harness.states.get('a1')?.skillShadows.size).toBe(1)
+    expect(harness.states.inspect('a1')?.sealedSkills.length).toBe(1)
     const warnings = harness.warn.mock.calls.map((call) => String(call[0]))
     expect(warnings.some((line) => line.includes('读取 skill「other」'))).toBe(true)
   })
@@ -1542,7 +1542,7 @@ describe('installAgentHooks', () => {
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
 
     expect(harness.shadowCalls).toEqual([])
-    expect(harness.states.get('a1')?.skillShadows.size).toBe(0)
+    expect(harness.states.inspect('a1')?.sealedSkills.length).toBe(0)
   })
 
   it('lets the prompt suppression move on while a strict host holds the restriction back', async () => {
@@ -1571,8 +1571,8 @@ describe('installAgentHooks', () => {
     let rounds = harness.rounds.length
     await fire(ctx, 'tools/change', {})
     await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(rounds))
-    expect(harness.states.get('a1')?.denyStrict).toBe(true)
-    expect(harness.states.get('a1')?.promptKey).toBe('alpha,gbrain')
+    expect(harness.states.inspect('a1')?.denyStrict).toBe(true)
+    expect(harness.states.inspect('a1')?.promptKey).toBe('alpha,gbrain')
 
     // 第三轮：`denyStrict` 已锁存，守卫在 attempt 之前命中 ⇒ restriction 不重建，
     // 但 prompt 段当轮就要跟上（`beta` 新进隐藏集）。
@@ -1587,7 +1587,7 @@ describe('installAgentHooks', () => {
     // 净增两轮：held-back 这轮 MCP 段整段跳过、不置 `changed`，唯一信号源是 prompt 段那一行。
     await vi.waitFor(() => expect(harness.rounds.length - rounds).toBeGreaterThanOrEqual(2))
     expect(harness.restrictCalls).toHaveLength(1)
-    expect(harness.states.get('a1')?.promptKey).toBe('alpha,beta,gbrain')
+    expect(harness.states.inspect('a1')?.promptKey).toBe('alpha,beta,gbrain')
 
     // 第四轮：策略解除到空集 ⇒ 隐藏集为空，这不是「读短」⇒ 照常下发空 deny 释放旧层。
     harness.state.global = {
@@ -1600,8 +1600,8 @@ describe('installAgentHooks', () => {
     await fire(ctx, 'tools/change', {})
     await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(rounds))
     expect(harness.restrictReleased).toEqual(['mcp__gbrain__search'])
-    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set())
-    expect(harness.states.get('a1')?.promptKey).toBe('')
+    expect(harness.states.inspect('a1')?.deniedTools).toEqual([])
+    expect(harness.states.inspect('a1')?.promptKey).toBe('')
   })
 
   it('retries one incomplete snapshot and recovers after a later notification', async () => {
@@ -1657,7 +1657,7 @@ describe('installAgentHooks', () => {
     expect(harness.restrictReleased).toEqual(['mcp__gbrain__search'])
     // 段落覆盖也必须撤掉，否则「说明文字被顶成空段落」这件事会跟着会话状态一起泄漏。
     expect(harness.promptReleased).toEqual(['mcp:gbrain', 'mcp:gbrain:tools'])
-    expect(harness.states.get('a1')).toBeUndefined()
+    expect(harness.states.inspect('a1')).toBeNull()
   })
 
   it('releases everything when the plugin unloads', async () => {
@@ -1715,9 +1715,9 @@ describe('planRound 的放弃路径与早退', () => {
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
 
     expect(harness.restrictCalls).toEqual([])
-    expect(harness.states.get('a1')?.mcpHidden).toEqual([])
+    expect(harness.states.inspect('a1')?.hiddenMcps).toEqual([])
     // 空隐藏集的规范化 key：没有要撤的 server，因此一次 `restrict` 都不该调。
-    expect(harness.states.get('a1')?.mcpKey).toBe('|deny=')
+    expect(harness.states.inspect('a1')?.mcpKey).toBe('|deny=')
   })
 
   it('still seals skills and keeps the restriction when the roster read throws', async () => {
@@ -1745,10 +1745,10 @@ describe('planRound 的放弃路径与早退', () => {
     await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(rounds))
     // 承重点：`ghost` 在这一轮被贴上 → 本轮确实落地了，不是「整轮放弃」。
     expect(harness.shadowed).toContain('ghost')
-    expect(harness.states.get('a1')?.skillShadows.size).toBe(2)
+    expect(harness.states.inspect('a1')?.sealedSkills.length).toBe(2)
     expect(harness.restrictCalls).toHaveLength(1)
     expect(harness.restrictReleased).toEqual([])
-    expect(harness.states.get('a1')?.mcpHidden).toEqual(['gbrain'])
+    expect(harness.states.inspect('a1')?.hiddenMcps).toEqual(['gbrain'])
     // 这层防御自己的日志走 `deps.logger`（不是 `drainAgent` 兜底的 `ctx.logger`）。
     expect(harness.warn.mock.calls.some(([line]) => String(line).includes('读不到 MCP server 名册'))).toBe(true)
     expect(ctx.warnings.some((line) => line.includes('落地失败'))).toBe(false)
@@ -1843,7 +1843,7 @@ describe('planRound 的放弃路径与早退', () => {
     // 上抛 `TypeError`，同样落进「落地失败」，只有这一条能看出线索被整段丢掉。
     expect(ctx.warnings.some((line) => line.includes('names unknown'))).toBe(true)
     expect(ctx.warnings.some((line) => line.includes('宿主校验 deny'))).toBe(false)
-    expect(harness.states.get('a1')?.denyStrict).toBe(false)
+    expect(harness.states.inspect('a1')?.denyStrict).toBe(false)
     expect(harness.restrictCalls).toEqual([])
   })
 
@@ -1961,12 +1961,12 @@ describe('planRound 的放弃路径与早退', () => {
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
     expect(harness.shadowCalls).toEqual([])
-    expect(harness.states.get('a1')).toBeDefined()
+    expect(harness.states.inspect('a1')).not.toBeNull()
 
     await fire(ctx, 'skills/change', {})
     await vi.waitFor(() => expect(harness.shadowed.size).toBe(1))
     // 全局黑名单落地；工作区的 `demo: true` 没有被读（空 cwd 当「没有工作区」）。
     expect(harness.shadowed).toEqual(new Set(['demo']))
-    expect(harness.states.get('a1')?.policy?.workspace).toBeNull()
+    expect(harness.states.inspect('a1')?.policy?.workspace).toBeNull()
   })
 })

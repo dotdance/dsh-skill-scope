@@ -1,21 +1,21 @@
 import type { EffectivePolicy } from '../policy/evaluate.ts'
 import { deniedNames } from '../policy/evaluate.ts'
 import type { PolicyStore } from '../policy/store.ts'
-import {
-  restrictableNamesOf,
-  serverNameOf,
-  type McpToolFace,
-} from '../inventory/mcp.ts'
+import { restrictableNamesOf, type McpToolFace } from '../inventory/mcp.ts'
+import { rosterOf, type ServerRoster } from '../inventory/roster.ts'
 import { releaseOnce } from './dispose.ts'
 import { readAgentSkills, type SkillsServiceLike } from '../inventory/skills.ts'
-import { applyMcpRestriction, denyFor, type RestrictionState, type ScopedToolsFace } from './mcp.ts'
-import {
-  applyPromptSuppression,
-  type ScopedPromptFace,
-  type SuppressionState,
-} from './prompt.ts'
+import { applyMcpRestriction, type RestrictionState, type ScopedToolsFace } from './mcp.ts'
+import { applyPromptSuppression, type ScopedPromptFace } from './prompt.ts'
 import { applySkillShadow, type ScopedSkillsFace } from './skills.ts'
-import { AgentStates, reground, serial, type AgentLike, type AgentState } from './state.ts'
+import {
+  AgentStates,
+  reground,
+  serial,
+  type AgentLike,
+  type AgentRecord,
+  type AgentState,
+} from './state.ts'
 
 /**
  * 事件接线：把宿主事件翻成「重新求值策略 → 重算隐藏集 → 重新落地」，收窄只在
@@ -117,10 +117,10 @@ interface RoundPlan {
   /** 可收窄工具名全集（来自 upstream 的 inherited-tool 面，不受本插件掩码影响）。 */
   toolNames: string[]
   /**
-   * 本轮认哪些名字算现存 server：配置名 ∪ 上轮已隐藏 ∪ 策略名前缀匹配，只增不减；
-   * 换成「配置名集合」会因读短让含 `__` 的名字被切短，`deny` 认不出该工具而变空。
+   * 本轮名册（配置名 ∪ 上轮已隐藏 ∪ 策略名前缀匹配，只增不减）。它同时拥有解析、展开与
+   * 「上轮还挡着谁」——三处调用点不再各自拼 `serverNameOf` 的入参，口径只有一本。
    */
-  roster: ReadonlySet<string>
+  roster: ServerRoster
 }
 
 /**
@@ -172,10 +172,13 @@ async function planRound(
     knownServers = new Set()
   }
   const deniedMcps = deniedNames(effective, 'mcps')
-  // 第三路：用策略里用户配的名字直接比对 `mcp__<name>__`，绕开会把 `foo__bar` 猜成 `foo` 的启发式。
-  const byPrefix = deniedMcps.filter((name) => toolNames.some((tool) => tool.startsWith(`mcp__${name}__`)))
-  const roster = new Set([...knownServers, ...state.mcpHidden, ...byPrefix])
-  const hiddenMcps = deniedMcps.filter((name) => roster.has(name))
+  const roster = rosterOf({
+    configuredServers: [...knownServers],
+    lastHidden: state.mcpHidden,
+    policyNames: deniedMcps,
+    toolNames,
+  })
+  const hiddenMcps = roster.hiddenOf(deniedMcps)
   return {
     deniedSkills: deniedNames(effective, 'skills'),
     presentSkills: inventory.rows.map((row) => row.name),
@@ -267,15 +270,10 @@ async function applyMcpPhase(
   // 入口不判 `isActive()`：`applyRound` 刚判过且中间无 await，段内被 disposed 由下面晚到分支处理。
   // ── MCP 侧：`applyMcpRestriction` 不接收 `serial`，由本层串行化；当轮展开结果并上上轮仍在
   // 隐藏集里的名字、不覆盖——`deny` 只随策略解除变小，而它是「先挂新层、后撤旧层」，覆盖式
-  // 写法会让漏掉的工具在窗口内重新可见。解析口径用 `roster` 而非会读短的 `knownServers`。
+  // 写法会让漏掉的工具在窗口内重新可见。解析口径与展开都由 `plan.roster` 提供（同一本名册）。
   // 上轮的名字不要求当前仍可收窄：`deny` 里的未知名字是惰性的，不会抛错。
-  const derived = denyFor(plan.toolNames, plan.hiddenMcps, plan.roster)
-  const hiddenSet = new Set(plan.hiddenMcps)
-  const kept = [...state.mcpDeny].filter((name) => {
-    // `serverNameOf` 在当前输入形状下不会返回 `null`，这个分支是防御性的。
-    const server = serverNameOf(name, plan.roster)
-    return server !== null && hiddenSet.has(server)
-  })
+  const derived = plan.roster.expand(plan.hiddenMcps)
+  const kept = plan.roster.keptOf(state.mcpDeny, new Set(plan.hiddenMcps))
   const proposed = [...new Set([...derived, ...kept])].sort()
   // 严格代宿主（见 `AgentState.denyStrict`）连 `deny` 里的名字一起校验、未知名字直接抛，
   // 所以每轮先与当前工具面求交，别让整轮收窄反复失败。
@@ -295,14 +293,14 @@ async function applyMcpPhase(
   }
   let deny = narrow(proposed)
   let mcpKey = keyOf(deny)
-  if (mcpKey !== state.mcpKey) {
+  if (mcpKey !== state.mcpSeal?.key) {
     const attempt = (names: string[], key: string) =>
       chain(() =>
         applyMcpRestriction({
           tools: deps.scopedTools,
           deny: names,
           key,
-          previous: mcpRestrictionOf(state),
+          previous: state.mcpSeal,
           agent: scope,
           onReleaseError: (error) => {
             // 措辞必须与 `releaseOne` 的「释放 … 失败」不同，否则「没接线」会被另一条日志掩盖。
@@ -310,11 +308,10 @@ async function applyMcpPhase(
           },
         }),
       )
+    // `next` 为 `null` 表示本轮没有下发（严格代上隐藏集非空、求交后不剩名字）。
     let next: RestrictionState | null = null
-    let heldBack = false
     if (heldBackOnStrictHost(deny)) {
       warnHeldBack()
-      heldBack = true
     } else {
       try {
         next = await attempt(deny, mcpKey)
@@ -331,28 +328,25 @@ async function applyMcpPhase(
         )
         if (heldBackOnStrictHost(deny)) {
           warnHeldBack()
-          heldBack = true
         } else {
           next = await attempt(deny, mcpKey)
         }
       }
     }
-    if (!heldBack) {
-      if (!isActive()) {
-        releaseOne(deps, 'mcp restriction', next?.release ?? null)
-        // 旧句柄已被释放（先挂新后撤旧），state 不能继续指着它；`next === null`（隐藏集变空）时同样归零。
-        state.mcpKey = ''
-        state.mcpDispose = null
-        state.mcpDeny = new Set()
-        state.mcpHidden = []
-        return { changed }
-      }
-      state.mcpKey = mcpKey
-      state.mcpDispose = next === null ? null : next.release
-      state.mcpDeny = new Set(deny)
-      state.mcpHidden = [...plan.hiddenMcps]
-      changed = true
+    // `next === null` 只可能是 held-back 轮（严格代工具面读空）：保留旧层、state 不动。
+    if (next === null) return { changed }
+    if (!isActive()) {
+      releaseOne(deps, 'mcp restriction', next.release)
+      // 旧句柄已被释放（先挂新后撤旧），state 不能继续指着它。
+      state.mcpSeal = null
+      state.mcpDeny = new Set()
+      state.mcpHidden = []
+      return { changed }
     }
+    state.mcpSeal = next
+    state.mcpDeny = new Set(deny)
+    state.mcpHidden = [...plan.hiddenMcps]
+    changed = true
   }
   return { changed }
 }
@@ -369,13 +363,13 @@ async function applyPromptPhase(
   // ── Prompt 侧：`mcp:<server>` 的 text 是无参闭包、不随工具消失，必须覆盖同名段落；同样由本层串行化。
   if (!isActive()) return { changed }
   const promptKey = plan.hiddenMcps.join(',')
-  if (promptKey !== state.promptKey) {
+  if (promptKey !== state.promptSeal?.key) {
     const next = await chain(() =>
       applyPromptSuppression({
         prompt: deps.prompt,
         servers: plan.hiddenMcps,
         key: promptKey,
-        previous: promptSuppressionOf(state),
+        previous: state.promptSeal,
         agent: scope,
         onReleaseError: (error) => {
           deps.logger.warn(`dsh-skill-scope: 撤销 prompt 段落失败：${String(error)}`)
@@ -383,13 +377,11 @@ async function applyPromptPhase(
       }),
     )
     if (!isActive()) {
-      releaseOne(deps, 'prompt suppression', next?.release ?? null)
-      state.promptKey = ''
-      state.promptDispose = null
+      releaseOne(deps, 'prompt suppression', next.release)
+      state.promptSeal = null
       return { changed }
     }
-    state.promptKey = promptKey
-    state.promptDispose = next === null ? null : next.release
+    state.promptSeal = next
     // 普通轮里通常冗余；但严格代 held-back 轮整段跳过 MCP、不置 `changed`，此处是唯一真落了东西的地方。
     changed = true
   }
@@ -398,7 +390,8 @@ async function applyPromptPhase(
 
 /**
  * 落地一轮：逐名 shadow → restriction → prompt 段落撤销，并把 disposer 记进状态。
- * 三段共用本轮这条 `serial()` 链；跨轮串行由外层 `chainFor` 提供，不要把那条链传进来。
+ * 三段共用本轮这条 `serial()` 链；跨轮串行由记录上的 `chain`（`AgentRecord.chain`）提供，
+ * 不要把那条链传进来（会把三段排到自己后面而自锁）。
  * 返回 `changed`：注册会改变宿主 revision，调用方据此决定是否再跑一轮。
  */
 async function applyRound(
@@ -415,32 +408,19 @@ async function applyRound(
   return { changed: skill.changed || mcp.changed || prompt.changed }
 }
 
-/** 把状态里的 key 与 release 拼回 `applyMcpRestriction` 需要的 `RestrictionState`。 */
-function mcpRestrictionOf(state: AgentState): RestrictionState | null {
-  if (state.mcpDispose === null) return null
-  return { key: state.mcpKey, release: state.mcpDispose }
-}
-
-function promptSuppressionOf(state: AgentState): SuppressionState | null {
-  if (state.promptDispose === null) return null
-  return { key: state.promptKey, release: state.promptDispose }
-}
-
 /**
  * 释放一个状态上剩下的全部封条、restriction 与 prompt 覆盖；失败只 warn。
  * skill 侧必须逐个释放：逐名维护下没有整组句柄，释放失败的名字直接丢弃。
  */
 function releaseState(deps: HookDeps, state: AgentState): void {
   for (const dispose of state.skillShadows.values()) releaseOne(deps, 'skill shadow', dispose)
-  releaseOne(deps, 'mcp restriction', state.mcpDispose)
-  releaseOne(deps, 'prompt suppression', state.promptDispose)
+  releaseOne(deps, 'mcp restriction', state.mcpSeal?.release ?? null)
+  releaseOne(deps, 'prompt suppression', state.promptSeal?.release ?? null)
   state.skillShadows = new Map()
   state.mcpDeny = new Set()
   state.mcpHidden = []
-  state.mcpDispose = null
-  state.promptDispose = null
-  state.mcpKey = ''
-  state.promptKey = ''
+  state.mcpSeal = null
+  state.promptSeal = null
 }
 
 function releaseOne(deps: HookDeps, label: string, dispose: (() => void) | null): void {
@@ -468,37 +448,11 @@ export function installAgentHooks(
   ctx: HookContextLike,
   deps: HookDeps,
 ): { stopAll: () => void; reapply: () => Promise<void> } {
-  /** 每个 Agent 一条串行链，保证「创建」与「清单变化」不交叉。 */
-  const chains = new Map<string, <T>(operation: () => Promise<T>) => Promise<T>>()
-  const chainFor = (agentId: string): (<T>(operation: () => Promise<T>) => Promise<T>) => {
-    const existing = chains.get(agentId)
-    if (existing !== undefined) return existing
-    const chain = serial()
-    chains.set(agentId, chain)
-    return chain
-  }
-
-  interface ApplyState {
-    applying: boolean
-    pending: boolean
-    disposed: boolean
-    /**
-     * 本轮 drain 的完成信号；`null` 表示没有 drain 在跑。并发调用方必须共享它，否则「已有
-     * 过滤在跑」时会拿到已结算的 Promise 直接返回，自己请求的那次过滤还没发生。
-     */
-    inFlight: Promise<void> | null
-  }
+  /** 插件级开关：卸载后所有记录都不再落地。每 Agent 的标记在 `deps.states` 的记录里。 */
   let stopped = false
-  const applyStates = new Map<string, ApplyState>()
-  const applyStateFor = (agentId: string): ApplyState => {
-    const existing = applyStates.get(agentId)
-    if (existing !== undefined) return existing
-    const created: ApplyState = { applying: false, pending: false, disposed: false, inFlight: null }
-    applyStates.set(agentId, created)
-    return created
-  }
 
-  const drainAgent = async (state: AgentState, schedule: ApplyState, source: string): Promise<void> => {
+  const drainAgent = async (record: AgentRecord, source: string): Promise<void> => {
+    const { state, schedule, chain } = record
     if (schedule.disposed || schedule.applying || stopped) return
     schedule.applying = true
     const isActive = (): boolean => !stopped && !schedule.disposed
@@ -508,7 +462,7 @@ export function installAgentHooks(
       do {
         schedule.pending = false
         try {
-          await chainFor(state.agent.id)(async () => {
+          await chain(async () => {
             const effective = await evaluate(deps, state.agent)
             if (!isActive()) return
             const computed = await planRound(deps, state.agent, effective, state)
@@ -534,8 +488,12 @@ export function installAgentHooks(
     }
   }
 
-  const requestAgentApply = (state: AgentState, source: string): Promise<void> => {
-    const applyState = applyStateFor(state.agent.id)
+  /**
+   * 请求为一条记录落地。入参是**记录**而不是状态：串行链与调度标记都在记录上，而「已摘除的
+   * 记录」根本拿不到（摘除只发生在 `take` / `takeAll`），所以这一路不会为已释放的 Agent 重装。
+   */
+  const requestAgentApply = (record: AgentRecord, source: string): Promise<void> => {
+    const applyState = record.schedule
     if (stopped || applyState.disposed) return Promise.resolve()
     applyState.pending = true
     const running = applyState.inFlight
@@ -550,7 +508,7 @@ export function installAgentHooks(
     void (async () => {
       try {
         do {
-          await drainAgent(state, applyState, source)
+          await drainAgent(record, source)
         } while (applyState.pending && !stopped && !applyState.disposed)
       } finally {
         applyState.inFlight = null
@@ -573,9 +531,8 @@ export function installAgentHooks(
       ctx.logger.warn(`dsh-skill-scope: agent/created 缺少 cwd，跳过落地（agent=${agent.id}）`)
       return
     }
-    const state = deps.states.ensure(agent)
     // 必须等过滤落地：宿主 announce() 会 await 本 Promise，提前返回会让首个 agent/pre-step 读到完整目录。
-    await requestAgentApply(state, 'agent/created')
+    await requestAgentApply(deps.states.record(agent), 'agent/created')
   }
 
   const onDisposed = (value: unknown): void => {
@@ -583,24 +540,16 @@ export function installAgentHooks(
     const payload = typeof value === 'object' && value !== null ? (value as { agent?: unknown }) : null
     const agent = asAgentLike(payload?.agent)
     if (agent === null) return
-    const applyState = applyStates.get(agent.id)
-    if (applyState !== undefined) {
-      applyState.disposed = true
-      applyState.pending = false
-    }
-    const state = deps.states.get(agent.id)
-    if (state === undefined) return
-    releaseState(deps, state)
-    deps.states.delete(agent.id)
-    chains.delete(agent.id)
-    applyStates.delete(agent.id)
+    // 一次 `take` 同时摘掉状态、串行链与调度标记：释放句柄与「别再为它落地」是同一件事。
+    const record = deps.states.take(agent.id)
+    if (record === undefined) return
+    record.schedule.disposed = true
+    record.schedule.pending = false
+    releaseState(deps, record.state)
   }
 
   const onChange = async (): Promise<void> => {
-    await Promise.all(deps.states.ids().flatMap((agentId) => {
-      const state = deps.states.get(agentId)
-      return state === undefined ? [] : [requestAgentApply(state, '清单变化后重新')]
-    }))
+    await Promise.all(deps.states.records().map((record) => requestAgentApply(record, '清单变化后重新')))
   }
 
   const offCreated = ctx.on('agent/created', onCreated as never)
@@ -618,7 +567,9 @@ export function installAgentHooks(
   const stopAll = (): void => {
     if (stopped) return
     stopped = true
-    for (const schedule of applyStates.values()) {
+    // 先摘记录再退订：退订会拦住 `releaseState` 释放途中由宿主回调进来的新一轮落地。
+    const records = deps.states.takeAll()
+    for (const { schedule } of records) {
       schedule.disposed = true
       schedule.pending = false
     }
@@ -629,13 +580,7 @@ export function installAgentHooks(
         ctx.logger.warn(`dsh-skill-scope: 退订监听器失败：${String(error)}`)
       }
     }
-    for (const agentId of deps.states.ids()) {
-      const state = deps.states.get(agentId)
-      if (state !== undefined) releaseState(deps, state)
-      deps.states.delete(agentId)
-    }
-    chains.clear()
-    applyStates.clear()
+    for (const { state } of records) releaseState(deps, state)
   }
 
   ctx.effect(() => stopAll)

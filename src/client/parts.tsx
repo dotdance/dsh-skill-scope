@@ -1,5 +1,7 @@
 import { useState, type ReactNode } from 'react'
 import { Tag } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { listCopy, type ListCopy, type ListDomain } from './locales.ts'
+import type { Translate } from './types.ts'
 import styles from './styles.module.css'
 
 /** 面板共享的展示逻辑与小组件：两个面板共用同一份可切换能力列表，由两者 import 本模块
@@ -43,35 +45,33 @@ export interface CapabilityRow {
 }
 
 export interface CapabilityListProps {
-  title: string
+  /** `'skills'` / `'mcps'`：只决定分区标题的词条与分区 id 前缀。 */
+  domain: ListDomain
   rows: readonly CapabilityRow[]
-  searchPlaceholder: string
-  emptyText: string
+  /** 词条取值器：列表自己取用得到的十三条文案（见 `locales.ts` 的 `listCopy`）。 */
+  t: Translate
   /** 切一项。只读行不会触发。 */
   onToggle(name: string, next: boolean): void
-  /** 提供时给每行挂 `data-testid="${testIdPrefix}${name}"`。 */
+  /**
+   * 提供时给每行挂 `data-testid="${testIdPrefix}${name}"`，并作为分区标题 id 的前缀。
+   * **两个面板必须给不同的值**：同一批 skill 名会同时出现在全局面板与工作区弹层。
+   */
   testIdPrefix?: string
-  /** 分区标题元素的 id：供 `<section aria-labelledby>` 引用，让屏幕阅读器听出所在分区。 */
-  sectionTitleId?: string
   /** 外部搜索词：一个词同时过滤技能与 MCP；未传时不过滤。 */
   externalQuery?: string
-  enabledLabel: string
-  disabledLabel: string
-  /** 「与全局不同」标记的文案。只有工作区弹层会渲染它，全局面板照样传，避免空 tag。 */
-  overriddenLabel: string
-  detailStateKey: string
-  detailSourceKey: string
-  /** 展开详情里「工具」这一行的键名。只在 MCP 行用到，两个面板都必须传，否则出现无键名的值。 */
-  detailToolsKey: string
-  expandLabel: string
-  collapseLabel: string
-  /** 分区计数后缀（如「项」）。为 `undefined` 时不显示计数后缀。 */
-  countLabel?: string
-  /** 「无来源」分组的显示名。未传时该组显示为空，因此两个面板都必须传。 */
-  ungroupedLabel?: string
-  /** 详情行「来源」的值文案，用于没有磁盘出处的 skill。与管分组头的 `ungroupedLabel` 分开，
-   * 但两个面板传同一个键，避免分组头有名字而详情值空白。 */
-  ungroupedOriginLabel?: string
+}
+
+/**
+ * 分区标题元素的 id：由 `testIdPrefix` 派生，不再由调用方手写。
+ *
+ * 原先两处调用方各自写死 `skill-scope-skills-title` / `skill-scope-mcps-title`，两个面同时
+ * 挂载时是重复 id：`aria-labelledby` 指到第一份，工作区弹层的分区名跟着变成全局面板的。
+ * 派生后 skill 段自动唯一（两个面的 skill 前缀不同），**MCP 段仍是两处共用**（`mcp-` 前缀
+ * 是两个面刻意共用的，见 `CapabilityPanelBodyProps.mcpTestIdPrefix`），要分开得给面板一个
+ * 自己的标识，不属于本组件的事。
+ */
+function sectionTitleId(domain: ListDomain, testIdPrefix: string | undefined): string {
+  return `skill-scope-${testIdPrefix ?? `${domain}-`}title`
 }
 
 /** 转义正则元字符：搜索词进 `RegExp`，不转义时输入 `(` 或 `[` 会抛 `SyntaxError`。 */
@@ -175,12 +175,17 @@ export function CloverIcon(props: { size?: number }): ReactNode {
  * 状态 tag 复用宿主 `Tag` 基元：主题由基元统一处理，且它在宿主模块表里 `require` 命中单例；
  * 该包属于宿主 client baseline 种子模块，因此不需要在 `dsh.client.external` 里声明。
  */
-function CapabilityCard(props: CapabilityListProps & { row: CapabilityRow; testId?: string }): ReactNode {
-  const { row, testId } = props
+function CapabilityCard(props: {
+  row: CapabilityRow
+  copy: ListCopy
+  onToggle(name: string, next: boolean): void
+  testId?: string
+}): ReactNode {
+  const { row, copy, testId } = props
   const [open, setOpen] = useState(false)
   // `locked` 也算只读：写成「或」，让新增构造点漏传 `readonly` 时退化为不可点而非可点。
   const readonly = row.readonly === true || row.locked === true
-  const stateText = row.enabled ? props.enabledLabel : props.disabledLabel
+  const stateText = row.enabled ? copy.enabled : copy.disabled
 
   return (
     <li
@@ -219,8 +224,8 @@ function CapabilityCard(props: CapabilityListProps & { row: CapabilityRow; testI
             </span>
           ) : null}
           {row.overridden === true ? (
-            <span className={styles.overridden} data-testid="ws-overridden" title={props.overriddenLabel}>
-              <Tag tone="danger">{props.overriddenLabel}</Tag>
+            <span className={styles.overridden} data-testid="ws-overridden" title={copy.overridden}>
+              <Tag tone="danger">{copy.overridden}</Tag>
             </span>
           ) : null}
           {/*
@@ -232,7 +237,7 @@ function CapabilityCard(props: CapabilityListProps & { row: CapabilityRow; testI
             type="button"
             className={styles.expandButton}
             aria-expanded={open}
-            aria-label={`${open ? props.collapseLabel : props.expandLabel}: ${row.name}`}
+            aria-label={`${open ? copy.collapse : copy.expand}: ${row.name}`}
             onClick={() => {
               setOpen((previous) => !previous)
             }}
@@ -245,7 +250,7 @@ function CapabilityCard(props: CapabilityListProps & { row: CapabilityRow; testI
         <div className={styles.cardBody}>
           {row.description === '' ? null : <p className={styles.cardDescription}>{row.description}</p>}
           <div className={styles.detailRow}>
-            <span className={styles.detailKey}>{props.detailStateKey}</span>
+            <span className={styles.detailKey}>{copy.detailState}</span>
             <span className={styles.detailValue}>{stateText}</span>
           </div>
           {/*
@@ -264,7 +269,7 @@ function CapabilityCard(props: CapabilityListProps & { row: CapabilityRow; testI
           */}
           {row.tools === undefined || row.tools.length === 0 ? null : (
             <div className={styles.detailRow}>
-              <span className={styles.detailKey}>{props.detailToolsKey}</span>
+              <span className={styles.detailKey}>{copy.detailTools}</span>
               <ul className={styles.toolList}>
                 {row.tools.map((toolName) => (
                   <li key={toolName} className={styles.toolName} title={toolName}>
@@ -280,13 +285,13 @@ function CapabilityCard(props: CapabilityListProps & { row: CapabilityRow; testI
           */}
           {row.origin === undefined && row.group === undefined ? null : (
             <div className={styles.detailRow}>
-              <span className={styles.detailKey}>{props.detailSourceKey}</span>
+              <span className={styles.detailKey}>{copy.detailSource}</span>
               {/*
                 用 `.detailOrigin` 而非 `.detailValue`：长绝对路径需要任意位置断行。
                 `title` 保留完整值，换行后仍可悬停查看与选中复制。
               */}
               {row.origin === undefined ? (
-                <span className={styles.detailOrigin}>{props.ungroupedOriginLabel ?? ''}</span>
+                <span className={styles.detailOrigin}>{copy.ungroupedOrigin}</span>
               ) : (
                 <span className={styles.detailOrigin} title={row.origin}>
                   {row.origin}
@@ -344,8 +349,10 @@ function countText(rows: readonly CapabilityRow[]): string {
  * 每一行都带 `group` 时按组渲染可独立折叠的小节（`SkillGroups`），否则保持扁平。
  */
 export function CapabilityList(props: CapabilityListProps): ReactNode {
-  const { rows, testIdPrefix } = props
+  const { rows, t, testIdPrefix } = props
   const [open, setOpen] = useState(true)
+  const copy = listCopy(t, props.domain)
+  const titleId = sectionTitleId(props.domain, testIdPrefix)
 
   const query = (props.externalQuery ?? '').trim()
   const matcher = query === '' ? null : new RegExp(escapeRegExp(query), 'i')
@@ -358,7 +365,7 @@ export function CapabilityList(props: CapabilityListProps): ReactNode {
        * `<section>` 只有具备可达名才映射为 `region` 地标：接上 `aria-labelledby` 后屏幕
        * 阅读器可按分段跳转，`getByRole('region', { name })` 也能精确命中。
        */
-      {...(props.sectionTitleId === undefined ? {} : { 'aria-labelledby': props.sectionTitleId })}
+      aria-labelledby={titleId}
     >
       <div className={styles.sectionHead}>
         <button
@@ -374,13 +381,11 @@ export function CapabilityList(props: CapabilityListProps): ReactNode {
             浏览器拆出按钮，`getByRole('button', { name })` 取不到完整名字。
             可达名由 `<section aria-labelledby>` 指到按钮本身提供。
           */}
-          <span className={styles.sectionTitle} id={props.sectionTitleId}>
-            {props.title}
+          <span className={styles.sectionTitle} id={titleId}>
+            {copy.title}
           </span>
           <span className={styles.sectionCount} data-testid={`${testIdPrefix ?? ''}count`}>
-            {props.countLabel === undefined
-              ? countText(visible)
-              : `${countText(visible)} ${props.countLabel}`}
+            {`${countText(visible)} ${copy.countUnit}`}
           </span>
           <span className={open ? `${styles.sectionChevron} ${styles.sectionChevronOpen}` : styles.sectionChevron}>
             <Chevron open={open} />
@@ -389,11 +394,12 @@ export function CapabilityList(props: CapabilityListProps): ReactNode {
       </div>
       {open ? (
         visible.length === 0 ? (
-          <p className={styles.empty}>{props.emptyText}</p>
+          <p className={styles.empty}>{copy.empty}</p>
         ) : groupsEnabled(visible) ? (
           <SkillGroups
             groups={groupRows(visible)}
-            section={props}
+            copy={copy}
+            onToggle={props.onToggle}
             {...(testIdPrefix === undefined ? {} : { testIdPrefix })}
           />
         ) : (
@@ -401,8 +407,9 @@ export function CapabilityList(props: CapabilityListProps): ReactNode {
             {visible.map((row) => (
               <CapabilityCard
                 key={row.name}
-                {...props}
                 row={row}
+                copy={copy}
+                onToggle={props.onToggle}
                 {...(testIdPrefix === undefined ? {} : { testId: `${testIdPrefix}${row.name}` })}
               />
             ))}
@@ -417,7 +424,8 @@ export function CapabilityList(props: CapabilityListProps): ReactNode {
  * 折叠状态按组持有（`Set`），折一组不影响其它组；默认全部展开。 */
 function SkillGroups(params: {
   groups: Array<{ key: string; label: string; rows: CapabilityRow[] }>
-  section: CapabilityListProps
+  copy: ListCopy
+  onToggle(name: string, next: boolean): void
   testIdPrefix?: string
 }): ReactNode {
   const [collapsed, setCollapsed] = useState<ReadonlySet<string>>(() => new Set<string>())
@@ -441,7 +449,7 @@ function SkillGroups(params: {
          * 组名兜底：服务端对无路径的 runtime skill 给 `groupLabel: ''`，换成本地化文案；
          * 不回落到 key，那是哨兵值（`\u0000ungrouped`），渲染出来是控制字符。
          */
-        const label = group.label === '' ? (params.section.ungroupedLabel ?? '') : group.label
+        const label = group.label === '' ? params.copy.ungrouped : group.label
         return (
           <section key={group.key} className={styles.group} data-testid={`group:${group.key}`}>
             <button
@@ -467,8 +475,9 @@ function SkillGroups(params: {
                 {group.rows.map((row) => (
                   <CapabilityCard
                     key={row.name}
-                    {...params.section}
                     row={row}
+                    copy={params.copy}
+                    onToggle={params.onToggle}
                     {...(params.testIdPrefix === undefined ? {} : { testId: `${params.testIdPrefix}${row.name}` })}
                   />
                 ))}

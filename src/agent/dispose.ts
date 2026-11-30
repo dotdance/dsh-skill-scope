@@ -18,8 +18,8 @@
  * 最后一项。我们自己数一次，代价是一张 WeakSet。
  *
  * 键是函数对象本身：同一 disposer 换一层包装就会变成新键，所以调用方必须直接把宿主
- * 返回的那个函数传进来。插件层面五个调用点都这样：`hooks.ts` 的 `releaseOne`、`mcp.ts`
- * 的 `releasePrevious`、`prompt.ts` 的三处（半注册回滚 / 组闭包 / `releasePrevious`）。
+ * 返回的那个函数传进来。插件层面的调用点都这样：`hooks.ts` 的 `releaseOne`、`seal.ts` 的
+ * `releasePrevious`（两个通道共用同一条交接路径）、`prompt.ts` 的两处（半注册回滚 / 组闭包）。
  *
  * `skills.ts` 里 `applySkillShadow` 的逐名 `release(name)` **有意不走这里**：它承诺
  * 「释放失败就留在 `applied` 里下一轮重试」，而本模块是先登记后调用 ⇒ 第二次进来会被

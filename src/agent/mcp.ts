@@ -1,5 +1,4 @@
-import { serverNameOf } from '../inventory/mcp.ts'
-import { releaseOnce } from './dispose.ts'
+import { swap, type Seal } from './seal.ts'
 
 /**
  * 收窄面：`restrict` 按**该 Agent 的作用域**加一层工具掩码，返回释放函数；只声明 `deny`
@@ -11,46 +10,21 @@ export interface ScopedToolsFace {
   restrict(filter: { deny: string[] }, agent?: unknown): () => void
 }
 
-/** 一轮 MCP 限制的句柄。**契约**：`key` 恒等于入参 `input.key`，本模块只回传、不重算。 */
-export interface RestrictionState {
-  key: string
-  release: () => void
-}
-
 /**
- * 把「隐藏的 server 名」展开成可以交给 `restrict` 的工具名。
- *
- * `toolNames` 必须是**可收窄集**（`names().restrictable` / `view().restrictableNames`）：直接注册
- * 在 Agent 自己层上的工具天生不可收窄。`deny` 里留着已消失的名字是惰性的（`dsh-tools` 的
- * `restrict` 只校验 `allow` 的名字），不会让收窄动作失败。
- *
- * `roster` 是**本轮名册**，透传给 `serverNameOf` 做最长前缀匹配，**必须与 `planRound` 用同一个
- * 集合**：口径不一致会让求值层认为某 server 被关、这边却展开不出它的工具，表现为开关没反应、
- * 旧 restriction 被释放、工具重新可见。升序去重保证同一隐藏集产出同一个数组。
+ * 一轮 MCP 限制的句柄：`key` 是「隐藏集 + 真正下发的 deny」的指纹，`release` 是本层掩码的
+ * 宿主 disposer。交接规则与 prompt 通道共用（见 `seal.ts` 的 `swap`）。
  */
-export function denyFor(
-  toolNames: readonly string[],
-  hiddenServers: readonly string[],
-  roster?: ReadonlySet<string>,
-): string[] {
-  const hidden = new Set(hiddenServers)
-  const deny = new Set<string>()
-  for (const toolName of toolNames) {
-    const serverName = serverNameOf(toolName, roster)
-    if (serverName === null || !hidden.has(serverName)) continue
-    deny.add(toolName)
-  }
-  return [...deny].sort()
-}
+export type RestrictionState = Seal
 
 /**
  * 应用一轮 MCP 限制。
  *
- * `key` 相同即隐藏集合没变：直接复用上一轮句柄，**不重注册**。这是语义要求——重新 `restrict`
- * 会追加一层新掩码，旧层 disposer 又不在手里，释放会不完整。绝不用空数组调 `restrict`：
- * `{ deny: [] }` 是空掩码，应表达为「没有限制」——返回 `null` 并释放旧的（会抛错的是两个键
- * 都不给的 `restrict({})`，本函数从不那样调用）。本函数也不重跑装配：`agent/created` 的 serial
- * 派发已保证落地早于该 Agent 首次装配。
+ * 交接协议（同 key 复用 / 空集即释放 / 先装新后放旧 / 装失败不动旧的）全在 `swap` 里；
+ * 本函数只负责这个通道的两件私有事实：`deny` 由谁展开（`ServerRoster.expand`，调用方算好传进来）与
+ * 什么算「要装」（`deny` 非空）。绝不用空数组调 `restrict`：`{ deny: [] }` 是空掩码，
+ * 应表达为「没有限制」——释放旧的、句柄的 `release` 记作 `null`（会抛错的是两个键都不给的 `restrict({})`，
+ * 本函数从不那样调用）。本函数也不重跑装配：`agent/created` 的 serial 派发已保证落地早于
+ * 该 Agent 首次装配。
  */
 export async function applyMcpRestriction(input: {
   tools: ScopedToolsFace
@@ -61,34 +35,12 @@ export async function applyMcpRestriction(input: {
   agent?: unknown
   /** 旧句柄释放失败的上报口。省略时静默吞掉。 */
   onReleaseError?: (error: unknown) => void
-}): Promise<RestrictionState | null> {
-  if (input.previous !== null && input.previous.key === input.key) {
-    return input.previous
-  }
-  if (input.deny.length === 0) {
-    releasePrevious(input)
-    return null
-  }
-  // **先注册新的、再释放旧的**（顺序承重）：反过来时新层一旦注册失败，旧限制已解除、被禁工具
-  // 立刻重新可见，而调用方仍指着**已释放**的句柄，下轮 key 相同会复用它，该 server 此后永不再被禁。
-  const release = input.tools.restrict({ deny: [...input.deny] }, input.agent)
-  releasePrevious(input)
-  return { key: input.key, release }
-}
-
-/**
- * 释放旧句柄，**失败只上报、不抛**：`release()` 会同步 emit `tools/change`，监听器抛错时异常会
- * 从 `release()` 冒出来，裸调用会让调用方停在「新层已挂、旧层已撤但仍指着死句柄」的状态。
- */
-function releasePrevious(input: {
-  previous: RestrictionState | null
-  onReleaseError?: (error: unknown) => void
-}): void {
-  if (input.previous === null) return
-  try {
-    // 走一次性释放：`agent/disposed` 可能在本轮落地途中已经放过同一个句柄。
-    releaseOnce(input.previous.release)
-  } catch (error) {
-    input.onReleaseError?.(error)
-  }
+}): Promise<RestrictionState> {
+  return swap({
+    previous: input.previous,
+    key: input.key,
+    install: () =>
+      input.deny.length === 0 ? null : input.tools.restrict({ deny: [...input.deny] }, input.agent),
+    onReleaseError: input.onReleaseError,
+  })
 }

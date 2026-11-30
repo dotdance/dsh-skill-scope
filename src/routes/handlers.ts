@@ -5,24 +5,30 @@ import { EMPTY_WORKSPACE_POLICY } from '../policy/workspace-schema.ts'
 import { validateWorkspaceInput } from '../policy/workspace-schema.ts'
 import type { PolicyStore, SaveOutcome } from '../policy/store.ts'
 import type { AgentStates } from '../agent/state.ts'
-import {
-  classifyMcp,
-  restrictableNamesOf,
-  toolNamesOf,
-  type McpRow,
-  type McpToolFace,
-} from '../inventory/mcp.ts'
+import type { McpRow, McpToolFace } from '../inventory/mcp.ts'
 import {
   groupKeyOf,
   groupLabelOf,
-  readAgentSkills,
   readGlobalSkills,
   sourceLabelOf,
   type SkillInventory,
   type SkillRow,
   type SkillsServiceLike,
 } from '../inventory/skills.ts'
-import { hiddenNames, type EffectivePolicy } from '../policy/evaluate.ts'
+import {
+  globalBlacklist,
+  upstreamModelInvocableOf,
+  withoutNewUpstreamDisabled,
+  workspaceToggles,
+} from '../policy/upstream.ts'
+import {
+  maskedSetOf,
+  readCompleteInventory,
+  readMcpRows,
+  readWorkspaceSkills,
+  upstreamDisabledNames,
+  upstreamDisabledSkillNames,
+} from './inventory.ts'
 import { resolveSession, type PluginContextLike, type SessionView } from './session.ts'
 import { asRecord, readString } from '../shared/unknown.ts'
 
@@ -65,10 +71,17 @@ export type GroupedSkillRow = SkillRow & {
   upstreamModelInvocable: boolean
 }
 
-/** 把清单里每一行挂上它的分组信息与真实来源标签。 */
+/**
+ * 把清单里每一行挂上它的分组信息与真实来源标签。
+ *
+ * `upstreamOf` 必须由调用方给出，没有默认值：两种清单的上游真相判定不同——全局清单的行
+ * 从不经过本插件的 shadow，`modelInvocable` 就是真相；工作区清单里只存在于 agent 层的行
+ * 可能正被遮蔽，要扣掉遮蔽集。给一个「看起来通用」的默认值，等于让下一个调用方静默拿到
+ * 错的那一种。
+ */
 function withGroups(
   rows: readonly SkillRow[],
-  upstreamOf: (row: SkillRow) => boolean = (row) => row.modelInvocable,
+  upstreamOf: (row: SkillRow) => boolean,
 ): GroupedSkillRow[] {
   return rows.map((row) => {
     const group = groupKeyOf(row)
@@ -80,41 +93,6 @@ function withGroups(
       upstreamModelInvocable: upstreamOf(row),
     }
   })
-}
-
-/**
- * 一行的上游真相（见 `GroupedSkillRow.upstreamModelInvocable`）。两条分支不能合并：
- * 全局清单的行（`fromGlobal`）从不经过本插件的 shadow，`modelInvocable` 即上游事实；
- * 仅存在于 Agent 作用域的行可能正被遮蔽，此时 `false` 是本插件的痕迹，因此
- * 「这一行在遮蔽集里」⇒ 按上游未禁用处理，让开关保持可用。
- */
-function upstreamModelInvocableOf(
-  row: SkillRow,
-  fromGlobal: ReadonlySet<string>,
-  masked: ReadonlySet<string>,
-): boolean {
-  if (fromGlobal.has(row.name)) return row.modelInvocable
-  return row.modelInvocable || masked.has(row.name)
-}
-
-/**
- * 当前生效策略下被本插件遮蔽的 skill 名字。执行层用 `deniedNames`（只判策略、不求交），
- * 面板这里用 `hiddenNames`（再与清单求交），只为少画不存在的行。
- */
-function maskedSkillNames(rows: readonly SkillRow[], effective: EffectivePolicy): ReadonlySet<string> {
-  return new Set(hiddenNames({ skills: rows.map((row) => row.name), mcps: [] }, effective).skills)
-}
-
-/**
- * 「本插件遮蔽集」。只有活 Agent 才有 shadow：没有 Agent 时返回空集（此时任何
- * `modelInvocable: false` 都是上游事实），有 Agent 时用生效策略纯内存算一遍。
- */
-function maskedSetOf(
-  rows: readonly SkillRow[],
-  view: SessionView,
-  effective: EffectivePolicy,
-): ReadonlySet<string> {
-  return view.agent === null ? new Set<string>() : maskedSkillNames(rows, effective)
 }
 
 export type GlobalValue = {
@@ -165,38 +143,6 @@ function readSessionId(source: Record<string, unknown> | null): string | null {
 /** 把一个异常折成 `internal` 信封。绝不外泄原始异常对象，只带可读消息。 */
 function internal(error: unknown): Envelope<never> {
   return { ok: false, error: { code: 'internal', message: `路由处理失败：${String(error)}` } }
-}
-
-/**
- * 读 MCP 清单。`configuredServers()` 可能 reject，宿主 `tools` 面也可能缺方法（跨代漂移）：
- * 这类失败只记 warning 并按空清单/只读继续，否则「读一次面板」会整片变成 `internal`。
- */
-async function readMcpRows(deps: RouteDeps): Promise<McpRow[]> {
-  let configuredServers: string[] = []
-  try {
-    configuredServers = await deps.configuredServers()
-  } catch (error) {
-    deps.logger.warn(
-      `dsh-skill-scope: 读取已配置 MCP server 列表失败（loader 行 + mcpManager，按空列表处理）：${String(error)}`,
-    )
-  }
-  const scopeToolNames = toolNamesOf(deps.tools)
-  if (scopeToolNames === null) {
-    deps.logger.warn(
-      'dsh-skill-scope: 宿主 tools 服务既无 getAll/schemas，读不到可见工具清单（MCP 面板按空清单展示）',
-    )
-  }
-  const restrictableNames = restrictableNamesOf(deps.tools)
-  if (scopeToolNames !== null && restrictableNames === null) {
-    deps.logger.warn(
-      'dsh-skill-scope: 宿主 tools 服务既无 names/view，读不到可收窄工具集（MCP 开关退化为只读）',
-    )
-  }
-  return classifyMcp({
-    scopeToolNames: scopeToolNames ?? [],
-    restrictableNames: restrictableNames ?? new Set<string>(),
-    configuredServers,
-  })
 }
 
 /**
@@ -251,7 +197,9 @@ async function readGlobalValue(deps: RouteDeps): Promise<GlobalValue> {
   return {
     policy: loaded.policy,
     revision: loaded.revision,
-    inventory: { skills: withGroups(skills.rows), mcps },
+    // 全局清单的行从不经过本插件的 shadow（shadow 只挂在 Agent 作用域），所以 `modelInvocable`
+    // 就是上游真相，不需要再扣遮蔽集。
+    inventory: { skills: withGroups(skills.rows, (row) => row.modelInvocable), mcps },
   }
 }
 
@@ -284,7 +232,7 @@ export async function handleGlobalSave(body: unknown, deps: RouteDeps): Promise<
     const policy =
       disabled === null
         ? validated.policy
-        : withoutUpstreamDisabledNames(validated.policy, disabled, previous.policy)
+        : withoutNewUpstreamDisabled(validated.policy, disabled, previous.policy, globalBlacklist)
     const saved = await deps.store.saveGlobal(policy, readRevision(payload))
     if (!saved.ok) return saveFailure(saved)
     // 回读磁盘视图而不是回显入参：revision 与规范化后的名单都是磁盘事实，可当下一轮
@@ -310,28 +258,6 @@ export async function handleWorkspace(body: unknown, deps: RouteDeps): Promise<E
   } catch (error) {
     return internal(error)
   }
-}
-
-/**
- * 工作区面板的 Skill 清单：全局清单 ∪ 会话可见清单。必须取并集：`browser-skill` 这类
- * 能力由 Agent 启动时自注册，不在全局注册表里，只读全局清单会让用户找不到入口。
- * 按 `name` 去重，同名以全局行为准（来源信息更完整）；`complete` 取两者之与，只有
- * 保存路径用它判断能否下「上游禁用」结论（`upstreamDisabledSkillNames`）。
- * `fromGlobal` 是并集副产物，供 `upstreamModelInvocableOf` 区分上游真相。
- * `showOfficialSkills` 同一入参喂两份清单，避免同一条事实两种呈现。
- */
-async function readWorkspaceSkills(
-  deps: RouteDeps,
-  view: SessionView,
-  cwd: string | null,
-  showOfficialSkills: boolean,
-): Promise<SkillInventory & { fromGlobal: ReadonlySet<string> }> {
-  const global = await readGlobalSkills(deps.skills, { showOfficialSkills })
-  const fromGlobal = new Set(global.rows.map((row) => row.name))
-  if (view.agent === null) return { ...global, fromGlobal }
-  const scoped = await readAgentSkills(deps.skills, view.agent, cwd, { showOfficialSkills })
-  const extra = scoped.rows.filter((row) => !fromGlobal.has(row.name))
-  return { rows: [...global.rows, ...extra], complete: global.complete && scoped.complete, fromGlobal }
 }
 
 /**
@@ -376,99 +302,6 @@ async function buildWorkspaceView(deps: RouteDeps, view: SessionView): Promise<W
   }
 }
 
-/** 清单读取的尝试次数。理由见 `readCompleteInventory`。 */
-const INVENTORY_ATTEMPTS = 2
-
-/**
- * 读一份完整清单：失败或残缺时再试一次，两次都不行返回 `null`（调用方据此不剔键/降级渲染）。
- * 直接降级会把新键原样落盘，下次保存又把它当历史键永久保留：一次 provider 抖动就换来
- * 一条永不消失的死偏好。
- */
-async function readCompleteInventory<T extends SkillInventory>(
-  deps: RouteDeps,
-  read: () => Promise<T>,
-  consequence = '本次保存不剔除上游禁用项（按未知处理）',
-): Promise<T | null> {
-  // 记最后一次失败的原因：两次可能不同（先抛错、再不完整），写第一次的会误导排查。
-  let last = '清单读取不可用'
-  for (let attempt = 1; attempt <= INVENTORY_ATTEMPTS; attempt += 1) {
-    try {
-      const inventory = await read()
-      if (inventory.complete) return inventory
-      last = '清单快照不完整'
-    } catch (error) {
-      last = `读取清单失败：${String(error)}`
-    }
-  }
-  deps.logger.warn(
-    `dsh-skill-scope: ${last}（连续 ${String(INVENTORY_ATTEMPTS)} 次），${consequence}`,
-  )
-  return null
-}
-
-/**
- * 上游自己禁用了模型调用的 skill 名字集合（两条保存路由共用）。这类 skill 写不写开关
- * 都改变不了模型能否调用（`modelInvocable: false` 是上游硬上限），因此保存时不新增键；
- * 上一版策略里已有的键原样保留（删掉等于替用户做决定）。判据是「上游禁用 且 上一版没有」。
- * 清单取全量（`showOfficialSkills: true`），与执行层遮蔽集同源；读不清返回 `null`，
- * 调用方不剔任何键——不完整观察按「未知」，不按「空清单」。
- */
-async function upstreamDisabledNames(deps: RouteDeps): Promise<ReadonlySet<string> | null> {
-  const upstream = await readCompleteInventory(deps, () =>
-    readGlobalSkills(deps.skills, { showOfficialSkills: true }),
-  )
-  if (upstream === null) return null
-  return new Set(upstream.rows.filter((row) => !row.modelInvocable).map((row) => row.name))
-}
-
-async function upstreamDisabledSkillNames(
-  deps: RouteDeps,
-  view: SessionView,
-  cwd: string | null,
-  previous: EffectivePolicy,
-): Promise<ReadonlySet<string> | null> {
-  // 清单读取是保存时顺带做的卫生工作：`skills.snapshot` 抖一下不能让用户存不下任何开关。
-  const skills = await readCompleteInventory(deps, () => readWorkspaceSkills(deps, view, cwd, true))
-  if (skills === null) return null
-  const masked = maskedSetOf(skills.rows, view, previous)
-  return new Set(
-    skills.rows
-      .filter((row) => !upstreamModelInvocableOf(row, skills.fromGlobal, masked))
-      .map((row) => row.name),
-  )
-}
-
-/**
- * 工作区策略：剔除新写入的上游禁用名字（键不存在 = 跟随全局，剔除即恢复默认）。
- * `previous` 是写盘前从磁盘读到的策略：已在里面的键保留原值，不删。
- */
-function withoutUpstreamDisabledSkills(
-  policy: WorkspacePolicy,
-  disabled: ReadonlySet<string>,
-  previous: WorkspacePolicy,
-): WorkspacePolicy {
-  if (disabled.size === 0) return policy
-  const skills = Object.fromEntries(
-    Object.entries(policy.skills).filter(
-      ([name]) => !disabled.has(name) || Object.hasOwn(previous.skills, name),
-    ),
-  )
-  if (Object.keys(skills).length === Object.keys(policy.skills).length) return policy
-  return { ...policy, skills }
-}
-
-/** 全局策略：同样的「不新增、不删旧」口径，只是形状是黑名单数组。 */
-function withoutUpstreamDisabledNames(
-  policy: LayerPolicy,
-  disabled: ReadonlySet<string>,
-  previous: LayerPolicy,
-): LayerPolicy {
-  if (disabled.size === 0) return policy
-  const skills = policy.skills.filter((name) => !disabled.has(name) || previous.skills.includes(name))
-  if (skills.length === policy.skills.length) return policy
-  return { ...policy, skills }
-}
-
 /**
  * `POST /api/skill-scope/workspace/save`：写入某会话的工作区策略。
  * 入参是 `payload.workspace`（`{ 名字: 布尔 }` 表），不是全局那套 `{ mode, skills[], mcps[] }`。
@@ -500,7 +333,7 @@ export async function handleWorkspaceSave(body: unknown, deps: RouteDeps): Promi
     const workspacePolicy =
       disabled === null
         ? validated.policy
-        : withoutUpstreamDisabledSkills(validated.policy, disabled, previousWorkspace.policy)
+        : withoutNewUpstreamDisabled(validated.policy, disabled, previousWorkspace.policy, workspaceToggles)
     const display = payload?.['showOfficialSkills']
     if (display !== undefined && typeof display !== 'boolean') {
       return { ok: false, error: { code: 'bad-request', message: 'showOfficialSkills 必须是 true 或 false' } }
