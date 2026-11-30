@@ -11,18 +11,13 @@ import {
   type SkillsServiceLike,
 } from '../../src/inventory/skills.ts'
 
-/** 造一行只有分组/来源关心的字段的 skill。 */
+/** 造一行只有分组/来源关心的字段的 skill；缺省 provider 用 `filesystem`（磁盘 skill 常态）。 */
 function row(overrides: Partial<SkillRow> & { name: string }): SkillRow {
-  // 缺省 provider 用 `filesystem`（磁盘 skill 的常态）：来源标签于是落到 path 那一支。
-  // 这里**不能**沿用旧缺省 `source: 'filesystem'` —— 那个值不在宿主的 `SkillSource`
-  // 联合里，会让「源字符串」与「provider 名」两种事实在夹具里混同。
+  // 缺省 `source` 不能写成 `'filesystem'`：它不在宿主 `SkillSource` 联合里，会把源字符串与 provider 名混同。
   return { description: '', source: 'custom', provider: 'filesystem', modelInvocable: true, ...overrides }
 }
 
-/**
- * 假服务：记录每次 `snapshot` 的实参，并按需返回预设的清单/complete。
- * 记录实参是这些用例的核心——「传了空对象」与「传了活 agent」只能从实参上区分。
- */
+/** 假服务：记录每次 `snapshot` 的实参并返回预设清单——「空对象」与「活 agent」只能从实参区分。 */
 function fakeSkills(options: {
   complete?: boolean
   rows?: Array<{
@@ -65,7 +60,7 @@ describe('readAgentSkills', () => {
 })
 
 describe('official infrastructure skills are hidden by default', () => {
-  /** 官方 preset skill 的真实路径（见 `tests/inventory/official.spec.ts` 的说明）。 */
+  /** 官方 preset skill 的真实路径。 */
   const OFFICIAL = '/home/user/node_modules/@deepseek-ai/dsh-agent-preset/skills/agent-experience/SKILL.md'
   const OWN = '/home/user/proj/sand/skills/academic-verify/SKILL.md'
 
@@ -93,11 +88,7 @@ describe('official infrastructure skills are hidden by default', () => {
   })
 
   it('keeps local skills whose `filesystem` provider is shared with the official preset ones', async () => {
-    /*
-     * **回归守卫**：官方 skill 的 provider 是 `filesystem`、source 是 `custom`，
-     * 与本机 88 条自建 skill 完全相同。若有人日后改成「按 provider 白名单外的
-     * 非 filesystem 即官方」这种粗口径，这条用例会失败——它钉住同 provider 的本地 skill 必须保留。
-     */
+    /* 官方与自建同为 provider `filesystem` / source `custom`：改成按 provider 粗判官方时这条会红。 */
     const fake = fakeSkills({
       rows: [
         { name: 'agent-experience', source: 'custom', provider: 'filesystem', path: OFFICIAL },
@@ -110,12 +101,7 @@ describe('official infrastructure skills are hidden by default', () => {
   })
 
   it('drops a path-less official provider row (`dsh-office`) at the inventory level', async () => {
-    /*
-     * 实测行（2026-10-21）：7 条 `office-*` 全部 `provider:'dsh-office'`、
-     * `source:'bundled'`、**无 `path`**。路径规则对它们无能为力，只有 provider
-     * 白名单能盖住。这条钉住「过滤调用点确实走了 `isOfficialSkill` 而不是只比路径」——
-     * 若有人把 `toRows` 改回 `isOfficialSkillPath(entry.path)`，它就会失败。
-     */
+    /* `office-*` 行无 `path`：路径规则盖不住，只有 provider 白名单能兜——钉住过滤走的是 `isOfficialSkill`。 */
     const fake = fakeSkills({
       rows: [
         { name: 'office-export-pdf', source: 'bundled', provider: 'dsh-office' },
@@ -153,10 +139,7 @@ describe('official infrastructure skills are hidden by default', () => {
 
 describe('official infrastructure skills when the display switch is on', () => {
   const OFFICIAL = '/home/user/node_modules/@deepseek-ai/dsh-agent-preset/skills/agent-experience/SKILL.md'
-  /*
-   * 开关打开时**只改「列不列」，不改任何名字的开/关**：这些行原样回到清单，
-   * 后续的关闭动作由策略层决定（路由/求值不动这里）。
-   */
+  /* 开关打开只改「列不列」，不改任何名字的开/关；行的关闭动作由策略层决定。 */
   it('keeps official preset skills in the global inventory', async () => {
     const fake = fakeSkills({
       rows: [
@@ -195,8 +178,7 @@ describe('row mapping', () => {
   it('maps absent optional fields to stable defaults', async () => {
     const fake = fakeSkills({ rows: [{ name: 'a' }] })
     const inventory = await readGlobalSkills(fake, { showOfficialSkills: false })
-    // `provider` 缺失 → `'unknown'`，**不能**退成 `'filesystem'`：见 `sourceLabelOf` 的
-    // 兜底分支，若在此处冒充成 filesystem，一个判定失败的 skill 会拿到磁盘路径标签。
+    // `provider` 缺失归一为 `'unknown'`，不能退成 filesystem：否则 `sourceLabelOf` 会给它拼磁盘路径标签。
     expect(inventory.rows).toEqual([
       { name: 'a', description: '', source: 'unknown', provider: 'unknown', modelInvocable: true },
     ])
@@ -235,15 +217,14 @@ describe('row mapping', () => {
     })
     const inventory = await readGlobalSkills(fake, { showOfficialSkills: false })
     expect(inventory.rows[0]?.path).toBe('/home/user/.agents/skills/with-path')
-    // **不能补 `''`**：`''` 与「没有 path」是两种不同事实，补空串会让分组无法区分
-    // 「runtime 注入」与「路径恰好为空」。
+    // 不能补 `''`：`''` 与「没有 path」是两种事实，补空串会让分组分不清 runtime 注入与空路径。
     expect(Object.hasOwn(inventory.rows[1] ?? {}, 'path')).toBe(false)
   })
 })
 
 describe('groupKeyOf', () => {
   it('walks up to the nearest `skills` directory (the registration root)', () => {
-    // 实测数据里的真实形态：path 是技能指令文件（或旧版本给出的技能目录），直接按它分组会得到 138 组每组 1 个。
+    // path 是指令文件（或旧版本给的技能目录），直接按它分组会得到每组 1 个。
     expect(groupKeyOf(row({ name: 'gbrain-status', path: '/home/user/node_modules/gbrain/skills/gbrain-status' }))).toBe(
       '/home/user/node_modules/gbrain/skills',
     )
@@ -251,7 +232,6 @@ describe('groupKeyOf', () => {
   })
 
   it('picks the innermost `skills` when the path contains more than one', () => {
-    // 形如 `.../skills/skills/x` 时，最近的那个才是注册根。
     expect(groupKeyOf(row({ name: 'x', path: '/a/skills/b/skills/x' }))).toBe('/a/skills/b/skills')
   })
 
@@ -261,32 +241,19 @@ describe('groupKeyOf', () => {
   })
 
   it('strips the instruction file before walking up', () => {
-    /*
-     * 宿主 `SkillSummary.path` 是**指令文件**路径（`.../<skill>/SKILL.md`），不是技能目录。
-     * 两种形态必须落到同一个 key，否则同一批 skill 在「文件形态」与「目录形态」之间分叉。
-     */
+    /* `SkillSummary.path` 是指令文件路径而非技能目录：两种形态必须同 key，否则同批会分叉。 */
     expect(groupKeyOf(row({ name: 'x', path: '/home/user/.agents/skills/x/SKILL.md' }))).toBe(
       '/home/user/.agents/skills',
     )
     expect(groupKeyOf(row({ name: 'x', path: '/home/user/.agents/skills/x' }))).toBe('/home/user/.agents/skills')
-    // 注册根下的单文件 skill（`dsh-skill-filesystem` 接受 `skills/x.md`）。
     expect(groupKeyOf(row({ name: 'x', path: '/home/user/.agents/skills/x.md' }))).toBe('/home/user/.agents/skills')
-    // Windows 原生拼写同样成立。
     expect(groupKeyOf(row({ name: 'x', path: 'C:\\Users\\me\\.agents\\skills\\x\\SKILL.md' }))).toBe(
       'C:/Users/me/.agents/skills',
     )
   })
 
   it('groups a packaged provider whose root is not named `skills` into one group', () => {
-    /*
-     * 实测（2026-11-22）：`dsh-mattpocock-skills-deck` 的 provider（`bundled-mattpocock`）
-     * 把 27 个 skill 放在 `.../node_modules/dsh-mattpocock-skills-deck/bundled-skills/` 下，
-     * 每条 candidate 的 `path` 是 `.../bundled-skills/<技能>/SKILL.md`
-     * （`dsh-mattpocock-skills-deck/lib/bootstrap.js:161`）。
-     * 注册根不叫 `skills`，循环命中不了；修复前兜底 `slice(0,-1)` 落到技能目录**自己**，
-     * 27 条摊成 27 组，`groupLabelOf` 又一律取 `node_modules/<包名>`，
-     * 界面上就是 27 个同名组。剥掉 `SKILL.md` 后父目录即注册根。
-     */
+    /* 打包 provider 的注册根不叫 `skills`，循环命中不了；兜底若 `slice(0,-1)` 会落到技能目录自己、N 条摊成 N 组。 */
     const root = '/home/user/.dsh/profiles/web/node_modules/dsh-mattpocock-skills-deck/bundled-skills'
     const keys = ['ask-matt', 'code-review', 'tdd', 'writing-for-agents'].map((name) =>
       groupKeyOf(row({ name, provider: 'bundled-mattpocock', source: 'bundled', path: `${root}/${name}/SKILL.md` })),
@@ -296,21 +263,14 @@ describe('groupKeyOf', () => {
   })
 
   it('treats a Windows path spelled with backslashes like the same path spelled with `/`', () => {
-    /*
-     * 实测事实：Windows 上宿主给出的 `path` 是反斜杠原生形态（`dsh-fs-local` 的
-     * `realpath.native` / `resolve` 结果），而 `dsh-skill` 原样透传、不做规范化
-     * （`dsh-skill/lib/index.js:491-503`）。本模块其余逻辑一律按 `/` 切分，因此必须在
-     * 入口统一 —— 否则整个路径只有一段：循环找不到 `skills` 级、兜底又 `slice(0,-1)`
-     * 成空串，所有磁盘 skill 会并进同一个空 key 组（Windows 用户实测现象）。
-     */
+    /* Windows 宿主给反斜杠原生形态且不规范化；入口不统一则整条路径只有一段、兜底成空串，所有磁盘 skill 并组。 */
     expect(groupKeyOf(row({ name: 'x', path: 'C:\\Users\\me\\.agents\\skills\\x' }))).toBe(
       'C:/Users/me/.agents/skills',
     )
-    // 同一条路径的正斜杠拼写必须给出**同一个 key**（同一台机器上两种拼写混用时不分裂成两组）。
+    // 正斜杠拼写必须给出同一个 key（两种拼写混用时不分裂成两组）。
     expect(groupKeyOf(row({ name: 'x', path: 'C:/Users/me/.agents/skills/x' }))).toBe('C:/Users/me/.agents/skills')
-    // UNC 共享路径：前导双斜杠要保住（还原成正斜杠后是 `//server/...`）。
+    // UNC 共享路径：前导双斜杠要保住。
     expect(groupKeyOf(row({ name: 'y', path: '\\\\server\\share\\skills\\y' }))).toBe('//server/share/skills')
-    // 「没有 `skills` 这一级」的兜底同样要跨分隔符成立。
     expect(groupKeyOf(row({ name: 'z', path: 'C:\\Users\\me\\myskills\\z' }))).toBe('C:/Users/me/myskills')
   })
 
@@ -319,28 +279,20 @@ describe('groupKeyOf', () => {
   })
 
   it('groups a path-less row by its plugin provider, not as runtime-injected', async () => {
-    /*
-     * 实测（2026-10-21）：`@deepseek-ai/dsh-skill-office` 注册的 7 条 `office-*`
-     * 只给 `locator`/`resourceBase`，**不给 `path`**（`dsh-skill-office/lib/index.js:61-101`），
-     * 而宿主 `toSummary` 只透出 `path`。旧规则把它们归进「运行时注入」组，
-     * 与它们自己那一行「来源：dsh-office」矛盾。provider 是注册表的强制约束，
-     * 所以这类行按 provider 成组，组名即 provider 名。
-     */
+    /* 部分 provider 只给 `locator`/`resourceBase` 不给 `path`；provider 是强制约束，这类行按 provider 成组。 */
     expect(groupKeyOf(row({ name: 'office-docx', provider: 'dsh-office' }))).toBe('provider:dsh-office')
-    // 不同插件各有各的组，不会并到一组。
     expect(groupKeyOf(row({ name: 'x', provider: 'superpowers-dsh' }))).toBe('provider:superpowers-dsh')
   })
 
   it('keeps built-in providers in the ungrouped sentinel', () => {
-    // `runtime` 由注册表直接注入、真没有出处；`filesystem` 无 path 属于异常形态，
-    // 两者都不能冒充某个插件的分组。
+    // `runtime` 真没有出处；`filesystem` 无 path 属异常形态；两者都不能冒充某个插件的分组。
     expect(groupKeyOf(row({ name: 'browser-skill', provider: 'runtime' }))).toBe(UNGROUPED_KEY)
     expect(groupKeyOf(row({ name: 'x', provider: 'filesystem' }))).toBe(UNGROUPED_KEY)
     expect(groupKeyOf(row({ name: 'y', provider: 'unknown' }))).toBe(UNGROUPED_KEY)
   })
 
   it('does not collide the sentinel with a real path', () => {
-    // 哨兵含 NUL，真实路径不可能等于它——若用 `''` 就会在某天「路径为空」时静默并组。
+    // 哨兵含 NUL，真实路径不可能等于它；用 `''` 会在「路径为空」时静默并组。
     expect(UNGROUPED_KEY).not.toBe('')
     expect(groupKeyOf(row({ name: 'x', path: '/x' }))).not.toBe(UNGROUPED_KEY)
   })
@@ -348,8 +300,7 @@ describe('groupKeyOf', () => {
 
 describe('groupLabelOf', () => {
   it('names a plugin group after its package under node_modules', () => {
-    // 用户要的「插件名」：从 `<...>/node_modules/<包名>/skills` 取包名，
-    // 而不是渲染一整串绝对路径（实测命中 superpowers-dsh）。
+    // 从 `<...>/node_modules/<包名>/skills` 取包名，而不是渲染整串绝对路径。
     expect(
       groupLabelOf('/home/user/.dsh/profiles/debug/node_modules/superpowers-dsh/skills'),
     ).toBe('superpowers-dsh')
@@ -361,20 +312,19 @@ describe('groupLabelOf', () => {
   })
 
   it('reads a key that still carries Windows backslashes', () => {
-    // `groupKeyOf` 已统一成正斜杠；这里再兜一层，防止调用方直接把宿主原生路径当 key 传进来。
+    // `groupKeyOf` 已统一成正斜杠；这里再兜一层，防止调用方直接传宿主原生路径。
     expect(groupLabelOf('C:\\Users\\me\\.agents\\skills')).toBe('.agents')
     expect(groupLabelOf('C:\\Users\\me\\node_modules\\gbrain\\skills')).toBe('gbrain')
   })
 
   it('steps up one level when the basename is `skills` itself', () => {
-    // **回归守卫**：实测 6 组里有 3 组的 basename 都是 `skills`。不退这一级就会得到
-    // 三个一模一样的组名（都叫 `skills`），用户完全无法区分——与分组目标直接相反。
+    // 常见情况是多组 basename 都是 `skills`：不退这一级会得到多个同名组，与分组目标相反。
     expect(groupLabelOf('/home/user/.agents/skills')).toBe('.agents')
     expect(groupLabelOf('/home/user/Library/Application Support/Tabbit/LocalAgent/skills')).toBe('LocalAgent')
   })
 
   it('distinguishes the folder groups that share the `skills` basename', () => {
-    // 三条真实路径必须给出三个**互不相同**的标签。
+    // 三条真实路径必须给出三个互不相同的标签。
     const labels = [
       '/home/user/.agents/skills',
       '/home/user/proj/sand/skills',
@@ -384,30 +334,23 @@ describe('groupLabelOf', () => {
   })
 
   it('returns an empty label for the ungrouped sentinel', () => {
-    // 空串是给前端的信号：换成本地化文案（`group.ungrouped`），而不是渲染哨兵值。
+    // 空串是给前端的信号：前端换成本地化文案，而不是渲染哨兵值。
     expect(groupLabelOf(UNGROUPED_KEY)).toBe('')
   })
 
   it('names a provider group after the provider itself', () => {
-    // 与行详情里的「来源」逐字一致：用户看到的就是注册它的那个 provider。
+    // 与行详情的「来源」逐字一致：用户看到的就是注册它的那个 provider。
     expect(groupLabelOf('provider:dsh-office')).toBe('dsh-office')
   })
 
   it('is independent of the host path prefix', () => {
-    // 同一个插件在别人的机器上也得到同样的显示名。
     expect(groupLabelOf('/home/other/.dsh/profiles/web/node_modules/superpowers-dsh/skills')).toBe('superpowers-dsh')
   })
 })
 
 describe('sourceLabelOf', () => {
   it('names the plugin when a non-builtin provider owns the skill', () => {
-    /*
-     * 用户的原始诉求：「如果来源是某个插件，来源就写插件名」。
-     *
-     * 夹具复刻实测事实：`superpowers-dsh` 这个 provider 由同名 npm 包注册
-     * （`superpowers-dsh/lib/index.js:108-109`），而它**故意自报 `source: 'custom'`**
-     * （同文件 `const SOURCE = 'custom'`）。因此只有看 `provider` 才认得出插件。
-     */
+    /* 非内置 provider 由同名 npm 包注册、故意自报 `source: 'custom'`，只有看 `provider` 才认得出插件。 */
     expect(
       sourceLabelOf(
         row({
@@ -421,12 +364,7 @@ describe('sourceLabelOf', () => {
   })
 
   it('writes the registration root path for a filesystem skill, not the per-skill path', () => {
-    /*
-     * 用户的另一半诉求：「如果是磁盘上的 skill 就写 skill path」。
-     *
-     * 取**注册根**而不是每条各自的目录：一个根下的几十个 skill 应当显示同一个来源。
-     * 若逐条写 `.../skills/academic-verify`，「来源」就退化成「路径列表」。
-     */
+    /* 取注册根而非每条各自目录：同一根下几十个 skill 应显示同一来源，逐条写路径会让「来源」退化成路径列表。 */
     expect(
       sourceLabelOf(
         row({ name: 'academic-verify', provider: 'filesystem', path: '/home/user/node_modules/gbrain/skills/academic-verify' }),
@@ -435,18 +373,14 @@ describe('sourceLabelOf', () => {
   })
 
   it('normalizes a Windows path to `/`, so the origin reads the same everywhere', () => {
-    /*
-     * 「来源」直接复用分组 key（注册根），因此它与其他面板显示的是同一种拼写。
-     * 统一成正斜杠与 DSH 自己的资源地址规范一致
-     * （`dsh-util-workspace-path` 的 `sessionFileAddress` 会把反斜杠换成 `/`）。
-     */
+    /* 「来源」复用分组 key（注册根）并统一正斜杠，与 DSH 资源地址规范一致（`sessionFileAddress` 会换 `/`）。 */
     expect(
       sourceLabelOf(row({ name: 'x', provider: 'filesystem', path: 'C:\\Users\\me\\.agents\\skills\\x' })),
     ).toBe('C:/Users/me/.agents/skills')
   })
 
   it('gives every skill under one filesystem root the same source label', () => {
-    // 同源断言：三个不同 skill 目录必须归到同一个来源字符串，否则「来源」会变成路径清单。
+    // 三个不同 skill 目录必须归到同一来源字符串，否则「来源」会变成路径清单。
     const labels = [
       '/home/user/node_modules/gbrain/skills/academic-verify',
       '/home/user/node_modules/gbrain/skills/briefing',
@@ -457,18 +391,13 @@ describe('sourceLabelOf', () => {
   })
 
   it('returns null for runtime-injected skills so the client can localize', () => {
-    // 宿主注册表直接注入的 skill 没有磁盘出处（实测 4 条，provider `runtime`）。
-    // 返回 `null` 而不是空串或中文：本模块不持有 locale，文案由前端给。
+    // 注册表直接注入的 skill 没有磁盘出处；返回 `null` 而不是空串或中文，文案由前端给。
     expect(sourceLabelOf(row({ name: 'browser-skill', source: 'runtime', provider: 'runtime' }))).toBeNull()
     expect(sourceLabelOf(row({ name: 'bundled-one', source: 'bundled', provider: 'runtime' }))).toBeNull()
   })
 
   it('falls back to the path when the provider could not be determined', () => {
-    /*
-     * `provider: 'unknown'`（字段缺失）时**不返回 null**：既然还有 `path`，给出路径
-     * 比显示「unknown」或留空有用。这条也守住「缺失 provider 不会被当成 filesystem
-     * 之外的东西而漏掉路径」。
-     */
+    /* `provider` 缺失时不返回 null：还有 `path` 就给路径，比显示 unknown 或留空有用。 */
     expect(
       sourceLabelOf(row({ name: 'a', provider: 'unknown', path: '/home/user/proj/sand/skills/foo' })),
     ).toBe('/home/user/proj/sand/skills')
@@ -480,11 +409,7 @@ describe('sourceLabelOf', () => {
   })
 
   it('never returns the raw `source` bucket, which carries no origin information', () => {
-    /*
-     * **回归守卫**：早先的写法把服务端的 `source`（`custom`）直接渲染给用户，
-     * 那正是用户报的「来源都是 custom」。这条用例钉住「返回值不是 `custom`」，
-     * 防止将来有人图省事又把 `source` 透出去。
-     */
+    /* 回归：直接把服务端 `source`（`custom`）渲染给用户正是「来源都是 custom」的报障；钉住返回值不是它。 */
     const labels = [
       sourceLabelOf(row({ name: 'a', source: 'custom', provider: 'filesystem', path: '/r/gbrain/skills/a' })),
       sourceLabelOf(row({ name: 'b', source: 'custom', provider: 'superpowers-dsh' })),

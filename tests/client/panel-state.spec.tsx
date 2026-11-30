@@ -24,17 +24,9 @@ it('loads under StrictMode, where the app shell mounts panels', async () => {
   await waitFor(() => expect(result.current.value).toEqual({ revision: 'r1', names: [] }))
 })
 
-/*
- * **为什么这里不测「StrictMode 重放的第一次响应被放弃」**：那要求 React 在挂载期
- * setup → cleanup → setup 地重放 effect，而该行为在 RTL + React 19.3.1 下**探针结论
- * 不一致** —— 一个只有 `useEffect(…, [])` 的探针看到重放（`setup, cleanup, setup`），
- * 同一个树里放 `usePolicyPanel` 却只调了一次 `load`。拿不准的行为不能当测试前提。
- *
- * 于是改用与 React 版本无关的确定性触发：一次在途读取被 `refresh()` 顶掉。它测的是
- * 读取 effect 自己的清理守卫（`src/client/panel-state.ts:131` 的 `current` 与
- * `:156-158` 的 cleanup）—— 同一道防线，只是触发方式不依赖 React 的内部行为。
- * 变异验证：把 `if (current && alive.current)` 改成只判 `alive.current`，本用例即红。
- */
+// 不测「StrictMode 重放时第一次响应被放弃」：那个重放时序在 RTL + React 19 下不稳定，
+// 拿不准的行为不能当测试前提。改用确定性触发——一次在途读取被 `refresh()` 顶掉，测的是
+// 同一道清理守卫。变异验证：把守卫退化成只判 `alive.current`，本用例即红。
 it('drops an in-flight load superseded by a refresh', async () => {
   const abandoned = deferred<Value>()
   const active = deferred<Value>()

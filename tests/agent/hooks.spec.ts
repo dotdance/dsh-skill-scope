@@ -9,25 +9,10 @@ import type { SkillsServiceLike } from '../../src/inventory/skills.ts'
 import type { McpToolFace } from '../../src/inventory/mcp.ts'
 import { emit as emitEvent, makeFakeCtx, type FakeContext } from '../support/fake-ctx.ts'
 
-/**
- * 事件接线与 Host 入口。
- *
- * 这些用例直接调用注册到假 ctx 上的监听器，因此不发真请求、不碰真文件系统。
- * 覆盖的不变量：12（无 connection）、15（卸载不留残留）、17（创建时落地、绝不抛错）、
- * 18（回合边界：保存后重新落地）、19/23（清单变化差分重算，策略每次重读）。
- */
+/** 事件接线与 Host 入口：用例直接调用假 ctx 上的监听器，不发真请求、不碰真文件系统。 */
 
 /**
- * 宿主发来的 agent **负载对象**（真实里是 `ReactLoopAgent` 实体）。
- *
- * 刻意**不实现 `AgentLike`**（不带 `raw`）：它模拟的是宿主交给监听器的那个原始对象。
- * 监听器一律经 `asAgentLike(payload.agent)` 重包，重包结果才是 `state.agent`，
- * 其 `raw` 指回**这个**对象。
- *
- * 这样安排是为了让「复验必须用宿主本体当 scope」这条契约可测：替身的 `snapshot`
- * 只认这个对象（`hostScope`），传 `asAgentLike` 造出的替身则读不到 agent 层。
- * 若让替身自己再带一层 `raw`，`asAgentLike(替身).raw` 就成了替身而非本体，
- * 契约反而测不出来 —— 本次真根因正是这样躲过全部用例的。
+ * 宿主原始负载（真实 `ReactLoopAgent`），刻意不实现 `AgentLike`：`snapshot` 只认它，重包后的 `raw` 指回它。
  */
 function makeHostAgent(id: string, cwd: string, services: Record<string, unknown>) {
   return {
@@ -43,36 +28,35 @@ function makeAgent(id: string, cwd: string, services: Record<string, unknown>): 
 }
 
 /**
- * 一个可用的 skill 服务替身：`snapshot` 按调用参数返回不同清单。
- *
- * 两点必须与真实宿主一致，否则测试会骗人：
- * ① **作用域按对象身份**。`dsh-scope` 的层索引全按对象身份（`peek(scope)` 走
- *    `this.scoped.get(scope)`；`scopeChainOf` 走 `scopeParents` WeakMap）。传一个字段
- *    相同但 `!==` 本体的替身，查不到 agent 层 ⇒ 退化成只读全局层 ⇒ 遮蔽读不回来。
- *    替身若忽略 `scope` 恒返回同一结果，这个真根因在单测里就**不可观测**。
- *    `hostScope` 就是那个本体；缺省 `undefined` 时退化为「传了 scope 就读 agent 层」。
- * ② **遮蔽不删名字**，只把 `invocation.modelInvocable` 置 false（`dsh-skill` 的
- *    `collect()` 只按名字去重）。替身若让名字消失，就会放过「用名字存在性当判据」的错误。
+ * skill 服务替身：`snapshot` 按调用参数返回不同清单。两点必须与真实宿主一致：作用域按对象
+ * 身份（传 `!==` 本体的替身查不到 agent 层，会退化成只读全局层）；遮蔽不删名字，只把
+ * `invocation.modelInvocable` 置 false（`collect()` 只按名字去重）。
  */
 function makeSkills(options: {
   global: string[]
   agent: string[]
   complete?: boolean
+  /**
+   * 干脆不带 `complete` 字段（不实现该协议的 provider）。宿主契约是「`complete !== true` ⇒ 未知」，
+   * 只测显式 `false` 会放过 `=== false` 这种把 `undefined` 当完整的写法。
+   */
+  omitComplete?: boolean
+  /** 前 N 次 `snapshot` 报 `complete: false`，之后报完整：钉「两条放弃路径共用一份单次预算」。 */
+  incompleteCalls?: number
   /** 宿主 agent 对象本体；只有 `scope === hostScope` 才读得到 agent 层。 */
   hostScope?: unknown
   /** 已被成功遮蔽的名字：仍在清单里，但 `modelInvocable` 为 false。 */
   shadowed?: Set<string>
   /** 记录每次 `snapshot` 的实参，供用例断言生产调用点传了什么。 */
   verifyCalls?: Array<{ cwd?: string; scope?: unknown }>
-  /**
-   * 这些名字带**官方路径**（`.../@deepseek-ai/.../SKILL.md`）。
-   * 用来钉住「掩蔽集用全量清单」：官方行在展示口径下会被过滤，但求值时必须在场。
-   */
+  /** 这些名字带官方路径（`.../@deepseek-ai/.../SKILL.md`）：钉「掩蔽集用全量清单，不看展示口径」。 */
   officialPaths?: readonly string[]
 }): SkillsServiceLike {
   return {
     snapshot: async (call: { cwd?: string; scope?: unknown }) => {
       options.verifyCalls?.push({ cwd: call.cwd, scope: call.scope })
+      const seen = options.verifyCalls?.length ?? 0
+      const incomplete = options.incompleteCalls !== undefined && seen <= options.incompleteCalls
       // 读 agent 层需同时满足：带了 scope，且（若约定了本体）scope 就是那个本体。
       const readingAgentLayer =
         call.scope !== undefined && (options.hostScope === undefined || call.scope === options.hostScope)
@@ -82,16 +66,14 @@ function makeSkills(options: {
           name,
           description: '',
           source: 'bundled',
-          // 遮蔽**不删名字**，只把 `modelInvocable` 置 false（`dsh-skill` 的 `collect()`
-          // 只按名字去重）。替身若让名字消失，就会放过「用名字存在性当判据」这类错误。
+          // 遮蔽不删名字，只把 `modelInvocable` 置 false（`collect()` 只按名字去重）。
           invocation: { modelInvocable: !(readingAgentLayer && options.shadowed?.has(name) === true) },
-          // 官方行的路径形态（`@deepseek-ai` 作用域）必须与真实宿主一致，
-          // 否则「演示口径过滤」与「求值口径全量」的差异在替身里不可观测。
+          // 官方行路径形态必须与真实宿主一致，否则「展示口径过滤」与「求值全量」的差异不可观测。
           ...(options.officialPaths?.includes(name) === true
             ? { path: `/home/user/.dsh/profiles/web/node_modules/@deepseek-ai/dsh-agent-preset/skills/${name}/SKILL.md` }
             : {}),
         })),
-        complete: options.complete ?? true,
+        ...(options.omitComplete === true ? {} : { complete: incomplete ? false : options.complete ?? true }),
       }
     },
   } as unknown as SkillsServiceLike
@@ -137,24 +119,40 @@ function makeHarness(options: {
   agentSkills?: string[]
   complete?: boolean
   toolNames?: string[]
+  /** `configuredServers()` 交出的配置名册（默认空：模拟 loader/manager 都读不到）。 */
+  configuredServers?: string[]
   /**
-   * 让 `restrict` 交出的 disposer 在被调用时抛错。
-   *
-   * 真实成因：`release()` 会同步 emit `tools/change`，第三方监听器可能炸。用它可以钉住
-   * 「`applyRound` 把 `onReleaseError` 接上了没有」——只测 `mcp.ts` 自己的可选回调
-   * 证明不了接线存在（删掉 `hooks.ts` 那三行，旧全量仍是 418/418 全绿）。
+   * `restrict` 的 disposer 被调用时抛错（真实里 `release()` 同步 emit `tools/change`，第三方监听器会炸）：
+   * 钉 `applyRound` 把 `onReleaseError` 接上了。
    */
   rejectRestrictRelease?: boolean
   /** 这些名字在清单里带官方路径（`@deepseek-ai` 作用域），见 `makeSkills`。 */
   officialPaths?: readonly string[]
-  /**
-   * 宿主的 `tools` 面取哪一代。缺省 `legacy`（`schemas`/`view`，≤0.2.3-alpha.2）；
-   * `alpha3` 造 `getAll`/`names`（0.2.3-alpha.3 起，`schemas`/`view` 已删）。
-   */
+  /** 宿主 `tools` 面取哪一代：`legacy`（`schemas`/`view`）或 `alpha3`（`getAll`/`names`，0.2.3-alpha.3 起）。 */
   toolsGeneration?: 'legacy' | 'alpha3'
+  /** 让 `restrict` 像 `0.2.2` 线一样校验 `deny` 里的名字：出现工具面没有的名字就抛，且在落地前抛（本次不记账）。 */
+  strictDeny?: boolean
+  /** 让快照不带 `complete` 字段，见 `makeSkills` 的同名选项。 */
+  omitComplete?: boolean
+  /** 这些名字的 `skills.get` 抛错（注册表坏了，而不是「找不到定义」）：必须只跳过这个名字、不动已贴好的封条。 */
+  getThrows?: readonly string[]
+  /** 让 `restrict` 抛与未知名无关的错误（层竞态、正在 dispose）：绝不能置 `denyStrict`（一次性锁存、永不复位）。 */
+  restrictError?: string
+  /** 宿主 tools 面两代接口都没有（`view` 与 `names` 全缺）⇒ 读不到可收窄集。 */
+  toolFaceMissing?: boolean
+  /** 前 N 次快照报 `complete: false`，见 `makeSkills` 的同名选项。 */
+  incompleteCalls?: number
+  /** 该 Agent 的 `session.header.cwd`；传 `''` 表示「没有工作区」（见 `cwdOf`）。 */
+  cwd?: string
+  /** skill shadow 的 disposer 释放时抛错：钉住 `releaseOne` 自己那句告警文案。 */
+  shadowReleaseError?: boolean
+  /** 让 `restrict` 抛任意值（不一定是 `Error` 实例）：钉住 `isUnknownDenyNames` 的类型前置。 */
+  restrictThrow?: unknown
+  /** 这些名字的 `scoped.register` 抛错（读到了但贴不上）：只跳过这一个名字，其余封条照常写回 `state`。 */
+  registerThrows?: readonly string[]
 } = {}) {
   const services: Record<string, unknown> = {}
-  const agent = makeAgent('a1', '/proj', services)
+  const agent = makeAgent('a1', options.cwd ?? '/proj', services)
   const state = {
     global: options.global ?? EMPTY_POLICY,
     workspace: options.workspace ?? null,
@@ -163,10 +161,12 @@ function makeHarness(options: {
   const store = makeStore(state)
 
   const shadowCalls: string[] = []
+  /* 每次 `scoped.register` 尝试（含失败）；`shadowCalls` 去重、看不到重试。 */
+  const registerAttempts: string[] = []
   const registerScopes: unknown[] = []
   /** 已被成功遮蔽的名字：仍在快照清单里，只是 `modelInvocable` 变 false。 */
   const shadowed = new Set<string>()
-  /** 被「别的插件」抢先注册、导致我们的注册被同层先到先得**静默丢弃**的名字。 */
+  /** 被「别的插件」抢先注册、导致我们的注册被同层先到先得静默丢弃的名字。 */
   const rejectedShadowNames = new Set<string>()
   const restrictCalls: Array<{ deny: string[] }> = []
   const released: string[] = []
@@ -180,76 +180,111 @@ function makeHarness(options: {
     global: options.globalSkills ?? ['demo'],
     agent: options.agentSkills ?? ['demo'],
     ...(options.complete === undefined ? {} : { complete: options.complete }),
-    // 传入宿主实体本身：替身的 snapshot 只认它才读 agent 层。
-    // （`fire(..., {agent})` 把它交给 `asAgentLike` 重包，重包结果的 `raw` 指回它。）
+    ...(options.omitComplete === undefined ? {} : { omitComplete: options.omitComplete }),
+    ...(options.incompleteCalls === undefined ? {} : { incompleteCalls: options.incompleteCalls }),
+    // 传宿主实体本身：替身的 snapshot 只认它才读 agent 层（`fire` 会经 `asAgentLike` 重包它）。
     hostScope: agent,
     shadowed,
     verifyCalls,
     ...(options.officialPaths === undefined ? {} : { officialPaths: options.officialPaths }),
   })
+  // 记录 `get` 的实参：空 cwd 时必须整个省略 `cwd`，否则宿主把 `''` 解析成进程当前目录。
+  const getCalls: Array<{ skillName: string; cwd?: string | undefined }> = []
   const skills = {
     snapshot: baseSkills.snapshot,
-    get: async (skillName: string) => definitions[skillName] ?? fullDefinition(skillName),
+    get: async (skillName: string, call?: { cwd?: string; scope?: unknown }) => {
+      getCalls.push({ skillName, cwd: call?.cwd })
+      if (options.getThrows?.includes(skillName) === true) {
+        throw new Error(`registry exploded: ${skillName}`)
+      }
+      return definitions[skillName] ?? fullDefinition(skillName)
+    },
   } as unknown as SkillsServiceLike
 
   // 预置完整定义（含 name 与 content）：shadow 会原样复制，缺 name 会让替身记成 'undefined'。
   for (const name of options.agentSkills ?? ['demo']) definitions[name] = fullDefinition(name)
   for (const name of options.globalSkills ?? ['demo']) definitions[name] = definitions[name] ?? fullDefinition(name)
 
-  const toolList = (): Array<{ name: string }> =>
-    (options.toolNames ?? ['mcp__gbrain__search']).map((toolName) => ({ name: toolName }))
-  // 两代宿主面各造一份：默认跑旧代（`schemas`/`view`），`toolsGeneration: 'alpha3'`
-  // 跑 0.2.3-alpha.3（`getAll`/`names`）。见 `src/inventory/mcp.ts` 的 `McpToolFace`。
-  const tools: McpToolFace =
-    options.toolsGeneration === 'alpha3'
+  // 可变：用例在事件之间往工具面里加名字，模拟「同一 server 新长出一个工具」。
+  const toolNames: string[] = options.toolNames ?? ['mcp__gbrain__search']
+  const toolList = (): Array<{ name: string }> => toolNames.map((toolName) => ({ name: toolName }))
+  // 两代宿主面各造一份；`toolFaceMissing` 模拟两代接口都缺（`restrictableNamesOf === null`
+  // ⇒ 整轮放弃），它与清单不完整共用同一份单次重读预算。
+  const tools: McpToolFace = options.toolFaceMissing === true
+    ? ({} as McpToolFace)
+    : options.toolsGeneration === 'alpha3'
       ? { getAll: toolList, names: () => ({ restrictable: new Set(toolList().map((tool) => tool.name)) }) }
       : { schemas: toolList, view: () => ({ restrictableNames: new Set(toolList().map((tool) => tool.name)) }) }
 
-  /**
-   * prompt 段落替身：记账每次注册的段落（名字、排序值、正文工厂）与每次释放。
-   *
-   * 真实实现里同名注册是**覆盖**（`dsh-system-prompt/src/index.ts:705-714`），
-   * 释放按 registration 实例 `splice`（`:553-560`），所以这里只按名字记账即可：
-   * 用例断言的是「注册了什么」而不是「层里剩几个元素」。
-   */
+  /** prompt 段落替身：记账每次注册与每次释放。真实实现同名注册是覆盖、释放按 registration 实例 `splice`，按名字记账即可。 */
   const promptSections: Array<{
     name: string
     order: number
     text: () => string
     replacement?: string
+    interpolate?: boolean
   }> = []
   const promptReleased: string[] = []
 
   const states = new AgentStates()
   const scoped = {
-    // 第二个实参 `agent` 承重：真实实现用它解析作用域（`src/assembly.ts` 的
-    // `makeScopedSkills` 惰性读 `agent.ctx.get('skills')`）。替身**记录**它，让用例能断言
-    // 「谁被传进来了」；忽略它就等于放过了「装配层把 agent 传错/漏传」这类缺陷。
+    // 第二个实参承重：真实实现用它解析作用域（惰性读 `agent.ctx.get('skills')`），
+    // 替身记录它，用例才能断言「谁被传进来了」。
     register: (definition: Record<string, unknown>, scopeAgent?: unknown) => {
       const skillName = String(definition['name'])
+      registerAttempts.push(skillName)
       registerScopes.push(scopeAgent)
-      // 记账改为**按名去重累加**，不要依赖上一次调用的数组形状 ——
-      // 真实实现改成逐个注册或批量一次时，`includes` 式记账会失真而用例仍绿。
+      // 按名去重累加，不依赖上一次调用的数组形状（逐个注册或批量一次时 `includes` 式记账会失真）。
       if (!shadowCalls.includes(skillName)) shadowCalls.push(skillName)
-      // 同层先到先得：被顶掉的注册返回 no-op disposer，且**不生效**。
+      // 宿主拒绝这一层注册（层竞态 / 名字非法等）：只有这一个名字失败。
+      if (options.registerThrows?.includes(skillName) === true) {
+        throw new Error(`register boom: ${skillName}`)
+      }
+      // 同层先到先得：被顶掉的注册返回 no-op disposer，且不生效。
       if (rejectedShadowNames.has(skillName)) return () => {}
       shadowed.add(skillName)
       return () => {
+        // 释放失败时什么都没撤（宿主 undo 抛错即中断），所以 `shadowed` 要留着：只记 warn、不改状态。
+        if (options.shadowReleaseError === true) throw new Error('shadow undo boom')
         shadowed.delete(skillName)
         released.push(skillName)
       }
     },
   }
 
+  const rounds: number[] = []
+  /** 让 `configuredServers()` 抛错：名册两路都失手时的情形。 */
+  let rosterFails = false
   const deps: HookDeps = {
     store: store as unknown as HookDeps['store'],
     states,
     skills,
     tools,
-    configuredServers: async () => [],
+    configuredServers: async () => {
+      // 每轮 `planRound` 都要问一次名册：用它当「这一轮 drain 已经跑过」的信号。
+      rounds.push(1)
+      if (rosterFails) throw new Error('roster exploded')
+      return options.configuredServers ?? []
+    },
     scoped,
     scopedTools: {
       restrict: (filter) => {
+        if (options.restrictThrow !== undefined) {
+          // 故意抛非 `Error`：识别逻辑不能靠宽松判定把这类值也算成「严格代证据」。
+          throw options.restrictThrow
+        }
+        if (options.restrictError !== undefined) {
+          // 落地前抛：与真实 `restrict` 一致，失败时连记账都不发生。
+          throw new Error(options.restrictError)
+        }
+        if (options.strictDeny === true) {
+          // 先校验后落地：抛错时此前的写入没有生效。
+          const known = new Set(toolList().map((tool) => tool.name))
+          const unknown = filter.deny.filter((name) => !known.has(name))
+          if (unknown.length > 0) {
+            throw new Error(`tools.restrict() names unknown global tool(s): ${unknown.join(', ')}`)
+          }
+        }
         restrictCalls.push(filter)
         return () => {
           if (options.rejectRestrictRelease === true) {
@@ -268,8 +303,7 @@ function makeHarness(options: {
           promptReleased.push(definition.name)
         }
       },
-      // 真实宿主返回 `SECTION_ORDERS.MCP_SERVERS`（3100）；替身恒返回它，
-      // 让「排序值来自宿主而非硬编码」这条契约在断言里可见。
+      // 真实宿主返回 `SECTION_ORDERS.MCP_SERVERS`（3100）：让「排序值来自宿主」在断言里可见。
       sectionOrder: () => 3100,
     },
     logger: { warn },
@@ -281,8 +315,10 @@ function makeHarness(options: {
     states,
     state,
     shadowCalls,
+    registerAttempts,
     registerScopes,
     verifyCalls,
+    getCalls,
     shadowed,
     rejectedShadowNames,
     rejectShadow: (name: string) => rejectedShadowNames.add(name),
@@ -291,15 +327,17 @@ function makeHarness(options: {
     restrictReleased,
     promptSections,
     promptReleased,
+    toolNames,
+    rounds,
+    failRoster: () => {
+      rosterFails = true
+    },
     warn,
   }
 }
 
 
-/**
- * 触发事件并**等待**每个监听器返回的 promise。
- * `emit` 返回的是「监听器返回值数组」，`await` 一个数组不会等里面的 promise —— 必须显式收敛。
- */
+/** 触发事件并等每个监听器返回的 promise（`await` 一个数组不会等里面的 promise）。 */
 async function fire(ctx: FakeContext, event: string, ...args: unknown[]): Promise<void> {
   await Promise.all(emitEvent(ctx, event, ...args))
 }
@@ -311,7 +349,7 @@ interface RealEmitter {
 
 describe('installAgentHooks', () => {
   it('registers the hooks on agent/created, agent/disposed, skills/change and tools/change', () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const { deps } = makeHarness()
     installAgentHooks(ctx, deps)
     // 后两个事件名必须带斜杠，与宿主 emit 逐字一致（点号会静默收不到）。
@@ -324,7 +362,7 @@ describe('installAgentHooks', () => {
   })
 
   it('applies the shadow and the restriction at creation, before the first assembly', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({
       workspace: { skills: { demo: false }, mcps: {} },
     })
@@ -333,29 +371,25 @@ describe('installAgentHooks', () => {
 
     // `agent/created` 返回即代表落地完成，不需要再等后台收敛。
     expect(harness.shadowCalls).toContain('demo')
-    // 遮蔽确实**生效**了（而不是只发起了注册）：快照里 demo 的 mi 已变 false。
+    // 遮蔽确实生效了（而不是只发起了注册）：快照里 demo 的 mi 已变 false。
     expect(harness.shadowed.has('demo')).toBe(true)
     // 遮蔽全部落地 ⇒ 不得有「遮蔽未生效」警告（传错对象会整批误报）。
     expect(harness.warn).not.toHaveBeenCalledWith(expect.stringContaining('遮蔽未生效'))
-    // Scope-sensitive lookups and registrations must receive the raw host object.
+    // 依赖作用域的查询与注册都必须拿到宿主本体。
     expect(harness.registerScopes).toContain(harness.agent)
     expect(harness.registerScopes).not.toContain(harness.states.get('a1')?.agent)
     expect(harness.verifyCalls.every((call) => call.scope === harness.agent)).toBe(true)
     // 没有 workspace 层的 mcp 关闭项 ⇒ 空 deny 不调 restrict（否则宿主抛 no-op）。
     expect(harness.restrictCalls).toEqual([])
+    // 有改动 ⇒ `changed: true` ⇒ 必须再跑一轮。恒定 true 会自激，恒定 false 会让「落地后
+    // 没有重读」静默通过。
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThanOrEqual(2))
   })
 
   it('works with the 0.2.3-alpha.3 tools surface (getAll/names, no schemas/view)', async () => {
-    /*
-     * 用户实测报错：`路由处理失败：TypeError: deps.tools.schemas is not a function`
-     * —— 0.2.3-alpha.3 起宿主 `tools` 面删掉了 `schemas`/`view`，改为
-     * `getAll(scope)` 与 `names(scope).restrictable`。
-     *
-     * 本层是**第二处**受害者：`deps.tools.view(scope)` 抛错会被 `drainAgent` 的
-     * try/catch 吞成一条 warn，于是连 skill shadow 都不落地（静默失效，比面板报错更难发现）。
-     * 这条用例同时钉住两侧：skill 遮蔽照常落地、MCP deny 集仍来自 restrictable。
-     */
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    // 0.2.3-alpha.3 起宿主 `tools` 面删掉 `schemas`/`view`，改为 `getAll` 与 `names().restrictable`：
+    // 探测抛错会被 `drainAgent` 吞成 warn 而连遮蔽都不落地；这条同时钉遮蔽照常落地与 deny 仍来自 restrictable。
+    const ctx = makeFakeCtx()
     const harness = makeHarness({
       toolsGeneration: 'alpha3',
       workspace: { skills: { demo: false }, mcps: { gbrain: false } },
@@ -369,15 +403,10 @@ describe('installAgentHooks', () => {
     expect(harness.warn).not.toHaveBeenCalledWith(expect.stringContaining('读不到可收窄工具集'))
   })
 
-  it('读不到可收窄集时放弃本轮，旧 restriction 不被释放', async () => {
-    /*
-     * 反例的后果是静默的：`restrictableNamesOf` 返回 `null` 时若把工具名当空清单，
-     * `deny` 就是空集，`applyMcpRestriction` 会释放上一轮的 restriction
-     * （`src/agent/mcp.ts:100-103`）—— 策略里关掉的 server **重新可见**，面板上没有任何变化。
-     *
-     * 所以这一轮必须整轮不落地（与「skill 清单不完整」同一口径，见 `computeHidden` 注释）。
-     */
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+  it('abandons the round when the restrictable set cannot be read, keeping the old restriction', async () => {
+    // `restrictableNamesOf` 返回 `null` 时若把工具名当空清单，`deny` 就是空集，上一轮的
+    // restriction 会被释放 ⇒ 关掉的 server 重新可见、面板无变化。这一轮必须整轮不落地。
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ workspace: { skills: { demo: false }, mcps: { gbrain: false } } })
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
@@ -400,16 +429,10 @@ describe('installAgentHooks', () => {
     expect(harness.restrictReleased).toEqual([])
   })
 
-  it('可收窄集确实是空的（`[]` 而非 `null`）时按空集合落地：释放旧 restriction，且不报警', async () => {
-    /*
-     * `null` 与 `[]` 的语义**相反**，这是本插件最容易搞错的一处：
-     * - `null` = 宿主这一代读不到面（探测失败）→ 保留旧状态，别误释放。
-     * - `[]` = 读到了、确实一个可收窄工具都没有（例如 PTC 会话里工具全在程序入口下）
-     *   → 按空集合正常求值：策略若没关东西，`deny` 为空，旧 restriction 必须释放。
-     *
-     * 这条用例钉住后半段：否则把 `[]` 也当「未知」的改动不会被任何测试拦住。
-     */
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+  it('evaluates an authoritative empty restrictable set without dropping the deny names of a still-hidden server', async () => {
+    // `null`（读不到面 ⇒ 整轮放弃、旧状态不动）与 `[]`（读到了、确实没有可收窄工具 ⇒ 不许走降级分支、
+    // 不许报警）语义相反。server 仍在隐藏集里时上轮 deny 名字继续留着：挂此刻不存在的名字是惰性的，同名工具重新出现才生效。
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ workspace: { skills: { demo: false }, mcps: { gbrain: false } } })
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
@@ -421,20 +444,16 @@ describe('installAgentHooks', () => {
 
     // 不是「读不到」→ 不能走「本轮不落地」的降级分支。
     expect(harness.warn).not.toHaveBeenCalledWith(expect.stringContaining('读不到可收窄工具集'))
-    // 空集合 ⇒ deny 为空 ⇒ `applyMcpRestriction` 释放上一轮那条 restriction。
-    expect(harness.restrictReleased).toEqual(['mcp__gbrain__search'])
+    // `gbrain` 仍在隐藏集 ⇒ deny 不变 ⇒ key 不变 ⇒ 不重建、也不释放。
+    expect(harness.restrictCalls).toHaveLength(1)
+    expect(harness.restrictReleased).toEqual([])
+    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__search']))
   })
 
   it('derives the hidden set from the full inventory even with official skills hidden from the panel', async () => {
-    /*
-     * 展示开关只决定面板「列不列」，**不参与掩蔽求值**。
-     *
-     * 反例的后果是静默的：「打开开关 → 关掉一条官方 skill → 关掉开关」之后，清单里
-     * 没有那条名字了，掩蔽集随之丢掉它，官方 skill 会重新对模型可见——面板上看不出任何异常。
-     * 这条用例让策略关掉一条**官方路径**的 skill 且保持 `showOfficialSkills: false`，
-     * 断言它仍被 shadow。
-     */
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    // 展示开关只决定面板列不列，不参与掩蔽求值：「关掉官方 skill 再关开关」后清单里没有那条
+    // 名字，掩蔽集若跟着丢，官方 skill 会重新对模型可见而面板无异常。
+    const ctx = makeFakeCtx()
     const harness = makeHarness({
       global: { mode: 'blacklist', skills: ['office-probe'], mcps: [], showOfficialSkills: false },
       globalSkills: ['demo', 'office-probe'],
@@ -451,8 +470,237 @@ describe('installAgentHooks', () => {
     expect(harness.shadowCalls).not.toContain('demo')
   })
 
+  it('keeps every seal when the inventory is read short', async () => {
+    // 清单读短时释放的唯一理由仍是「策略解除」。封条本身是 agent 层的一条 runtime skill，
+    // 宿主快照去重后留下的正是它，所以「快照里还有没有这个名字」不能当存在性证据。
+    const ctx = makeFakeCtx()
+    const agentSkills = ['demo', 'other', 'third']
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: ['demo', 'other', 'third'], mcps: [], showOfficialSkills: false },
+      globalSkills: agentSkills,
+      agentSkills,
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    await vi.waitFor(() => expect(harness.shadowed.size).toBe(3))
+
+    // 重扫读短：三个名字只剩一个。清掉记账号，只看这一轮做了什么。
+    agentSkills.length = 1
+    harness.released.length = 0
+    const roundsBefore = harness.rounds.length
+    await fire(ctx, 'skills/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
+
+    // 一个封条都没释放，三张全在，也没有任何名字被重新注册。
+    expect(harness.released).toEqual([])
+    expect(harness.shadowed.size).toBe(3)
+    expect(harness.states.get('a1')?.skillShadows.size).toBe(3)
+    expect(harness.shadowCalls).toEqual(['demo', 'other', 'third'])
+  })
+
+  it('rebuilds when the same hidden server gains a tool, even though the hidden set is unchanged', async () => {
+    /*
+     * `mcpKey` 的两个分量都承重：`hiddenMcps` 与展开后的 `deny`。隐藏集没变、但某个已在
+     * 隐藏集里的 server 新加载出一个工具时，只有 `|deny=` 分量能让 key 变化——否则这一轮
+     * 早退，新工具永远不会被 deny（要等到隐藏集下次变化才补上）。
+     */
+    const ctx = makeFakeCtx()
+    const toolNames = ['mcp__gbrain__search']
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      toolNames,
+      configuredServers: ['gbrain'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
+
+    // 同一个 server 又连上一个工具：隐藏集（`mcpHidden`）没变。
+    toolNames.push('mcp__gbrain__fetch')
+    const roundsBefore = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
+
+    expect(harness.states.get('a1')?.mcpHidden).toEqual(['gbrain'])
+    expect(harness.restrictCalls.at(-1)?.deny).toEqual(['mcp__gbrain__fetch', 'mcp__gbrain__search'])
+  })
+
+  it('carries the deny names of a still-hidden server across rounds', async () => {
+    // `kept` 的跨轮累积：某轮工具面只读到部分工具时，上轮已下发的名字必须继续留在 `state.mcpDeny`，
+    // 否则下一轮 `derived` 只从更短的工具面展开、被漏掉的工具永久解禁；隐藏集变化那轮才靠 `kept` 补回。
+    const ctx = makeFakeCtx()
+    const toolNames = ['mcp__gbrain__fetch', 'mcp__gbrain__search']
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      toolNames,
+      // 名册必须包含 `alpha`，否则 `hiddenMcps` 会按名册把它滤掉，隐藏集根本不变化。
+      configuredServers: ['alpha', 'gbrain'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__fetch', 'mcp__gbrain__search']))
+
+    // 工具面读短：只剩一个工具可见。key 未变时不该重建，两个名字都留着。
+    toolNames.length = 1
+    let roundsBefore = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
+    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__fetch', 'mcp__gbrain__search']))
+
+    // 再新禁一个 server ⇒ 必须重建：`derived` 只能从读短的工具面展开，`kept` 要把上轮两个
+    // 名字补回来，否则 `mcp__gbrain__search` 永久解禁。
+    roundsBefore = harness.rounds.length
+    harness.state.global = {
+      mode: 'blacklist',
+      skills: [],
+      mcps: ['alpha', 'gbrain'],
+      showOfficialSkills: false,
+    }
+    await fire(ctx, 'tools/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
+    // 重建会先挂新层、后撤旧层，所以只看新层：它必须同时含本轮展开的 `fetch` 与靠 `kept` 补回的 `search`。
+    expect(harness.restrictCalls.at(-1)?.deny).toEqual(['mcp__gbrain__fetch', 'mcp__gbrain__search'])
+    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__fetch', 'mcp__gbrain__search']))
+  })
+
+  it('keeps the existing restriction when the tool surface is read short', async () => {
+    // `applyMcpRestriction` 先挂新层、后撤旧层，覆盖式重算得到的更小 `deny` 会让被漏掉的
+    // 工具在窗口里重新可见。隐藏集没变时保留旧层。
+    const ctx = makeFakeCtx()
+    const toolNames = ['mcp__gbrain__search', 'mcp__gbrain__fetch']
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      toolNames,
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    await vi.waitFor(() => expect(harness.restrictCalls.length).toBeGreaterThan(0))
+    expect(harness.restrictCalls[0]?.deny).toEqual(['mcp__gbrain__fetch', 'mcp__gbrain__search'])
+
+    // 工具面读短：只剩一条。策略没变 ⇒ `deny` 不许变小 ⇒ 不重建层。
+    toolNames.length = 1
+    const callsBefore = harness.restrictCalls.length
+    const roundsBefore = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
+
+    expect(harness.restrictCalls.length).toBe(callsBefore)
+    // 旧层一次都没被撤（撤销会 emit tools/change 并让工具重开）。
+    expect(harness.restrictReleased).toEqual([])
+  })
+
+  it('keeps denying tools of a server whose name the short read can no longer spell', async () => {
+    // 工具名靠最长前缀折回 server 名，而解析依赖配置名册：名册读短时含 `__` 的 server 被启发式切成
+    // 更短的名字（`foo__bar` → `foo`，`SERVER_SHAPE` 非贪婪取最短段）⇒ deny 变空。解析改用本轮三路名册。
+    const ctx = makeFakeCtx()
+    const configured = ['foo__bar']
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['foo__bar'], showOfficialSkills: false },
+      toolNames: ['mcp__foo__bar__lookup'],
+      configuredServers: configured,
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    await vi.waitFor(() => expect(harness.restrictCalls.length).toBeGreaterThan(0))
+    expect(harness.restrictCalls[0]?.deny).toEqual(['mcp__foo__bar__lookup'])
+
+    // 配置名册读空：`mcpManager.list()` 与 loader 行这一轮都没读到东西。
+    configured.length = 0
+    const callsBefore = harness.restrictCalls.length
+    const roundsBefore = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
+
+    // 名字仍在隐藏集里，deny 一个字都没少 ⇒ 不重建、不释放。
+    expect(harness.states.get('a1')?.mcpHidden).toEqual(['foo__bar'])
+    expect(harness.states.get('a1')?.mcpDeny.has('mcp__foo__bar__lookup')).toBe(true)
+    expect(harness.restrictCalls.length).toBe(callsBefore)
+    expect(harness.restrictReleased).toEqual([])
+  })
+
+  it('hides a tool-surface-only server whose name contains the separator', async () => {
+    // 启发式解析对含 `__` 的 server 只能猜：`mcp__foo__bar__lookup` 被切成 server `foo`，只出现在工具面的
+    // `foo__bar` 就进不了名册 ⇒ 开关点了没反应。补法是用策略名本身当工具前缀验存在性（`mcp__<name>__`）。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['foo__bar'], showOfficialSkills: false },
+      toolNames: ['mcp__foo__bar__lookup'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    await vi.waitFor(() => expect(harness.restrictCalls.length).toBeGreaterThan(0))
+    expect(harness.states.get('a1')?.mcpHidden).toEqual(['foo__bar'])
+    expect(harness.restrictCalls[0]?.deny).toEqual(['mcp__foo__bar__lookup'])
+  })
+
+  it('re-verifies through the host scope even on a round that changes nothing', async () => {
+    // 有生效封条就必须复验一次，不变轮次也算：每轮 drain 的 `snapshot` 恒为 2 次（读清单 +
+    // 复验）。改成「只在有变更时复验」会掉到 1。复验必须用宿主本体当 scope，不变轮次不许重注册。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({ agentSkills: ['demo'] })
+    harness.state.workspace = { skills: { demo: false }, mcps: {} }
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    await vi.waitFor(() => expect(harness.states.get('a1')?.skillShadows.size).toBe(1))
+
+    // 一次什么都没变的通知。
+    const before = harness.verifyCalls.length
+    const roundsBefore = harness.rounds.length
+    await fire(ctx, 'skills/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
+
+    expect(harness.verifyCalls.length - before).toBe(2)
+    // 复验必须用宿主本体当 scope（替身只认它才读 agent 层）。
+    expect(harness.verifyCalls.at(-1)?.scope).toBe(harness.agent)
+    // 不变轮次不许重新注册。
+    expect(harness.shadowCalls).toEqual(['demo'])
+  })
+
+  it('keeps the last deny names resolvable after the tool surface goes empty', async () => {
+    // 「上轮保留」要用名册把工具名折回 server 名：工具面读空、配置名也读不到时名册只剩 `state.mcpHidden`，
+    // 口径退化成「只用配置名」时 `mcp__foo__bar__lookup` 被切成 `foo` ⇒ `kept` 变空 ⇒ 旧层被撤、工具复现。
+    const ctx = makeFakeCtx()
+    const toolNames = ['mcp__foo__bar__lookup']
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['foo__bar'], showOfficialSkills: false },
+      toolNames,
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    await vi.waitFor(() => expect(harness.restrictCalls.length).toBeGreaterThan(0))
+    expect(harness.states.get('a1')?.mcpDeny.has('mcp__foo__bar__lookup')).toBe(true)
+
+    // 工具面整轮读空，策略没变。
+    toolNames.length = 0
+    const callsBefore = harness.restrictCalls.length
+    const roundsBefore = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
+
+    // deny 一个字都没少 ⇒ 不重建、不释放。
+    expect(harness.states.get('a1')?.mcpDeny.has('mcp__foo__bar__lookup')).toBe(true)
+    expect(harness.restrictCalls.length).toBe(callsBefore)
+    expect(harness.restrictReleased).toEqual([])
+  })
+
+  it('hides a server that exists only on the tool surface, next to a configured one', async () => {
+    // 名册必须是三路并集（配置名 ∪ 上轮已隐藏 ∪ 策略名前缀匹配）：`acp-session` 只由 ACP 挂到
+    // Agent 作用域上，`configuredServers()` 里没有它 ⇒ 只认配置名时开关点了没反应。
+    // 而「只报工具面」又会漏掉连不上/零工具的 server，两种单一来源都不够。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain', 'acp-session'], showOfficialSkills: false },
+      configuredServers: ['gbrain'],
+      toolNames: ['mcp__acp-session__todo'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    await vi.waitFor(() => expect(harness.restrictCalls.length).toBeGreaterThan(0))
+    expect(harness.restrictCalls[0]?.deny).toEqual(['mcp__acp-session__todo'])
+  })
+
   it('re-grounds to the saved policy on skills/change and re-derives the hidden set', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ agentSkills: ['demo', 'other'] })
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
@@ -466,10 +714,8 @@ describe('installAgentHooks', () => {
   })
 
   /**
-   * 事件名的**真实 surface** 钉子：假 ctx 的 `listeners` 是 Map，只要测试和实现用同一个
-   * 拼错的字符串就会一起通过（本次缺陷正是这样躲过 198 条用例的）。这条用例改用宿主真正
-   * 使用的 cordis `EventsService`，用 `emit` 发出**宿主实际发出的名字**，断言回调真的被调用。
-   * 一旦有人把注册改回点号的 `skills.change`，这里会立刻失败。
+   * 事件名钉子：假 ctx 的 `listeners` 是 Map，测试与实现用同一个拼错的字符串会一起通过。
+   * 这里改用真实 cordis 事件面发出宿主实际发出的名字；改回点号 `skills.change` 会立刻失败。
    */
   it('reacts to the exact event names the host emits', async () => {
     // 用真实 cordis Context 作事件面；emit/on 的键是精确字符串。
@@ -493,7 +739,7 @@ describe('installAgentHooks', () => {
   })
 
   it('does not change the effective state when the inventory is incomplete', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ complete: false })
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
@@ -502,7 +748,7 @@ describe('installAgentHooks', () => {
   })
 
   it('keeps the hidden MCP inventory stable after applying a restriction', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
     const visible = new Set(['mcp__gbrain__search'])
     const tools = harness.deps.tools as McpToolFace & { schemas: () => Array<{ name: string }> }
@@ -527,12 +773,9 @@ describe('installAgentHooks', () => {
   })
 
   it('denies the tools of a server whose connection lands after the agent was created', async () => {
-    // 远程 MCP server（streamable-http）的连接建立晚于 `agent/created`：
-    // 求值那一刻它的工具还没注册，`hiddenNames` 里的 server 名靠工具名折叠而来
-    // （`src/policy/evaluate.ts`），于是整台 server 还不在隐藏集里。
-    // 工具注册完成后宿主会发 `tools/change`，那一轮必须把它补上——
-    // 若没有这条回归，一次「连接迟到」就会让被禁 server 的工具永久可见。
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    // 远程 MCP server 的连接晚于 `agent/created`：求值那刻工具还没注册，server 名折不出来，
+    // 整台 server 不在隐藏集里。工具注册后宿主发 `tools/change`，那一轮必须把它补上。
+    const ctx = makeFakeCtx()
     const toolNames = ['mcp__gbrain__search']
     const harness = makeHarness({
       workspace: { skills: {}, mcps: { gbrain: false, stitch: false } },
@@ -567,7 +810,7 @@ describe('installAgentHooks', () => {
   })
 
   it('coalesces external changes while an application is blocked and applies the latest inventory', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({
       workspace: { skills: { demo: false }, mcps: {} },
       agentSkills: ['demo', 'other'],
@@ -612,12 +855,10 @@ describe('installAgentHooks', () => {
     expect(maxActiveRegisters).toBe(1)
   })
 
-  // 验收：`agent/created` 必须等到过滤真正落地才返回。宿主侧 `announce()` 会
-  // `await ctx.serial(carrier, 'agent/created', …)`，那个 Promise 就是「落地早于首次装配」的
-  // 屏障；本用例与之等价——创建完成时 shadow 已经注册，宿主首个 `agent/pre-step` 读到的
-  // 目录只会是过滤后的那一份，不会先看到全量再被整份替换。
+  // `agent/created` 必须等到过滤真正落地才返回：宿主 `announce()` 会 `await ctx.serial(...)`，
+  // 那个 Promise 就是「落地早于首次装配」的屏障，首个 `agent/pre-step` 只会读到过滤后的目录。
   it('waits for the shadow to land before agent creation returns', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ globalSkills: ['demo', 'other'], agentSkills: ['demo', 'other'] })
     let releaseSnapshot!: () => void
     let snapshotStarted!: () => void
@@ -655,10 +896,9 @@ describe('installAgentHooks', () => {
     }
   })
 
-  // 重入分支：已有过滤在跑时 `requestAgentApply` 必须共享那份 in-flight 结果。
-  // 旧实现直接 `Promise.resolve()`，调用方以为自己等过了，实际它的请求还没发生。
+  // 重入：已有过滤在跑时必须共享那份 in-flight 结果，不能提前 resolve 让调用方以为自己等过了。
   it('shares the in-flight application with a concurrent request instead of resolving early', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ globalSkills: ['demo', 'other'], agentSkills: ['demo', 'other'] })
     let releaseSnapshot!: () => void
     let snapshotStarted!: () => void
@@ -693,22 +933,10 @@ describe('installAgentHooks', () => {
     }
   })
 
-  /*
-   * 处置早于回合开始，本回合不得做任何事。
-   *
-   * `calls`（`computeHidden` 里的 `skills.snapshot`）钉的是 `evaluate` 之后那条
-   * `isActive()`（`hooks.ts:359`）：单删它 → `calls` 变 1 → 红（实测）。
-   *
-   * 更早的两条守卫（`requestAgentApply` 的 `:389`、`drainAgent` 入口的 `:348`）在本
-   * 时序里**赶不上**：`fire('agent/created')` 同步进入链体，`evaluate` 的 `loadGlobal`
-   * 已经先跑了一次（实测 `loads === 1`），处置事件是之后才到的。所以那两条不可观测，
-   * 本用例不假装覆盖它们。
-   *
-   * 同时它守住 `agent/disposed` 的 payload 解析：宿主发 `{ agent }`，若回退成
-   * `asAgentLike(value)`，`schedule.disposed` 不置真，`calls` 会变正。
-   */
+  // 处置早于回合开始 ⇒ 本回合不得做任何事。`calls` 钉 `evaluate` 之后那条 `isActive()`，更早的两条守卫在
+  // 本时序里赶不上（`loadGlobal` 先跑过），本用例不假装覆盖；同时守住 `agent/disposed` 的 payload 解析。
   it('does not evaluate at all when the agent was disposed first', { timeout: 3000 }, async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({
       workspace: { skills: { demo: false }, mcps: {} },
     })
@@ -726,13 +954,10 @@ describe('installAgentHooks', () => {
     expect(harness.shadowCalls).toEqual([])
   })
 
-  /*
-   * 晚到的落地必须被撤销：`applySkillShadow` 已经 register 之后才收到 `agent/disposed`，
-   * 那层 shadow 就成了孤儿（清单里 demo 永远 `modelInvocable: false`，状态里也已没有
-   * 任何句柄能释放它）。这条覆盖 `applyRound` 里 `!isActive()` 的释放分支。
-   */
+  // 晚到的落地必须撤销：`register` 之后才收到 `agent/disposed`，那层 shadow 就成了孤儿
+  // （清单里永远不可见，状态里也没有句柄能释放它）。覆盖 `applyRound` 的 `!isActive()` 分支。
   it('releases a shadow that lands after the agent was disposed', { timeout: 3000 }, async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({
       workspace: { skills: { demo: false }, mcps: {} },
     })
@@ -744,7 +969,7 @@ describe('installAgentHooks', () => {
     const baseSnapshot = harness.deps.skills.snapshot
     harness.deps.skills.snapshot = async (call: { cwd?: string; scope?: unknown }) => {
       calls += 1
-      // 第 1 次是求值；第 2 次是**注册之后**的复验，卡在这里就打开了「已落地但未提交」的窗口。
+      // 第 1 次是求值；第 2 次是注册之后的复验，卡在这里就打开了「已落地但未提交」的窗口。
       if (calls >= 2) await gate
       return await baseSnapshot(call)
     }
@@ -754,23 +979,75 @@ describe('installAgentHooks', () => {
     await fire(ctx, 'agent/disposed', { agent: harness.agent })
     openGate()
     await created
-    // 晚到的那层被释放（正常路径下 released 只会因 disposed 事件增长一次）。
+    // 晚到的那层被释放（released 只会因 disposed 增长一次）。
     expect(harness.released).toEqual(['demo'])
-    // 不再断言 `states` 里没有 a1：`onDisposed` 无条件 delete，那条断言恒真（实测删掉
-    // `releaseOne` 后它依旧是绿的），装饰性断言会让人误以为缺陷有信号。
+    // 不断言 `states` 里没有 a1：`onDisposed` 无条件 delete，那条断言恒真、删掉 `releaseOne` 也不红。
   })
 
-  /*
-   * MCP 侧的晚到撤销：`restrict` 已经把底层层挂上（工具已经收窄），之后才收到
-   * `agent/disposed`。若 `applyRound` 不看 `isActive()` 就提交，句柄会连同已消失的 state
-   * 一起丢掉 —— 这层 restriction 再没有任何引用能释放它，被禁工具在整个会话里永久不可见
-   * （用户看到的是「工具列表缺东西」，日志一行没有）。
-   *
-   * 实测：单独删掉 `src/agent/hooks.ts:249-256` 那段 `if (!isActive())`，本条是唯一失败的
-   * 用例（此前该分支零覆盖，摘掉后 421 全绿）。
-   */
+  // MCP 段落地途中收到 `agent/disposed` ⇒ prompt 段一步都不走。删掉 `applyPromptPhase` 的
+  // 入口守卫，段落会注册到已卸载 Agent 的作用域上，注册结果没人持有、永远撤不回来。
+  it('does not start the prompt phase when disposal lands during the restriction', { timeout: 3000 }, async () => {
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
+    const baseRestrict = harness.deps.scopedTools.restrict
+    harness.deps.scopedTools = {
+      restrict: (filter) => {
+        const release = baseRestrict(filter)
+        emitEvent(ctx, 'agent/disposed', { agent: harness.agent })
+        return release
+      },
+    }
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    // restriction 已挂上又在晚到分支里被放掉，prompt 段却一次都没碰宿主。
+    expect(harness.restrictCalls).toHaveLength(1)
+    expect(harness.restrictReleased).toEqual(['mcp__gbrain__search'])
+    expect(harness.promptSections).toEqual([])
+    expect(harness.promptReleased).toEqual([])
+  })
+
+  // 同一个宿主 disposer 只许放一次：`agent/disposed` 在本轮落地途中同步触发，`releaseState`
+  // 放掉上一轮句柄后，晚到分支又遍历本轮结果再放一遍。宿主 disposer 不保证幂等（undo 按位置
+  // `splice`），由 `dispose.ts` 的 `releaseOnce` 收敛；改回裸调时 `released` 变成
+  // `['demo','demo','ghost']`。
+  it('never calls the same disposer twice when disposal lands mid-round', { timeout: 3000 }, async () => {
+    const ctx = makeFakeCtx()
+    const agentSkills = ['demo']
+    const harness = makeHarness({
+      agentSkills,
+      globalSkills: ['demo'],
+      global: { mode: 'blacklist', skills: ['demo', 'ghost'], mcps: [], showOfficialSkills: false },
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    // 第一轮只封住清单里真有的 `demo`（`ghost` 还没出现）。
+    expect(harness.released).toEqual([])
+    expect(harness.shadowed).toEqual(new Set(['demo']))
+
+    // 第二轮：`ghost` 进清单 ⇒ 新注册一个封条，就在注册完成时派发 disposed，
+    // 让上一轮与这一轮的封条同时出现在晚到分支的释放集合里。
+    agentSkills.push('ghost')
+    const baseRegister = harness.deps.scoped.register
+    harness.deps.scoped.register = (definition, scopeAgent) => {
+      const dispose = baseRegister(definition, scopeAgent)
+      if (String(definition['name']) === 'ghost') {
+        // 同步派发（`emitEvent` 不是 promise）：此刻宿主层已挂上、state 尚未提交。
+        emitEvent(ctx, 'agent/disposed', { agent: harness.agent })
+      }
+      return dispose
+    }
+    await fire(ctx, 'skills/change')
+
+    // 每个名字恰好出现一次：`demo` 由 `releaseState` 放，`ghost` 由晚到分支放。
+    expect(harness.released).toEqual(['demo', 'ghost'])
+    expect(harness.released).toHaveLength(new Set(harness.released).size)
+  })
+
+  // MCP 侧晚到撤销：`restrict` 已把底层层挂上之后才收到 `agent/disposed`，若 `applyRound` 不看 `isActive()`
+  // 就提交，句柄随已消失的 state 丢掉 ⇒ 这层 restriction 再无引用能释放，被禁工具永久不可见且无日志。
   it('releases an mcp restriction that lands after the agent was disposed', { timeout: 3000 }, async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
     const baseRestrict = harness.deps.scopedTools.restrict
     let fired = false
@@ -793,29 +1070,135 @@ describe('installAgentHooks', () => {
     expect(harness.states.get('a1')).toBeUndefined()
   })
 
-  /*
-   * `onReleaseError` 的**接线**：`mcp.spec` 里的三条用例都是直接传回调给
-   * `applyMcpRestriction`，证明不了 `applyRound` 把它接上了。删掉 `hooks.ts` 那三行，
-   * 旧全量 418/418 仍然全绿 —— 而后果是 release 抛错被静默吞掉、被禁工具这一轮全部
-   * 重新可见、日志零痕迹。
-   */
+  // Prompt 侧同型：`section()` 已挂上覆盖段之后才收到 `agent/disposed`，若不看 `isActive()`
+  // 就提交，两段覆盖会随 state 一起丢掉，宿主继续发「旧说明」而本插件以为已顶掉。
+  it(
+    'releases a prompt suppression that lands after the agent was disposed',
+    { timeout: 3000 },
+    async () => {
+      const ctx = makeFakeCtx()
+      const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
+      const baseSection = harness.deps.prompt.section
+      let fired = false
+      harness.deps.prompt = {
+        ...harness.deps.prompt,
+        section: (definition) => {
+          const dispose = baseSection(definition)
+          if (!fired) {
+            fired = true
+            // 同步派发：第一段已挂上、整个句柄还没交回 `applyPromptPhase`。
+            emitEvent(ctx, 'agent/disposed', { agent: harness.agent })
+          }
+          return dispose
+        },
+      }
+      installAgentHooks(ctx, harness.deps)
+      await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+      expect(harness.promptSections.map((section) => section.name)).toEqual([
+        'mcp:gbrain',
+        'mcp:gbrain:tools',
+      ])
+      expect(harness.promptReleased).toEqual(['mcp:gbrain', 'mcp:gbrain:tools'])
+      expect(harness.states.get('a1')).toBeUndefined()
+    },
+  )
+
+  // 按句柄计次（不是按名字）才能区分「放了一次」与「放了两次同样内容」：重建 restriction 时
+  // `releasePrevious` 放上一轮句柄、重建途中落下的 `agent/disposed` 再放一次；改回裸调时计数变成 2。
+  it('releases the previous restriction handle only once when disposal lands during a rebuild', { timeout: 3000 }, async () => {
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
+    const counts = new Map<string, number>()
+    let serial = 0
+    const baseRestrict = harness.deps.scopedTools.restrict
+    harness.deps.scopedTools = {
+      restrict: (filter) => {
+        const tag = `r${++serial}`
+        const dispose = baseRestrict(filter)
+        return () => {
+          counts.set(tag, (counts.get(tag) ?? 0) + 1)
+          dispose()
+        }
+      },
+    }
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(counts.get('r1')).toBeUndefined()
+
+    // 同一 server 新长出工具 ⇒ `deny` 变化 ⇒ 重建；句柄交回之后、state 提交之前派发 disposed。
+    harness.toolNames.push('mcp__gbrain__write')
+    const baseAgain = harness.deps.scopedTools.restrict
+    harness.deps.scopedTools = {
+      restrict: (filter) => {
+        const handle = baseAgain(filter)
+        emitEvent(ctx, 'agent/disposed', { agent: harness.agent })
+        return handle
+      },
+    }
+    await fire(ctx, 'tools/change')
+
+    expect([...counts.values()]).toEqual([1, 1])
+    expect(harness.states.get('a1')).toBeUndefined()
+  })
+
+  // Prompt 侧同型：组闭包逐段释放本层、`releasePrevious` 释放上一组，两条路径在「重建途中
+  // 收到 disposed」时都会碰上一组的句柄。两者互为冗余，都改回裸调才会出现计数 2。
+  it('releases a prompt section handle only once when disposal lands during a rebuild', { timeout: 3000 }, async () => {
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      workspace: { skills: {}, mcps: { gbrain: false } },
+      configuredServers: ['gbrain', 'ghost'],
+    })
+    const counts = new Map<string, number>()
+    let serial = 0
+    let fired = false
+    const baseSection = harness.deps.prompt.section
+    harness.deps.prompt = {
+      ...harness.deps.prompt,
+      section: (definition) => {
+        const tag = `${definition.name}#${++serial}`
+        const dispose = baseSection(definition)
+        if (!fired && definition.name === 'mcp:ghost') {
+          fired = true
+          emitEvent(ctx, 'agent/disposed', { agent: harness.agent })
+        }
+        return () => {
+          counts.set(tag, (counts.get(tag) ?? 0) + 1)
+          dispose()
+        }
+      },
+    }
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(counts.size).toBe(0)
+
+    // 第二轮由 `ghost` 进入隐藏集触发：`promptKey` 变 ⇒ 重新注册整组段落。
+    harness.state.workspace = { skills: {}, mcps: { gbrain: false, ghost: false } }
+    await fire(ctx, 'skills/change')
+
+    expect(fired).toBe(true)
+    // 先证「确实登记过句柄」：空 Map 上 `every` 恒真，少了这步这条用例会永远绿。
+    expect(counts.size).toBeGreaterThanOrEqual(2)
+    expect([...counts.values()].every((count) => count === 1)).toBe(true)
+  })
+
+  // `onReleaseError` 的接线：`mcp.spec` 直接传回调，证明不了 `applyRound` 把它接上了。
+  // 缺接线时 release 抛错被静默吞掉，被禁工具这一轮全部重新可见。
   it('suppresses the hidden server prompt section at creation', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
 
-    // 两段：正文被顶成一句「不再适用」的声明，目录段被清成空串。
-    // 只做 restriction 的话两段都不会动 —— `mcp:<server>` 的 text 是无参闭包
-    // （`server-context.ts:47`），宿主无法按 Agent 过滤，工具关掉后文字照发。
+    // 两段：正文被顶成一句声明、目录段清成空串。只做 restriction 两段都不会动 ——
+    // `mcp:<server>` 的 text 是无参闭包，宿主无法按 Agent 过滤，工具关掉后文字照发。
     expect(harness.promptSections.map((section) => section.name)).toEqual([
       'mcp:gbrain',
       'mcp:gbrain:tools',
     ])
     // 排序值取自宿主（`getSectionOrder('MCP_SERVERS')`），不是仓库里硬编码的常数。
     expect(harness.promptSections[0]?.order).toBe(3100)
-    // 两段都必须**空串**：空文本在 `renderPrompt` 里被丢弃，段落整段消失，
-    // server 名不会在 prompt 里留下任何字样（声明句也不写，见 prompt.ts 头注释）。
+    // 两段都必须空串：空文本在 `renderPrompt` 里被整段丢弃，server 名不留任何字样。
     expect(harness.promptSections[0]?.text()).toBe('')
     expect(harness.promptSections[1]?.text()).toBe('')
     // 两个 `replacement` 都必须是空串：否则宿主会补一句带内部段落名的作废通知。
@@ -824,7 +1207,7 @@ describe('installAgentHooks', () => {
   })
 
   it('does not re-register the prompt sections while the hidden set is unchanged', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
@@ -835,7 +1218,7 @@ describe('installAgentHooks', () => {
   })
 
   it('restores the original prompt section when the server is re-enabled', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
@@ -845,10 +1228,14 @@ describe('installAgentHooks', () => {
     // 释放覆盖层就回落到宿主注册的那份原文（同名注册按 scope 层叠，见 prompt.ts 头注释）。
     expect(harness.promptReleased).toEqual(['mcp:gbrain', 'mcp:gbrain:tools'])
     expect(harness.states.get('a1')?.promptKey).toBe('')
+    // 策略解除的另一半：这一轮必须真的撤掉旧层，否则一旦关过就再也回不来
+    // （`kept` 若不过滤隐藏集，这条断言会红）。
+    expect(harness.restrictReleased).toEqual(['mcp__gbrain__search'])
+    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set())
   })
 
   it('keeps a failed prompt registration from blocking the mcp restriction', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
     harness.deps.prompt = {
       ...harness.deps.prompt,
@@ -858,16 +1245,15 @@ describe('installAgentHooks', () => {
     }
     installAgentHooks(ctx, harness.deps)
     await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
-    // 段落登不上去是功能降级（说明文字残留），**不能**把已经落地的 restriction 一起废掉，
-    // 也不能让 agent/created 的监听器抛错（那会让会话创建失败）。
-    // 异常由 `drainAgent` 的 catch 降级成一条 warn（`ctx.logger`，不是 deps 那个）。
+    // 段落登不上去是功能降级，不能连带废掉已落地的 restriction，也不能让监听器抛错
+    // （那会让会话创建失败）。异常由 `drainAgent` 的 catch 降级成 `ctx.logger` 一条 warn。
     expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
     expect(ctx.warnings.join('\n')).toContain('落地失败')
     expect(harness.states.get('a1')?.promptKey).toBe('')
   })
 
   it('logs when the old mcp restriction refuses to release', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({
       workspace: { skills: {}, mcps: { gbrain: false } },
       rejectRestrictRelease: true,
@@ -879,13 +1265,347 @@ describe('installAgentHooks', () => {
     // 打开 gbrain ⇒ 隐藏集变空 ⇒ 走「撤掉旧层」的那条释放路径（旧句柄会抛）。
     harness.state.workspace = { skills: {}, mcps: { gbrain: true } }
     await fire(ctx, 'tools/change', {})
-    // 认「撤销」而不是「释放」：后者与 `releaseOne` 的 `释放 ${label} 失败` 逐字相同，
-    // 同一轮里若两处都可能触发，删掉 `onReleaseError` 接线也会被另一条日志掩盖（实测）。
+    // 认「撤销」而不是「释放」：后者与 `releaseOne` 的文案逐字相同，会被另一条日志掩盖。
     expect(harness.warn).toHaveBeenCalledWith(expect.stringContaining('撤销 mcp restriction 失败'))
   })
 
+  it('logs when the old prompt suppression refuses to release', async () => {
+    // 三条释放日志的措辞必须彼此不同：同句会让「哪一侧没接线」不可判。mcp 侧已由上一条钉住，
+    // 这条钉 prompt 侧 —— 删掉 `applyPromptPhase` 里的 `onReleaseError` 时它转红。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({ workspace: { skills: {}, mcps: { gbrain: false } } })
+    const baseSection = harness.deps.prompt.section
+    harness.deps.prompt = {
+      ...harness.deps.prompt,
+      section: (definition) => {
+        baseSection(definition)
+        // 每个句柄都在释放时抛：模拟宿主撤销段落失败（与 `restrict` 侧同型）。
+        return () => {
+          throw new Error('section undo boom')
+        }
+      },
+    }
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    // 打开 gbrain ⇒ 隐藏集变空 ⇒ prompt 段走「撤掉旧覆盖」的释放路径（旧句柄会抛）。
+    harness.state.workspace = { skills: {}, mcps: { gbrain: true } }
+    await fire(ctx, 'tools/change', {})
+    expect(harness.warn).toHaveBeenCalledWith(expect.stringContaining('撤销 prompt 段落失败'))
+  })
+
+  it('narrows the deny set to the live tool surface when the host validates deny names', async () => {
+    // `0.2.2` 线的 `tools.restrict()` 连 `deny` 里的名字一起校验，而并集按设计保留此刻不存在的名字 ⇒ 抛错。
+    // 这一代不在支持范围内（`engines.dsh` 下限 0.2.3-alpha.1）：抛一次后与工具面求交、重试成功并记进 `state.denyStrict`。
+    const ctx = makeFakeCtx()
+    const toolNames = ['mcp__gbrain__fetch', 'mcp__gbrain__search']
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      toolNames,
+      configuredServers: ['alpha', 'gbrain'],
+      strictDeny: true,
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__fetch', 'mcp__gbrain__search'] }])
+    expect(harness.states.get('a1')?.denyStrict).toBe(false)
+
+    // `search` 这一轮读不到（并集照旧保留），策略新禁 `alpha` ⇒ 必须重下发，而并集里带着
+    // 宿主不认识的 `search`。
+    toolNames.splice(1)
+    harness.state.global = {
+      mode: 'blacklist',
+      skills: [],
+      mcps: ['alpha', 'gbrain'],
+      showOfficialSkills: false,
+    }
+    const roundsBefore = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
+
+    expect(harness.warn).toHaveBeenCalledWith(expect.stringContaining('宿主校验 deny 里的名字'))
+    expect(harness.states.get('a1')?.denyStrict).toBe(true)
+    // 重试成功：新层只含此刻真实存在的名字。
+    expect(harness.restrictCalls.at(-1)).toEqual({ deny: ['mcp__gbrain__fetch'] })
+    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__fetch']))
+  })
+
+  it('keeps the old restriction on a strict host rather than narrowing to nothing', async () => {
+    // 严格代宿主上工具面读空 ⇒ 求交后 `deny` 为空，下发空 `deny` 等于释放旧层，仍在隐藏集里
+    // 的工具全部重新可见。这条钉「保留旧层、state 不动」这个 fail-closed 分支。
+    const ctx = makeFakeCtx()
+    const toolNames = ['mcp__gbrain__search']
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      toolNames,
+      configuredServers: ['alpha', 'gbrain'],
+      strictDeny: true,
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
+
+    // 工具面读空 + 策略新禁 `alpha`：`hiddenMcps` 变了，必须重下发，但求交后一个不剩。
+    toolNames.length = 0
+    harness.state.global = {
+      mode: 'blacklist',
+      skills: [],
+      mcps: ['alpha', 'gbrain'],
+      showOfficialSkills: false,
+    }
+    const roundsBefore = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsBefore))
+
+    expect(harness.warn).toHaveBeenCalledWith(expect.stringContaining('保留旧 restriction 不重建'))
+    // 旧层一次都没被撤，也没有用空 deny 调过 restrict。
+    expect(harness.restrictCalls).toHaveLength(1)
+    expect(harness.restrictReleased).toEqual([])
+    // prompt 段的说明文字当轮就撤：restriction 被挂起，不能连带把 prompt 那段也拖到下一轮。
+    expect(harness.states.get('a1')?.promptKey).toBe('alpha,gbrain')
+
+    // 下一轮工具面仍读空：`denyStrict` 已锁存，不许再走「求交后为空 ⇒ 下发空 deny」那条释放
+    // 路径；旧层继续留着，`mcpDeny` 不许被清空。
+    const roundsAfterHold = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(roundsAfterHold))
+    expect(harness.restrictCalls).toHaveLength(1)
+    expect(harness.restrictReleased).toEqual([])
+    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set(['mcp__gbrain__search']))
+  })
+
+  it('treats an empty deny as a real answer on a host that does not validate deny names', async () => {
+    // `heldBackOnStrictHost` 的第一个判据（`state.denyStrict`）：只有严格代宿主才把「隐藏集非空、切出的 `deny` 为空」当读短。
+    // 受支持代不校验 `deny`，空集合法 ⇒ 照常落盘 `alpha|deny=`、不写 warn；删判据则 `mcpKey` 停在空串、MCP 状态不落地。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['alpha'], showOfficialSkills: false },
+      // 该 server 一个工具都没产出（连不上/被禁用/零工具），工具面整体为空。
+      toolNames: [],
+      configuredServers: ['alpha'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    expect(harness.states.get('a1')?.mcpKey).toBe('alpha|deny=')
+    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set())
+    expect(harness.states.get('a1')?.mcpHidden).toEqual(['alpha'])
+    expect(harness.warn).not.toHaveBeenCalledWith(expect.stringContaining('保留旧 restriction 不重建'))
+  })
+
+  it('re-reads the inventory after a round that only released a seal', async () => {
+    // `changed` 的 `released.length > 0` 这一半：只释放、不注册的一轮也必须再读一次清单，
+    // 否则这一轮的 skill 面变更要等下一次外部通知。只留 `registered` 时 `rounds` 只增加 1。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: ['demo'], mcps: [], showOfficialSkills: false },
+      agentSkills: ['demo'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.states.get('a1')?.skillShadows.size).toBe(1)
+
+    harness.state.global = { mode: 'blacklist', skills: [], mcps: [], showOfficialSkills: false }
+    const before = harness.rounds.length
+    await fire(ctx, 'skills/change', {})
+
+    // 释放那一轮 + 由 `changed` 触发的复查轮 ⇒ 至少两轮。
+    await vi.waitFor(() => expect(harness.rounds.length - before).toBeGreaterThanOrEqual(2))
+    expect(harness.released).toEqual(['demo'])
+    expect(harness.states.get('a1')?.skillShadows.size).toBe(0)
+  })
+
+  it('re-reads the inventory after a round that only registered a seal', async () => {
+    // `changed` 的 `registered.length > 0` 这一半：隐藏的 MCP server 从第一轮就在，之后只新增一个被策略
+    // 遮蔽的 skill，`mcpKey` 与 `promptKey` 都不变 ⇒ `changed` 只能来自 `registered`；去掉那半 `rounds` 只 +1。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      agentSkills: ['demo'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.states.get('a1')?.skillShadows.size).toBe(0)
+    expect(harness.states.get('a1')?.mcpDeny.size).toBe(1)
+
+    harness.state.global = {
+      mode: 'blacklist',
+      skills: ['demo'],
+      mcps: ['gbrain'],
+      showOfficialSkills: false,
+    }
+    const before = harness.rounds.length
+    await fire(ctx, 'skills/change', {})
+
+    await vi.waitFor(() => expect(harness.rounds.length - before).toBeGreaterThanOrEqual(2))
+    expect(harness.shadowed).toEqual(new Set(['demo']))
+    expect(harness.states.get('a1')?.mcpDeny.size).toBe(1)
+  })
+
+  it('re-reads the inventory after a round that only re-issued the restriction', async () => {
+    // `changed = true` 的 MCP 段那一处：`|deny=` 分量变化 ⇒ 重建 restriction，prompt 段不变。
+    // 删掉这处赋值时没有别的信号触发复查，`rounds` 只增加 1。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      configuredServers: ['gbrain'],
+      toolNames: ['mcp__gbrain__search'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.restrictCalls).toHaveLength(1)
+
+    harness.toolNames.push('mcp__gbrain__fetch')
+    const before = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+
+    await vi.waitFor(() => expect(harness.rounds.length - before).toBeGreaterThanOrEqual(2))
+    expect(harness.restrictCalls).toHaveLength(2)
+    expect([...harness.restrictCalls[1]!.deny].sort()).toEqual(['mcp__gbrain__fetch', 'mcp__gbrain__search'])
+  })
+
+  it('keeps the restriction untouched when restrict fails for a reason other than unknown names', async () => {
+    // 复抛分支：只有「名字未知」这一种抛错才是严格代的证据；其他失败（层竞态、正在 dispose）必须原样上抛，
+    // 绝不能顺手锁存 `denyStrict` —— 该标记一次置位永不复位，误置会让受支持代的 agent 也永久「读短即缩 deny」。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      configuredServers: ['gbrain'],
+      restrictError: 'layer boom',
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    // 兜底走 `ctx.logger`（不是 `deps.logger`）：这条属于「这一轮落地失败」，来源不同。
+    expect(ctx.warnings.some((line) => line.includes('落地失败'))).toBe(true)
+    expect(harness.warn.mock.calls.map((call) => String(call[0])).some((line) => line.includes('宿主校验 deny'))).toBe(false)
+    expect(harness.states.get('a1')?.denyStrict).toBe(false)
+    expect(harness.restrictCalls).toHaveLength(0)
+    // `restrict` 落地失败 ⇒ 状态一律不动，`mcpKey` 还是初始值。
+    expect(harness.states.get('a1')?.mcpKey).toBe('')
+  })
+
+  it('keeps the seals of the other names when the host refuses to register one', async () => {
+    // `scoped.register` 抛错时只该跳过那一个名字，本轮已成功的封条必须写回 `state.skillShadows`。
+    // 整张丢掉会让下一轮对同层重名再注册、拿到空 disposer（先到先得），遮蔽静默退化。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: ['demo', 'ghost', 'other'], mcps: [], showOfficialSkills: false },
+      agentSkills: ['demo', 'ghost', 'other'],
+      registerThrows: ['ghost'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    const state = harness.states.get('a1')
+    expect([...(state?.skillShadows.keys() ?? [])].sort()).toEqual(['demo', 'other'])
+    expect(harness.shadowed).toEqual(new Set(['demo', 'other']))
+    expect(harness.warn.mock.calls.some(([line]) => String(line).includes('注册 skill「ghost」的遮蔽失败'))).toBe(true)
+
+    // 第二轮：已贴好的不再注册，失败的那个仍会被再试一次。断言落在「尝试次数」上：
+    // `shadowCalls` 按名去重，用它写 `>=` 是恒真式。
+    await fire(ctx, 'skills/change', {})
+    await vi.waitFor(() => expect(harness.states.get('a1')?.skillShadows.size).toBe(2))
+    expect(harness.registerAttempts.filter((name) => name === 'ghost').length).toBeGreaterThanOrEqual(2)
+    expect(harness.registerAttempts.filter((name) => name === 'demo')).toHaveLength(1)
+    expect(harness.states.get('a1')?.skillShadows.has('ghost')).toBe(false)
+  })
+
+  it('skips a name whose definition cannot be read, without touching the other seals', async () => {
+    // `skills.get` 抛错（这一次读取失败）与注册表里没有这个名字（`undefined`）是两条路，都只
+    // 跳过这个名字。抛错若被吃掉当空定义照贴，会注册出没有 `content` 的空壳 skill。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: ['demo', 'other'], mcps: [], showOfficialSkills: false },
+      agentSkills: ['demo', 'other'],
+      getThrows: ['other'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    expect(harness.shadowed).toEqual(new Set(['demo']))
+    expect(harness.states.get('a1')?.skillShadows.size).toBe(1)
+    const warnings = harness.warn.mock.calls.map((call) => String(call[0]))
+    expect(warnings.some((line) => line.includes('读取 skill「other」'))).toBe(true)
+  })
+
+  it('treats a snapshot without the complete flag as unknown, like an incomplete one', async () => {
+    // 宿主契约是「`complete !== true` ⇒ 清单未知」。只测显式 `false` 会放过 `=== false` 的写法：
+    // 不实现该协议的 provider 交出的 `undefined` 会被当成完整，整轮照常落地。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: ['demo'], mcps: [], showOfficialSkills: false },
+      agentSkills: ['demo'],
+      omitComplete: true,
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    expect(harness.shadowCalls).toEqual([])
+    expect(harness.states.get('a1')?.skillShadows.size).toBe(0)
+  })
+
+  it('lets the prompt suppression move on while a strict host holds the restriction back', async () => {
+    // `heldBackOnStrictHost` 的第一个入口：restriction 段跳过，但同一函数的 prompt 段必须照常执行，否则新进
+    // 隐藏集的 server 要等下一轮才撤说明段。隐藏集已空（策略解除）不算读短，必须照常下发空 deny 释放旧层。
+    const ctx = makeFakeCtx()
+    const toolNames = ['mcp__gbrain__search']
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      toolNames,
+      configuredServers: ['alpha', 'beta', 'gbrain'],
+      strictDeny: true,
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
+
+    // 第二轮：工具面读空 + 策略新禁 `alpha` ⇒ 走 catch 那条路锁存 `denyStrict`，并挂起 restriction。
+    toolNames.length = 0
+    harness.state.global = {
+      mode: 'blacklist',
+      skills: [],
+      mcps: ['alpha', 'gbrain'],
+      showOfficialSkills: false,
+    }
+    let rounds = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(rounds))
+    expect(harness.states.get('a1')?.denyStrict).toBe(true)
+    expect(harness.states.get('a1')?.promptKey).toBe('alpha,gbrain')
+
+    // 第三轮：`denyStrict` 已锁存，守卫在 attempt 之前命中 ⇒ restriction 不重建，
+    // 但 prompt 段当轮就要跟上（`beta` 新进隐藏集）。
+    harness.state.global = {
+      mode: 'blacklist',
+      skills: [],
+      mcps: ['alpha', 'beta', 'gbrain'],
+      showOfficialSkills: false,
+    }
+    rounds = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    // 净增两轮：held-back 这轮 MCP 段整段跳过、不置 `changed`，唯一信号源是 prompt 段那一行。
+    await vi.waitFor(() => expect(harness.rounds.length - rounds).toBeGreaterThanOrEqual(2))
+    expect(harness.restrictCalls).toHaveLength(1)
+    expect(harness.states.get('a1')?.promptKey).toBe('alpha,beta,gbrain')
+
+    // 第四轮：策略解除到空集 ⇒ 隐藏集为空，这不是「读短」⇒ 照常下发空 deny 释放旧层。
+    harness.state.global = {
+      mode: 'blacklist',
+      skills: [],
+      mcps: [],
+      showOfficialSkills: false,
+    }
+    rounds = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(rounds))
+    expect(harness.restrictReleased).toEqual(['mcp__gbrain__search'])
+    expect(harness.states.get('a1')?.mcpDeny).toEqual(new Set())
+    expect(harness.states.get('a1')?.promptKey).toBe('')
+  })
+
   it('retries one incomplete snapshot and recovers after a later notification', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     let complete = false
     const verifyCalls: Array<{ cwd?: string; scope?: unknown }> = []
     const harness = makeHarness({ agentSkills: ['demo'] })
@@ -906,12 +1626,11 @@ describe('installAgentHooks', () => {
     expect(harness.shadowCalls).toEqual(['demo'])
   })
   it('never throws out of agent/created, so session creation cannot fail', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness()
     harness.state.fail = true
     installAgentHooks(ctx, harness.deps)
-    // 必须 resolve（不 reject）：抛错会让会话创建失败。
-    // 侦测的是 ctx.logger.warn —— 这就是实现里用来「降级并留痕」的那条通道。
+    // 必须 resolve：抛错会让会话创建失败。侦测 `ctx.logger.warn` —— 实现里「降级并留痕」的通道。
     await expect(
       Promise.all(emitEvent(ctx, 'agent/created', { agent: harness.agent, source: 'session' })),
     ).resolves.toBeDefined()
@@ -920,7 +1639,7 @@ describe('installAgentHooks', () => {
 
 
   it('releases shadows and restrictions on agent/disposed', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({
       workspace: { skills: { demo: false }, mcps: { gbrain: false } },
     })
@@ -942,7 +1661,7 @@ describe('installAgentHooks', () => {
   })
 
   it('releases everything when the plugin unloads', async () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const harness = makeHarness({
       workspace: { skills: { demo: false }, mcps: { gbrain: false } },
     })
@@ -957,8 +1676,297 @@ describe('installAgentHooks', () => {
   })
 
   it('keeps working without a connection service', () => {
-    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const ctx = makeFakeCtx()
     const { deps } = makeHarness()
     expect(() => installAgentHooks(ctx, deps)).not.toThrow()
+  })
+})
+
+/**
+ * `planRound` 的两条放弃路径（清单不完整、可收窄集读不到）与 MCP 段的早退：放弃路径若改成
+ * 永久重试会挂住 `agent/created`，早退若被删掉会每轮自激复查，所以各自有一条断言轮数的用例。
+ */
+describe('planRound 的放弃路径与早退', () => {
+  it('retries a round whose tool face cannot name a single restrictable tool, exactly once', async () => {
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      toolFaceMissing: true,
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    // 可收窄集在读名册之前就被判空 ⇒ `rounds` 不增长，用 `snapshot` 实参数当信号：
+    // 单次预算 = 首试 + 一次重读 = 2。多一次是永久重试（挂死），少一次是根本不重读。
+    expect(harness.verifyCalls).toHaveLength(2)
+    expect(harness.restrictCalls).toEqual([])
+    expect(harness.shadowCalls).toEqual([])
+  })
+
+  it('does not read a neighbouring server name as if it were the denied one', async () => {
+    // 第三路按 `mcp__<server>__` 前缀匹配：少了结尾那条 `__`，`mcp__stitch2__b` 会把被禁的 `stitch` 算进名册
+    // ⇒ 凭空多出一个隐藏 server，重建后展开出的 deny 为空 ⇒ 旧层被释放、工具重新可见。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['stitch'], showOfficialSkills: false },
+      configuredServers: [],
+      toolNames: ['mcp__stitch2__b'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    expect(harness.restrictCalls).toEqual([])
+    expect(harness.states.get('a1')?.mcpHidden).toEqual([])
+    // 空隐藏集的规范化 key：没有要撤的 server，因此一次 `restrict` 都不该调。
+    expect(harness.states.get('a1')?.mcpKey).toBe('|deny=')
+  })
+
+  it('still seals skills and keeps the restriction when the roster read throws', async () => {
+    const ctx = makeFakeCtx()
+    // `ghost` 一开始就在黑名单里但不在清单，第一轮不贴封条；名册读失败那一轮它进清单，
+    // 本轮必须真的落一次地。只断言「一切不变」不够：改成「整轮放弃」时那些断言同样成立。
+    const agentSkills = ['demo']
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: ['demo', 'ghost'], mcps: ['gbrain'], showOfficialSkills: false },
+      agentSkills,
+      configuredServers: ['gbrain'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
+    expect(harness.shadowed).toEqual(new Set(['demo']))
+
+    // 名册读失败不是放弃路径：生产的 `configuredServers()` 两路各自 try/catch、只读短不抛错，这里那层
+    // try/catch 只作防御，命中时按「名册为空」继续（`state.mcpHidden` 与策略名前缀兜底），既不缩 deny、
+    // 也不把本轮 skill 侧一起挂住。
+    harness.failRoster()
+    agentSkills.push('ghost')
+    const rounds = harness.rounds.length
+    await fire(ctx, 'skills/change', {})
+    await vi.waitFor(() => expect(harness.rounds.length).toBeGreaterThan(rounds))
+    // 承重点：`ghost` 在这一轮被贴上 → 本轮确实落地了，不是「整轮放弃」。
+    expect(harness.shadowed).toContain('ghost')
+    expect(harness.states.get('a1')?.skillShadows.size).toBe(2)
+    expect(harness.restrictCalls).toHaveLength(1)
+    expect(harness.restrictReleased).toEqual([])
+    expect(harness.states.get('a1')?.mcpHidden).toEqual(['gbrain'])
+    // 这层防御自己的日志走 `deps.logger`（不是 `drainAgent` 兜底的 `ctx.logger`）。
+    expect(harness.warn.mock.calls.some(([line]) => String(line).includes('读不到 MCP server 名册'))).toBe(true)
+    expect(ctx.warnings.some((line) => line.includes('落地失败'))).toBe(false)
+  })
+
+  it('shares one re-read budget between an incomplete inventory and an unreadable tool face', async () => {
+    const ctx = makeFakeCtx()
+    // 第 1 次快照不完整 ⇒ 放弃；重读后完整但工具面两代全缺 ⇒ 第二次放弃。共用一份预算，所以 `verifyCalls`
+    // 恰好 2 条；两条原因各记一份预算会再排一轮。断言依赖「每轮只读一次清单」，将来多读一次时会假红。
+    const harness = makeHarness({ incompleteCalls: 1, toolFaceMissing: true })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.verifyCalls).toHaveLength(2)
+    expect(harness.restrictCalls).toEqual([])
+    expect(harness.shadowCalls).toEqual([])
+  })
+
+  // 带超时：改成「永不早退」会自激复查把事件循环占满，没有超时只能看到 worker 卡死。
+  it('runs exactly one round per notification when the restriction key is unchanged', { timeout: 5000 }, async () => {
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      configuredServers: ['gbrain'],
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.restrictCalls).toEqual([{ deny: ['mcp__gbrain__search'] }])
+
+    // 稳态：这一轮什么都没变，`applyMcpRestriction` 的 key 复用会挡住重复的 `restrict`，所以早退唯一可观测
+    // 的后果是「不再排下一轮」。改成「永不早退」时失败形态是自激挂死（promise 永不结算），不是断言失败。
+    const rounds = harness.rounds.length
+    await fire(ctx, 'tools/change', {})
+    expect(harness.rounds.length - rounds).toBe(1)
+    expect(harness.restrictCalls).toHaveLength(1)
+  })
+  it('reports the layer that refused to release, using its own wording', async () => {
+    // `releaseOne` 那句 `释放 ${label} 失败` 与两侧模块的 `撤销 … 失败` 必须彼此不同：同句会让
+    // 「哪一侧没接线」不可判。label 由调用点给，改错会让日志指向错误的一层。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      agentSkills: ['demo'],
+      global: { mode: 'blacklist', skills: ['demo'], mcps: [], showOfficialSkills: false },
+      shadowReleaseError: true,
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    // 卸载时释放失败：只记一条 warn，绝不把 `agent/disposed` 变成异常源。
+    await fire(ctx, 'agent/disposed', { agent: harness.agent })
+
+    const warnings = harness.warn.mock.calls.map((call) => String(call[0]))
+    // 措辞含 label：写死成任一固定层名都会让这条红。
+    expect(warnings.some((line) => line.includes('释放 skill shadow 失败'))).toBe(true)
+  })
+
+  it('reports an mcp restriction on its own layer name when it refuses to release', async () => {
+    // label 是按调用点给的三值契约（`skill shadow` / `mcp restriction` / `prompt suppression`）。
+    // 上一条只走 skill 侧，写死成 `'skill shadow'` 也全绿；两条合起来才钉住「label 不是常量」。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      rejectRestrictRelease: true,
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.restrictCalls).toHaveLength(1)
+
+    // 卸载时释放失败：只记一条 warn，且必须点名是 mcp restriction 这一层。
+    await fire(ctx, 'agent/disposed', { agent: harness.agent })
+
+    const warnings = harness.warn.mock.calls.map((call) => String(call[0]))
+    const release = warnings.find((line) => line.includes('释放 mcp restriction 失败'))
+    expect(release).toBeDefined()
+    // 原始错误文本必须留在日志里：只写「释放某某失败」会把唯一线索（哪条监听器炸了）丢掉。
+    expect(release).toContain('listener boom')
+  })
+
+  it('does not read a non-Error rejection as evidence of a host that validates deny names', async () => {
+    // 严格代的证据是一条抛出来的 `Error`：抛字符串时没有 `message`，识别必须失败并复抛，
+    // 否则 `denyStrict` 被一次性锁存，该 Agent 此后永久进入「读短即缩 deny」。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+      restrictThrow: 'names unknown global tool(s): mcp__gbrain__search',
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    // `drainAgent` 的兜底走 `ctx.logger`，落点是 `ctx.warnings`，不是 `deps.logger`。
+    expect(ctx.warnings.some((line) => line.includes('落地失败'))).toBe(true)
+    // 原始抛值必须原样进日志：去掉 `instanceof Error` 前置后识别会在 `undefined.includes`
+    // 上抛 `TypeError`，同样落进「落地失败」，只有这一条能看出线索被整段丢掉。
+    expect(ctx.warnings.some((line) => line.includes('names unknown'))).toBe(true)
+    expect(ctx.warnings.some((line) => line.includes('宿主校验 deny'))).toBe(false)
+    expect(harness.states.get('a1')?.denyStrict).toBe(false)
+    expect(harness.restrictCalls).toEqual([])
+  })
+
+  it('registers every prompt section with interpolation off', async () => {
+    // 正文里会出现 `{...}` 形态的普通文字：打开插值会当模板变量替换或缺参报错，每段都必须关掉。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: ['gbrain'], showOfficialSkills: false },
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    expect(harness.promptSections.length).toBeGreaterThan(0)
+    expect(harness.promptSections.every((section) => section.interpolate === false)).toBe(true)
+  })
+
+  it('treats an empty cwd as no workspace, instead of reading some other root', async () => {
+    // 空串 cwd 在宿主里出现过（headless / 未绑定目录）。当路径传下去会解析到进程当前目录，
+    // 凭空读进别人的工作区策略。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      cwd: '',
+      agentSkills: ['demo'],
+      global: { mode: 'blacklist', skills: [], mcps: [], showOfficialSkills: false },
+      workspace: { skills: { demo: false }, mcps: {} },
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+
+    expect(harness.shadowCalls).toEqual([])
+    expect(harness.shadowed.size).toBe(0)
+    // 整轮跳过 ⇒ 连清单都不该读：三条各钉一半，`verifyCalls` 是最早失守的那条。
+    expect(harness.verifyCalls).toEqual([])
+  })
+
+  it('ignores an agent/created payload without an agent, instead of throwing out of the listener', async () => {
+    // 形状早退：畸形载荷若走到 `cwdOf(null)`，`TypeError` 会穿出监听器，宿主的 `session.create` 就此失败。
+    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const harness = makeHarness({
+      global: { mode: 'blacklist', skills: [], mcps: [], showOfficialSkills: false },
+    })
+    installAgentHooks(ctx, harness.deps)
+    await expect(fire(ctx, 'agent/created', {})).resolves.toBeUndefined()
+    await expect(fire(ctx, 'agent/created', { agent: 'nope' })).resolves.toBeUndefined()
+    // 这条 warn 走 `ctx.logger`（`onCreated` 里用的是宿主 ctx，不是 `deps.logger`）。
+    expect(ctx.warnings.some((line) => line.includes('负载形状不符'))).toBe(true)
+    expect(harness.shadowCalls).toEqual([])
+  })
+
+  it('treats a whitespace-only cwd as no workspace too, not only an empty string', async () => {
+    // `'  '` 与 `''` 都是「没有工作区」。按 `!== ''` 判会让 `join('  ', '.dsh-scope.json')` 变成
+    // 相对路径 ⇒ 读进进程当前目录的策略。
+    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const harness = makeHarness({
+      cwd: '  ',
+      agentSkills: ['demo'],
+      global: { mode: 'blacklist', skills: ['demo'], mcps: [], showOfficialSkills: false },
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    // 创建期整轮跳过：连清单都不读。
+    expect(harness.verifyCalls).toEqual([])
+    expect(harness.shadowCalls).toEqual([])
+    expect(harness.shadowed.size).toBe(0)
+  })
+
+  it('passes a path with a trailing space through untouched, instead of trimming what it reads', async () => {
+    // 判空用 `trim()`，但不能用 trim 后的值：`/p ` 被改指向 `/p` 就读了另一个工作区（macOS 上
+    // 两者是不同路径）。这条钉「判空与取值分离」。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      cwd: '/proj ',
+      agentSkills: ['demo'],
+      global: { mode: 'blacklist', skills: ['demo'], mcps: [], showOfficialSkills: false },
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    await vi.waitFor(() => expect(harness.shadowCalls.length).toBeGreaterThan(0))
+    expect(harness.verifyCalls.length).toBeGreaterThan(0)
+    expect(harness.verifyCalls.every((call) => call.cwd === '/proj ')).toBe(true)
+    expect(harness.getCalls.every((call) => call.cwd === '/proj ')).toBe(true)
+  })
+
+  it('omits cwd when the agent has no working directory, so the host cannot guess one', async () => {
+    // 空 cwd 进到 `planRound` 后必须省略 `cwd`：宿主的 `dsh-skill-filesystem` 判的是 `cwd !== void 0`，空串会被
+    // `resolve('')` 解析成进程当前目录，读到别人的 `.dsh/skills`；与「此后只读全局策略」是一对。
+    const ctx = makeFakeCtx() as unknown as Context & FakeContext
+    const harness = makeHarness({
+      cwd: '',
+      agentSkills: ['demo'],
+      global: { mode: 'blacklist', skills: ['demo'], mcps: [], showOfficialSkills: false },
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    await fire(ctx, 'skills/change', {})
+    await vi.waitFor(() => expect(harness.shadowed.size).toBe(1))
+    expect(harness.verifyCalls.length).toBeGreaterThan(0)
+    expect(harness.verifyCalls.every((call) => call.cwd === undefined)).toBe(true)
+    // 读定义这条路同样必须省略 `cwd`：宿主对 `get` 也会 `resolve(cwd)`。
+    // `getCalls` 为空时 `every` 恒真，所以先断言确实读过定义。
+    expect(harness.getCalls.length).toBeGreaterThan(0)
+    expect(harness.getCalls.every((call) => call.cwd === undefined)).toBe(true)
+  })
+
+  it('falls back to the global policy on later rounds when the agent has no cwd', async () => {
+    // 创建期整轮跳过 ≠ 此后不管：空 cwd 的会话必须建 state，否则永远不进 `drainAgent`
+    // （状态链是唯一入口）。同时钉住「只读全局」：工作区把 `demo` 放开读进去就会解封。
+    const ctx = makeFakeCtx()
+    const harness = makeHarness({
+      cwd: '',
+      agentSkills: ['demo'],
+      global: { mode: 'blacklist', skills: ['demo'], mcps: [], showOfficialSkills: false },
+      workspace: { skills: { demo: true }, mcps: {} },
+    })
+    installAgentHooks(ctx, harness.deps)
+    await fire(ctx, 'agent/created', { agent: harness.agent, source: 'session' })
+    expect(harness.shadowCalls).toEqual([])
+    expect(harness.states.get('a1')).toBeDefined()
+
+    await fire(ctx, 'skills/change', {})
+    await vi.waitFor(() => expect(harness.shadowed.size).toBe(1))
+    // 全局黑名单落地；工作区的 `demo: true` 没有被读（空 cwd 当「没有工作区」）。
+    expect(harness.shadowed).toEqual(new Set(['demo']))
+    expect(harness.states.get('a1')?.policy?.workspace).toBeNull()
   })
 })

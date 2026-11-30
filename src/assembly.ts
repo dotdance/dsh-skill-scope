@@ -12,16 +12,10 @@ import { asRecord, readFunction } from './shared/unknown.ts'
 import { appendFileSync } from 'node:fs'
 
 /**
- * 真机排查用的可选追踪：设了 `DSH_SKILL_SCOPE_TRACE=<路径>` 才写文件，否则完全静默。
+ * 可选追踪：设了 `DSH_SKILL_SCOPE_TRACE=<路径>` 才写文件，否则完全静默。
  *
- * 存在理由：`ctx.logger.info` 在 daemon 形态下不进 stdout（本机实测），
- * 而「订阅是否真的建起来」这类判断只能靠外部可观测的落点。
- *
- * 同步写（`appendFileSync`）是刻意的：事件顺序是这段追踪唯一有价值的信息，
- * 异步排队会把「先订阅后推送」这类顺序证据打散。代价是每次写阻塞事件循环一瞬，
- * 因此仅在显式设了环境变量时启用。
- * 写失败**不静默**：第一次失败报一次 `process.emitWarning` 后整体停用，
- * 免得「开关看着生效、其实一个字都没写下来」。
+ * 用同步 `appendFileSync` 是因为事件顺序是这段追踪唯一的价值，异步排队会打散「先订阅后推送」的证据。
+ * 写失败第一次报 `process.emitWarning` 后整体停用，避免「开关生效了却一个字没写」。
  */
 let traceFailed = false
 function traceWatch(line: string): void {
@@ -40,28 +34,19 @@ function traceWatch(line: string): void {
 }
 
 /**
- * Host 半边的装配（设计 5.3 / 6.1 / 8.5）。
+ * Host 半边的装配。
  *
- * ## 为什么单独一个模块，而不是全塞进 `src/index.ts`
+ * 单独成模块：`src/index.ts` 的 `apply()` 拿到的 `Context` 是 cordis 的服务注入代理，读未在
+ * `inject` 声明的服务属性会抛错，`ctx.get(name)` 才是可选依赖的读法。这里集中「怎么从宿主 ctx
+ * 取服务」，其余模块只依赖结构性最小面，可被纯对象替身直接驱动。
  *
- * `src/index.ts` 的 `apply()` 拿到的 `Context` 是 cordis 的服务注入代理：
- * 读一个未在 `inject` 声明的服务属性会**抛错**，`ctx.get(name)` 才是可选依赖的读法。
- * 这里把「怎么从宿主 ctx 取服务」全部收在一个函数里，剩下四个模块
- * （policy / inventory / agent / routes）都只依赖**结构性最小面**，
- * 于是它们既能在真实宿主里跑，也能被纯对象替身直接驱动（现有单测就是这么做的）。
+ * 装配顺序有依赖：先建 `PolicyStore` 与 `AgentStates`（纯内存），再装 Agent 钩子（订 `agent/created`、
+ * `agent/disposed`、`skills/change`、`tools/change`（后两个是斜杠）），最后用
+ * `ctx.inject(['connection'], …)` 注册
+ * 路由，headless profile 没有 `connection` 时只跳过路由。
  *
- * ## 装配顺序（有依赖，勿打乱）
- *
- * 1. 先建 `PolicyStore` 与 `AgentStates`：两者都是纯内存对象，不读服务。
- * 2. 再装 Agent 钩子（`installAgentHooks`）：它要订 `agent/created`、`agent/disposed`、
- *    `skills/change`、`tools/change` 四个事件（后两个是**斜杠**，与宿主 emit 一致）。
- * 3. 最后注册路由：**用可选嵌套注入**（`ctx.inject(['connection'], …)`）。
- *    headless profile 没有 `connection` 时只跳过路由（设计 6.1），策略照旧生效。
- *
- * ## 设计依据
- *
- * - `inject = ['skills','tools','agents']` 是**硬依赖**：清单与执行都取不到替代（设计 5.1）。
- * - `connection` / `sessionQuery` / `agentPresets` 都是**可选**：缺了只降级对应功能。
+ * `inject = ['skills','tools','agents']` 是硬依赖；`connection` / `sessionQuery` / `agentPresets`
+ * 可选，缺了只降级对应功能。
  */
 
 /** 取服务的函数面（cordis `ctx.get`）。 */
@@ -74,31 +59,23 @@ export interface AssemblyContext extends ServiceGetter {
   on(event: string, listener: (...args: never[]) => unknown): () => void
   effect(callback: () => unknown): unknown
   /**
-   * 回调**可以返回 disposer**，而且这条返回值是「服务 churn 不重复注册」的全部依靠：
-   * cordis 在 `_unload` 里 `_disposables.clear().map(runDisposable)`（`lib/index.js:1397`）
-   * 先调它、再由 `_reload()`（`:1373`）重跑回调；不 return 就没有收手时机，同 path 二次注册
-   * 会被宿主 `webserver` 以 `duplicate exact route` 拒绝。
-   *
-   * 类型里必须显式写出返回值：写成 `() => void` 会让 `tsc` 对「删掉 return」毫无反应
-   * （实测 `tsc --noEmit` 仍 exit 0），等于把唯一要害从类型系统里抹掉。
+   * 回调**可以返回 disposer**，这条返回值是「服务 churn 不重复注册」的全部依靠：cordis 先调旧
+   * disposer 再重跑回调，不 return 就没有收手时机，同 path 二次注册会被宿主 `webserver` 以
+   * `duplicate exact route` 拒绝。返回值类型必须显式写出，写成 `() => void` 会让 `tsc` 对「删掉
+   * return」失明。
    */
   inject(names: readonly string[], callback: () => () => unknown): void
   logger: { info(message: string): void; warn(message: string): void }
 }
 
 /**
- * 读**已配置**的 MCP server 名（设计 4.3，**只读**）。两个来源合并、按首次出现去重：
+ * 读**已配置**的 MCP server 名（只读）。两个来源合并、按首次出现去重：`loader` 行里
+ * `@deepseek-ai/dsh-mcp-client` 的 `options.config.serverName`，以及 `mcpManager.list()`。
+ * 后者不可省：Settings 暴露的 `Config.servers` 挂在 manager 自己 fiber 下、不产生 loader 行，
+ * 只读 loader 会把这类 server 当成不存在（不收窄工具、也不撤 prompt 段落）；`list()` 里
+ * `configured: false` 是「已移除但清理失败」的残留记录，必须排除。
  *
- * 1. `loader` 行：`options.name === '@deepseek-ai/dsh-mcp-client'` 时的
- *    `options.config.serverName`。本插件历史上只有这一个来源。
- * 2. `mcpManager`：`list()` 里 `configured !== false` 的条目名。**这一条不是锦上添花**：
- *    manager 的 `Config.servers`（Settings 暴露的那条路径）直接挂在 manager 自己 fiber 下，
- *    **不产生 loader 行**，所以只读 loader 会把这类 server 当成不存在——既不收窄它的工具，
- *    也不撤它的 prompt 段落。`list()` 返回「配置项 → 注册项 → 已移除但残留清理失败的记录」，
- *    最后一类 `configured: false`，必须排除，否则会画出用户早就删掉的 server。
- *
- * 两处都只读；任一来源读不到就少几行只读项，不影响可关闭项的正确性。
- * **绝不抛错**：这条异常会冒到路由层，让整条只读接口变成 `路由处理失败`。
+ * 任一来源读不到就少几行只读项，**绝不抛错**：异常冒到路由层会让整条接口变成「路由处理失败」。
  */
 export function readConfiguredServers(getter: ServiceGetter): () => Promise<string[]> {
   return async (): Promise<string[]> => {
@@ -141,12 +118,7 @@ function readLoaderServerNames(getter: ServiceGetter): string[] {
   }
 }
 
-/**
- * `mcpManager.list()` 里仍被配置的 server 名；manager 未挂载（headless 老配置）时返回空数组。
- *
- * 只取 `configured !== false`：`list()` 还会带出「条目已移除、但实例没能确认关闭」的残留记录，
- * 那些名字不该出现在面板里，也不该被当成可收窄对象。
- */
+/** `mcpManager.list()` 里仍被配置的 server 名；manager 未挂载时返回空数组。 */
 function readManagerServerNames(getter: ServiceGetter): string[] {
   try {
     const manager = getter.get('mcpManager')
@@ -176,40 +148,17 @@ function serverNamesOfViews(views: unknown): string[] {
 /**
  * 订阅 `mcpManager.watch(signal)`，在**配置的 server 名集合**变化时回调一次。
  *
- * ## 为什么需要这条订阅
+ * 必要性：只读函数保证读到的是最新值，但没人告诉插件该重读了。Settings 里增删 MCP server 只改
+ * manager 的 `Config`，既不产生 loader 行也不发 `tools/change`（那是工具注册表事件），没有这条边
+ * 就要等新会话才生效。只在名字集合真的变了才落地：`watch()` 也推「连接中 → 已连接」这类与可见性
+ * 无关的变化，而重落地要重写 prompt 段落、重算每个 live agent 的收窄面；首个快照作基线，相等不回调。
  *
- * 只读函数（`readConfiguredServers`）保证「读的时候一定是最新的」，但没人告诉插件「该重读了」。
- * Settings 里新增/删除 MCP server 只改 manager 的 `Config`：不产生 loader 行，
- * 也不发 `tools/change`（那个事件说的是工具注册表变了，不是 server 配置变了）。
- * 没有这条边，用户加完 server 要等新会话才生效——面板上却已经能看到它，是明显的自相矛盾。
- *
- * ## 为什么只比「名字集合」而不是每次通知都重落地
- *
- * `watch()` 的推送时机是「状态或条目变化」（连接中 → 已连接 → 重连），状态变化与可见性无关。
- * 重落地会重写 prompt 段落、重算每个 live agent 的收窄面，代价不小；
- * 只在名字集合真的变了（新增/删除 server）才做一次。
- *
- * ## 约定
- *
- * - 首个快照视为「订阅时的现状」：先读一次 `list()` 做基线，相等就不回调 ——
- *   否则每次插件加载都会白做一次全量重落地。
- * - **必须用 `ctx.inject(['mcpManager'], …)` 订阅**，不能在 `assemble()` 里直接
- *   `ctx.get('mcpManager')`：本插件在 profile 里排在 `mcp-manager` 之前装配，
- *   同步读到的永远是 `undefined`（真机实测：`manager=undefined watch=absent`，
- *   而同一时刻后挂载的探针插件已经能 `get` 到 object）。那样订阅会**静默不建立**，
- *   功能看起来"实现了"、测试也全绿（替身直接返回 manager），线上却毫无作用。
- * - 取不到 `mcpManager` 或它没有 `watch`（老 profile / headless）：返回 no-op，静默降级。
- * - `onChange` 的异常只 warn：这是收敛动作，不能反过来影响 manager 的生命周期。
- *
- * @param ctx - 装配 ctx（只用 `get` 与 `logger`）
- * @param onChange - 名字集合变化后的回调；同一时刻最多一个在跑
- * @returns 中止订阅的 disposer
+ * **必须用 `ctx.inject(['mcpManager'], …)` 订阅**：本插件在 profile 里排在 `mcp-manager` 之前装配，
+ * 同步 `ctx.get('mcpManager')` 永远读到 `undefined`，订阅会静默不建立。取不到 manager 或它没有
+ * `watch` 时返回 no-op；`onChange` 异常只 warn，不能反过来影响 manager 生命周期。
  */
 export function watchManagerServers(ctx: AssemblyContext, onChange: () => Promise<void>): () => void {
-  /*
-   * 每一代订阅一个自己的 controller：`mcpManager` 被替换时 cordis 会先跑旧回调的 disposer
-   * 再跑新的，两代不能共用同一个 signal（旧的一 abort，新的订阅就跟着哑掉）。
-   */
+  // 每代订阅一个自己的 controller：两代共用 signal 时，旧的一 abort 新的也跟着哑掉。
   const controllers = new Set<AbortController>()
   ctx.inject(['mcpManager'], () => {
     const manager = asRecord(ctx.get('mcpManager'))
@@ -219,8 +168,7 @@ export function watchManagerServers(ctx: AssemblyContext, onChange: () => Promis
 
     const controller = new AbortController()
     controllers.add(controller)
-    // 用**排序后**的名字拼接做比较键：`watch()` 推的是「配置文档顺序 + 注册项」的全量列表，
-    // 用户在 Settings 里调整条目顺序不会改变可见性，不该触发重落地。
+    // 比较键排序：`watch()` 推的是配置文档顺序的全量列表，调条目顺序不改变可见性。
     const key = (views: unknown): string => serverNamesOfViews(views).sort().join('\u0000')
     let last = readManagerServerNames(ctx).sort().join('\u0000')
     void (async () => {
@@ -233,11 +181,8 @@ export function watchManagerServers(ctx: AssemblyContext, onChange: () => Promis
           if (next === last) continue
           try {
             await onChange()
-            /*
-             * **成功之后才推进基线**：`onChange` 抛错时 `last` 保持旧值，下一次同名推送会重试。
-             * 反过来（先推进再回调）会让一次失败把这个名字集合永久标成「已落地」，
-             * 而 warn 里承诺的重试永远不会发生。
-             */
+            // **成功之后才推进基线**：抛错时 `last` 保持旧值、下次推送重试；先推进再回调会把
+            // 一次失败永久标成「已落地」。
             last = next
             traceWatch('relaunched')
           } catch (error) {
@@ -266,12 +211,7 @@ export function watchManagerServers(ctx: AssemblyContext, onChange: () => Promis
   }
 }
 
-/**
- * 取 `fetch.register` 面（设计 6.1）。
- *
- * `connection` 是可选服务：headless profile 里没有它。**用 `ctx.get` 读**，
- * 不能读属性（未声明的服务属性会抛错）。拿不到就返回 `null`，路由整体跳过。
- */
+/** 取 `fetch.register` 面。`connection` 是可选服务，**用 `ctx.get` 读**（读属性会抛错）；拿不到返回 `null`。 */
 export function readFetchRegister(ctx: AssemblyContext): FetchRegisterFace | null {
   const connection = asRecord(ctx.get('connection'))
   if (connection === null) return null
@@ -287,19 +227,10 @@ export function readFetchRegister(ctx: AssemblyContext): FetchRegisterFace | nul
 /**
  * 造一个**按 Agent 惰性解析作用域**的服务面代理（skill 注册面与工具收窄面同形）。
  *
- * 为什么必须是代理而不能一次性取好：`dsh-skill` 的 `register()` 用 `scopeOf(this.ctx)`
- * 决定落到哪一层（`dsh-skill/lib/index.js:195`）。作用域由**被调用的服务实例**决定，
- * 因此只有 `agent.ctx.get('skills')` 取到的实例才是该 Agent 的作用域层。
- * 注册期还不知道会是哪个 agent，所以这里把解析推迟到每次调用。
- *
- * skill 侧调 `register(skill)`、工具侧调 `restrict({ deny })`、prompt 侧调 `section(definition)`，
- * 三者除了服务名与方法名之外**逐段相同**（连两条 fail-open 警告的措辞都对齐），
- * 所以用一份实现参数化：三份副本一旦分叉，会出现「skill 落不下去但工具收窄安静地落到
- * 错的层」这类只在一侧复现的缺陷。
- *
- * 取不到 agent 作用域服务时返回 no-op disposer 并记 warning：
- * 落地失败是功能降级，但**绝不能**让 `agent/created` 的监听器抛错
- * （该事件的监听器抛错会让会话创建失败）。
+ * 必须推迟到每次调用：`dsh-skill` 的 `register()` 用 `scopeOf(this.ctx)` 决定落到哪一层，作用域由
+ * **被调用的服务实例**决定，注册期还不知道是哪个 agent；三个面除服务名与方法名外逐段相同，用一份
+ * 实现参数化。取不到服务时返回 no-op 并 warn：**绝不能**让 `agent/created` 的监听器抛错（抛错会让
+ * 会话创建失败），降级的是功能。
  */
 function makeScopedService(
   logger: { warn(message: string): void },
@@ -341,12 +272,8 @@ function makeScopedTools(logger: { warn(message: string): void }): ScopedToolsFa
 /**
  * prompt 段落面（`section(definition, agent)` + `sectionOrder(name, agent)`）。
  *
- * `section` 与另外两个面逐段相同，直接复用 `makeScopedService`；`sectionOrder` 是本插件
- * 唯一需要从宿主**读值**的服务方法（段落 `order` 必须取自 `getSectionOrder('MCP_SERVERS')`，
- * 硬编码 `3100` 会在宿主调整 `SECTION_ORDERS` 后静默错位）。
- *
- * 读不到就返回 `null` 而不抛：调用方退化为 `0`，段落位置变但文本仍然顶掉全局那份——
- * 覆盖是功能本体，排序只是修饰。
+ * `sectionOrder` 是本插件唯一从宿主**读值**的方法：`order` 必须取自 `getSectionOrder`，硬编码宿主
+ * 常量会在 `SECTION_ORDERS` 调整后静默错位。读不到返回 `null`，调用方退化为 `0`。
  */
 function makeScopedPrompt(logger: { warn(message: string): void }): ScopedPromptFace {
   return {
@@ -365,10 +292,7 @@ function makeScopedPrompt(logger: { warn(message: string): void }): ScopedPrompt
   }
 }
 
-/**
- * 从 agent 的 ctx 取一个服务实例。
- * `agent` 形状不符（缺 `ctx.get`）时返回 `null`，由调用方降级。
- */
+/** 从 agent 的 ctx 取一个服务实例；`agent` 形状不符时返回 `null`，由调用方降级。 */
 function readScopedService(agent: unknown, serviceName: string): unknown {
   const agentCtx = asRecord(agent)?.['ctx']
   const get = readFunction(agentCtx, 'get')
@@ -388,12 +312,8 @@ export interface Assembly {
   disposeHooks: () => void
   disposeRoutes: () => Promise<void>
   /**
-   * 「策略保存后对该会话立刻重新落地」入口（设计 `docs/design.md` §3.7「保存驱动」那条边）。
-   *
-   * 保存走 `fs.writeFile`，不发 `skills/change` / `tools/change`，所以这条路径**必须**由
-   * 保存成功的一方显式调用；否则同一会话里改策略只有等新会话才生效（用户实测缺陷）。
-   * 实现方（路由）必须吞掉它的异常并 warn：重新落地是**尽力而为**的收敛动作，
-   * 绝不能因为它的异常把「策略已成功写入磁盘」这个事实回报成保存失败。
+   * 「策略保存后立刻重新落地」入口：保存走 `fs.writeFile`，不发 `skills/change` / `tools/change`，
+   * 所以**必须**由保存成功的一方显式调用。实现方吞掉异常只 warn，不能把「策略已写入磁盘」回报成保存失败。
    */
   reapplyAfterSave: () => Promise<void>
 }
@@ -405,11 +325,10 @@ export interface AssembleDeps {
 }
 
 /**
- * 装配 Host 半边。返回可释放的句柄（`disposeHooks` / `disposeRoutes`）。
+ * 装配 Host 半边，返回可释放的句柄（`disposeHooks` / `disposeRoutes`）。
  *
- * **失败一律 fail-open**：任一可选环节（loader / connection / sessionQuery）不可用时
- * 只降级该环节并记 warning，绝不让插件加载失败——否则一个诊断信息会把整个 harness 拖下水。
- * 唯一允许抛错的是硬依赖缺失（`skills` / `tools` / `agents`），那由 `inject` 保证不会发生。
+ * **失败一律 fail-open**：可选环节（loader / connection / sessionQuery）不可用时只降级并 warn，
+ * 不让插件加载失败。只有硬依赖缺失（`skills` / `tools` / `agents`）才算错，那由 `inject` 保证不会发生。
  */
 export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembly {
   const store = deps.store ?? new Store({ logger: ctx.logger, ...(deps.lock === undefined ? {} : { lock: deps.lock }) })
@@ -418,16 +337,14 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
   const skills = ctx.get('skills') as SkillsServiceLike | undefined
   const tools = ctx.get('tools') as McpToolFace | undefined
 
-  // 硬依赖缺失时只记 warning 并继续：`inject` 已保证它们到场，
-  // 但测试替身与未来的降级 profile 可能不带，此处不抛错（fail-open）。
+  // 硬依赖缺失时只 warn 不抛错：`inject` 已保证到场，但测试替身与降级 profile 可能不带。
   const safeSkills: SkillsServiceLike = skills ?? { snapshot: async () => ({ skills: [], complete: false }) }
-  // 空对象而不是造一代假面：`McpToolFace` 的成员全部可选（宿主跨代漂移，见
-  // `src/inventory/mcp.ts`），缺省即「本代成员一个都没有」，探测层随后按未知代降级并 warn。
+  // 空对象而不是造一代假面：`McpToolFace` 成员全部可选（宿主跨代漂移），缺省即「本代一个都没有」。
   const safeTools: McpToolFace = tools ?? {}
 
   const configuredServers = readConfiguredServers(ctx)
 
-  // --- Agent 钩子（设计 5.3：只在 agent/created 与清单变化时落地） ---
+  // --- Agent 钩子：只在 agent/created 与清单变化时落地 ---
   const hookCtx: HookContextLike = {
     on: (event, listener) => ctx.on(event, listener as (...args: never[]) => unknown),
     effect: (callback) => ctx.effect(callback),
@@ -440,8 +357,7 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
     skills: safeSkills,
     tools: safeTools,
     configuredServers,
-    // 两个 scoped 面都**按 agent 惰性解析**：作用域由被调用的服务实例决定，
-    // 注册期还不知道 agent，见 makeScopedSkills 的说明。
+    // 两个 scoped 面都按 agent 惰性解析：注册期还不知道 agent（见 makeScopedService）。
     scoped: makeScopedSkills(ctx.logger),
     scopedTools: makeScopedTools(ctx.logger),
     prompt: makeScopedPrompt(ctx.logger),
@@ -449,14 +365,7 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
   }
   const disposeHooks = installAgentHooks(hookCtx, hookDeps)
 
-  /**
-   * 保存后重新落地的**尽力而为**包装。
-   *
-   * 为什么在这里兜底而不是让路由自己 try/catch：两个保存路由（global / workspace）
-   * 都需要同一份语义，漏掉一处就会让「保存成功但没生效」重新出现。失败只 warn：
-   * 策略**已经**写进磁盘了，把重新落地的异常上报成保存失败会让用户重试，
-   * 而重试的是同一个已经成功的写入。
-   */
+  // 保存后重新落地的**尽力而为**包装：两个保存路由需要同一份语义。失败只 warn，策略**已经**落盘。
   const reapplyAfterSave = async (): Promise<void> => {
     try {
       await disposeHooks.reapply()
@@ -465,12 +374,7 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
     }
   }
 
-  /*
-   * 配置变化驱动：Settings 里新增/删除 MCP server 之后立刻重新落地一次。
-   *
-   * 与 `reapplyAfterSave` 分开写而不是复用它：那条的 warn 文案说「保存后」，
-   * 而这里根本没有保存动作，混用会让日志把「用户在 Settings 改了 server」误报成保存路径。
-   */
+  // 配置变化驱动：与 `reapplyAfterSave` 分开写，那条的 warn 文案说「保存后」，混用会误报成保存路径。
   ctx.effect(() =>
     watchManagerServers(ctx, async () => {
       ctx.logger.info('dsh-skill-scope: MCP server 配置变化，重新落地可见性')
@@ -478,7 +382,7 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
     }),
   )
 
-  // --- 路由（设计 6.1：connection 可选嵌套注入） ---
+  // --- 路由：connection 可选嵌套注入 ---
   const routeDeps: RouteDeps = {
     store,
     states,
@@ -486,10 +390,9 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
     tools: safeTools,
     configuredServers,
     logger: ctx.logger,
-    // `resolveSession` 只需 `get` + `logger.warn`；`AssemblyContext` 两者都有，
-    // 因此 `ctx` 本身就直接满足该接口，不必再包一层转发对象。
+    // `resolveSession` 只需 `get` + `logger.warn`，`ctx` 本身即满足该接口。
     ctx,
-    // 保存路由在写入成功后调用它，补齐设计 `docs/design.md` §3.7 那条「策略变化由保存驱动」的边。
+    // 保存路由写入成功后调用，补齐「策略变化由保存驱动」这条边。
     reapplyAfterSave,
   }
 
@@ -498,31 +401,15 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
     const fetchRegister = readFetchRegister(ctx)
     if (fetchRegister === null) {
       ctx.logger.warn(`dsh-skill-scope: connection 服务在册但没有 fetch.register，路由未注册（策略仍生效）`)
-      // 类型要求回调**必须**返回 disposer（见 `AssemblyContext.inject` 的注释）：这条
-      // fail-open 分支没有东西可释放，返回 no-op 也胜过返回 undefined —— 后者会让
-      // `tsc` 对整条契约失明。
+      // 类型要求回调必须返回 disposer（见 `AssemblyContext.inject`）：fail-open 分支返回 no-op。
       return () => {}
     }
     const release = registerRoutes(ctx, routeDeps, fetchRegister)
     /*
-     * **必须 return 这个释放函数**（cordis 会收下回调的返回值）。
-     *
-     * 归因要说准：**释放**发生在 `_setEpoch` → `_unload()`（`lib/index.js:1396-1416`：
-     * `this._disposables.clear().map(runDisposable)`），**重跑**发生在 `_reload()`
-     * （`:1373-1395`：`await Promise.resolve()` → 比对 `this._runner.epoch` → `_execute`）。
-     * 两者由 `this.inertia` 串行化，顺序是「先调旧 disposer，再跑新回调」（真 cordis
-     * + 本文件实现的探针日志：`disposer(#1) invoked` 先于 `run#2`）。
-     *
-     * 不 return 的话，`connection` 重连一次就等于同 path 二次注册，宿主 webserver 直接抛
-     * `webserver: duplicate exact route "…"`（`dsh-host-webserver/lib/index.js:375`）。
-     *
-     * 幂等包一层：`src/index.ts` 的 `ctx.effect(() => assembly.disposeRoutes)` 也会在卸载
-     * 时调它，与 cordis 的自动调用可能撞在一次卸载上。宿主对重复 dispose 是否幂等不该
-     * 成为我们的依赖（实测第二次是 no-op，但那是实现细节）。
-     *
-     * `released` **必须留在回调体内**：每次 churn 重跑都是新闭包，旧闭包的 `released` 已由
-     * `_unload` 置真。把它提到 `assemble` 作用域就只有第一次生效 —— churn 后新注册的 4 条
-     * 路由永远释放不掉（`tests/assembly.spec.ts` 的 `survives a connection churn` 守这条）。
+     * **必须 return 这个释放函数**：cordis 在服务 churn 时先调旧 disposer 再重跑回调，
+     * 不 return 就等于同 path 二次注册，宿主 webserver 直接抛 `webserver: duplicate exact route`。
+     * 幂等包一层是因为 `src/index.ts` 的 effect 卸载时也会调它，可能撞在一次卸载上。
+     * `released` **必须留在回调体内**：每次 churn 都是新闭包，提到外层就只有第一次生效。
      */
     let released = false
     const dispose = async (): Promise<void> => {
@@ -535,11 +422,9 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
   })
 
   /*
-   * `disposeRoutes` 必须是**转发函数**，不能直接返回这个 `let` 的值：
-   * `ctx.inject` 的回调在微任务里才跑（cordis `Fiber._reload()` 首句
-   * `await Promise.resolve()`），所以本函数同步 return 时它还是初始的 no-op。
-   * 交出去的是值就等于永久交出 no-op ⇒ 卸载不释放路由，重载时同 path 二次注册被宿主
-   * 拒绝，新实例一条路由都没有（面板整片 404 到重启）。转发函数在调用时才读 `let`。
+   * `disposeRoutes` 必须是**转发函数**，不能直接返回这个 `let` 的值：`ctx.inject` 的回调在
+   * 微任务里才跑，同步 return 时它还是初始的 no-op。直接交值等于永久交出 no-op ⇒ 卸载不释放路由，
+   * 重载时同 path 二次注册被宿主拒绝，面板整片 404 到重启。
    */
   return {
     store,

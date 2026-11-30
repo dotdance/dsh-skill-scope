@@ -12,66 +12,75 @@ const definition = {
   invocation: { modelInvocable: true, userInvocable: true },
 }
 
-/**
- * 搭一套替身：`skills.get` / `skills.snapshot` 从 `definitions` 读，
- * `scoped.register` 记进 `registered`，返回的 disposer 记进 `released`。
- */
-function makeDeps(definitions: Record<string, Record<string, unknown>>, options: { hostScope?: unknown } = {}) {
+/** 替身复现两条真实机制：遮蔽=注册同名副本且 `modelInvocable` false（`snapshot()` 仍列名）；层索引按对象身份查。 */
+function makeDeps(
+  definitions: Record<string, Record<string, unknown>>,
+  options: {
+    hostScope?: unknown
+    missingInvocation?: string[]
+    /** 这些名字的 `scoped.register` 抛错；可变，用例可事后 `allow(name)` 让下一轮成功。 */
+    registerThrows?: string[]
+    /** 这些名字的 `skills.get` 抛错；可变，配合 `allowGet(name)` 钉住「下轮重试」。 */
+    getThrows?: string[]
+    snapshotThrows?: boolean
+  } = {},
+) {
   const registered: Array<Record<string, unknown>> = []
   const released: string[] = []
   const warnings: string[] = []
-  /**
-   * 已被成功遮蔽的名字。真实机制：遮蔽 = 注册一份**同名副本**并把 `modelInvocable`
-   * 置 false，`snapshot()` **仍会列出这个名字**（`dsh-skill` 的 `collect()` 只按名字去重），
-   * 只是 `invocation.modelInvocable` 变成 false。
-   *
-   * 替身必须复现「名字还在、标记变了」这一点 —— 若替身让名字**消失**，就会放过
-   * 「用名字存在性当判据」这类错误（本插件历史上一度如此，导致复验恒判泄漏）。
-   */
+  /** 已被成功遮蔽的名字。 */
   const shadowed = new Set<string>()
-  /** 被「别的插件」抢先注册、导致我们的注册被同层先到先得静默丢弃的名字。 */
+  /** 被别的插件抢先注册（同层先到先得），我们的注册被静默丢弃的名字。 */
   const rejected = new Set<string>()
-  /**
-   * 宿主原始 agent 对象本体。只有 `snapshot({ scope })` 传的**就是它**，才返回 Agent 层
-   * 的真实读数；传别的对象（哪怕是字段相同的替身）只返回全局层，遮蔽一律读成未生效。
-   *
-   * 为什么替身必须复现这件事：`dsh-scope` 的层索引**全按对象身份**
-   * （`peek(scope)` 用 `this.scoped.get(scope)`；`scopeChainOf(key)` 用 `scopeParents`
-   * WeakMap，`dsh-scope/lib/index.js:151-152`、`:239`、`:276-280`）。替身若忽略 `scope`
-   * 参数而恒返回同一结果，**这个真根因在单测里就完全不可观测**——事实上它正是这样
-   * 躲过了 208 条全绿用例。缺省 `undefined` 时退化为「永远读 Agent 层」，兼容旧用例。
-   */
+  /** 释放时抛错的名字（模拟 disposer 失败）。 */
+  const failing = new Set<string>()
+  /** 每个名字被 `get` 的次数，用于验证「只对新名字读定义」。 */
+  const looked = new Map<string, number>()
+  /** 快照里省略 `invocation` 的名字（复验的「不知道」分支）。 */
+  const missingInvocation = options.missingInvocation ?? []
   const hostScope = options.hostScope
 
+  const getThrows = new Set(options.getThrows ?? [])
   const skills: ShadowSkillsFace = {
-    // ShadowSkillsFace 继承 SkillsServiceLike，所以 snapshot 也必须存在（复验路径用）。
     async snapshot(call: { cwd?: string; scope?: unknown } = {}) {
+      if (options.snapshotThrows === true) throw new Error('snapshot boom')
       const readingAgentLayer = hostScope === undefined ? true : call.scope === hostScope
       return {
         skills: Object.values(definitions).map((row) => {
           const name = String(row['name'])
           return {
             name,
-            // 读了「非 Agent 层」时，遮蔽看不见 ⇒ 一律可调用。
-            invocation: { modelInvocable: !(readingAgentLayer && shadowed.has(name)) },
+  // 读非 Agent 层时遮蔽看不见 ⇒ 一律可调用；
+  // `missingInvocation` 的名字省略 `invocation`（宿主理论上不会这么给），复验不能把「不知道」当成「没泄漏」。
+            ...(missingInvocation.includes(name)
+              ? {}
+              : { invocation: { modelInvocable: !(readingAgentLayer && shadowed.has(name)) } }),
           }
         }),
         complete: true,
       }
     },
     async get(name: string) {
+      looked.set(name, (looked.get(name) ?? 0) + 1)
+      if (getThrows.has(name)) throw new Error(`get boom: ${name}`)
       return definitions[name]
     },
   }
 
+  const registerThrows = new Set(options.registerThrows ?? [])
+  /* 每次 `register` 尝试都记一笔（含失败）；只记成功的会把重试藏掉。 */
+  const attempts: string[] = []
+
   const scoped: ScopedSkillsFace = {
     register(skill) {
       const name = String(skill['name'])
-      // 同层先到先得：该名字已在同一 Agent 层 ⇒ 静默丢弃，返回 no-op disposer。
+      attempts.push(name)
+      if (registerThrows.has(name)) throw new Error(`register boom: ${name}`)
       if (rejected.has(name)) return () => {}
       registered.push(skill)
       shadowed.add(name)
       return () => {
+        if (failing.has(name)) throw new Error('dispose boom')
         released.push(name)
         shadowed.delete(name)
       }
@@ -83,483 +92,497 @@ function makeDeps(definitions: Record<string, Record<string, unknown>>, options:
     scoped,
     registered,
     released,
+    shadowed,
     warnings,
-    /** 与上面 `warnings` 同源：测试断言直接读 `warnings` 数组。 */
+    looked,
+    attempts,
+    allow: (name: string) => registerThrows.delete(name),
+    allowGet: (name: string) => getThrows.delete(name),
     logger: { warn: (m: string) => warnings.push(m) },
-    /** 让 `name` 表现为「已被别的插件抢先占用同一层」。 */
     reject: (name: string) => rejected.add(name),
-    /** 宿主对象本体；用例把它当 `scopeOf` 传入，替身据此判定是否读到 Agent 层。 */
+    failRelease: (name: string) => failing.add(name),
     hostScope,
   }
 }
+
+/** 每轮都新建空状态时的公共输入（不含 denied/present/applied 这些逐轮变化的字段）。 */
+function baseInput(deps: ReturnType<typeof makeDeps>) {
+  return {
+    skills: deps.skills,
+    scoped: deps.scoped,
+    cwd: '/x',
+    agent: { id: 's1' },
+    serial: <T,>(op: () => Promise<T>) => op(),
+    logger: deps.logger,
+  }
+}
+
+const EMPTY = new Map<string, () => void>()
+
 describe('applySkillShadow', () => {
   it('registers a full copy of the definition, changing only modelInvocable', async () => {
-    const { skills, scoped, registered, logger } = makeDeps({ demo: definition })
-    const handle = await applySkillShadow({
-      skills,
-      scoped,
-      cwd: '/x',
-      agent: { id: 's1' },
-      hidden: ['demo'],
-      serial: (op) => op(),
-      logger,
+    const deps = makeDeps({ demo: definition })
+    const result = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo'],
+      present: ['demo'],
+      applied: EMPTY,
     })
-    expect(handle.applied).toEqual(['demo'])
-    expect(registered[0]).toEqual({ ...definition, invocation: { modelInvocable: false, userInvocable: true } })
-    expect(registered[0]?.['content']).toBe('BODY')
+    expect(result.registered).toEqual(['demo'])
+    expect([...result.applied.keys()]).toEqual(['demo'])
+    // 原样复制定义，只改 `invocation`，其它字段一个字都不许动。
+    expect(deps.registered[0]).toEqual({ ...definition, invocation: { modelInvocable: false, userInvocable: true } })
+    expect(deps.registered[0]?.['content']).toBe('BODY')
   })
 
-  it('releases the previous shadow before registering again', async () => {
-    const { skills, scoped, registered, released, logger } = makeDeps({ demo: definition })
-    const deps = { skills, scoped, cwd: '/x', agent: { id: 's1' }, serial: <T>(op: () => Promise<T>) => op(), logger }
-    const first = await applySkillShadow({ ...deps, hidden: ['demo'] })
-    const second = await applySkillShadow({ ...deps, hidden: [], previous: first.release })
-    expect(released).toEqual(['demo'])
-    expect(second.applied).toEqual([])
-    expect(registered).toHaveLength(1)
+  it('treats a non-object invocation as unknown instead of spreading its indices', async () => {
+    /* 非对象 `invocation` 被当 `Record` 展开会多出索引脏键，而 `userInvocable` 仍为 true，别的断言看不出来。 */
+    for (const invocation of [[], 'nope', 7]) {
+      const odd = {
+        name: 'odd',
+        description: 'd',
+        content: 'BODY',
+        path: '/x/odd/SKILL.md',
+        whenToUse: 'w',
+        resourceBase: '/x/odd',
+        invocation,
+      }
+      const deps = makeDeps({ odd })
+      const result = await applySkillShadow({
+        ...baseInput(deps),
+        denied: ['odd'],
+        present: ['odd'],
+        applied: EMPTY,
+      })
+      expect(result.registered).toEqual(['odd'])
+      expect(deps.registered[0]?.['invocation']).toEqual({ modelInvocable: false, userInvocable: true })
+    }
   })
 
-  it('warns but keeps the other shadows when one skill cannot be hidden', async () => {
-    // 「少关一个」是常态（同层先到先得被别的插件抢占），不是异常。
-    // 此时**不能**回滚全部遮蔽：抛错会冒到 `agent/created` 的 catch 而 fail-open
-    // ⇒ 一个 skill 都关不上，比少关一个严重得多。故降级为 warning + 保留其余项。
-    const { skills, scoped, released, warnings, logger, reject } = makeDeps({
-      demo: definition,
-      other: { ...definition, name: 'other' },
+  it('normalises a missing invocation to userInvocable: true, not to false', async () => {
+    /* `!== false` 兼管显式 false 与缺字段归一 true；写成 `=== true` 会让没写 `invocation` 的 skill 丢掉 `/name` 入口。 */
+    const bare = {
+      name: 'bare',
+      description: 'd',
+      content: 'BODY',
+      path: '/x/bare/SKILL.md',
+      whenToUse: 'w',
+      resourceBase: '/x/bare',
+    }
+    const deps = makeDeps({ bare })
+    const result = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['bare'],
+      present: ['bare'],
+      applied: EMPTY,
     })
-    // 让 `demo` 表现为「已被同层的别的插件抢占」⇒ 我们的注册被静默丢弃、遮蔽不生效。
-    reject('demo')
-    const handle = await applySkillShadow({
-      skills,
-      scoped,
-      cwd: '/x',
-      agent: { id: 's1' },
-      hidden: ['demo', 'other'],
-      serial: (op) => op(),
-      logger,
+    expect(result.registered).toEqual(['bare'])
+    expect(deps.registered[0]?.['invocation']).toEqual({ modelInvocable: false, userInvocable: true })
+  })
+
+  it('skips the one name the host refuses to register, and keeps the rest of the round', async () => {
+    /* `register` 抛错只跳过该名字：上抛会让本轮 `applied` 整张丢掉，下轮同层重名只能拿到空 disposer。 */
+    const deps = makeDeps(
+      { a: { ...definition, name: 'a' }, b: { ...definition, name: 'b' }, c: { ...definition, name: 'c' } },
+      { registerThrows: ['b'] },
+    )
+    const result = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['a', 'b', 'c'],
+      present: ['a', 'b', 'c'],
+      applied: EMPTY,
+    })
+    expect(result.registered).toEqual(['a', 'c'])
+    expect([...result.applied.keys()]).toEqual(['a', 'c'])
+    expect(deps.shadowed).toEqual(new Set(['a', 'c']))
+    // 只断言日志前缀：`已保留其余 N 项` 的 N 是失败瞬间的中间值，锁死数字会把文案改进判成回归。
+    expect(deps.warnings.some((line) => line.includes('注册 skill「b」的遮蔽失败'))).toBe(true)
+  })
+
+  it('retries a name the host refused to register, instead of giving up on it forever', async () => {
+    /* 「跳过」若写成「永久放弃」，其余断言仍全绿，只有这条能看出差别。 */
+    const deps = makeDeps(
+      { a: { ...definition, name: 'a' }, b: { ...definition, name: 'b' } },
+      { registerThrows: ['b'] },
+    )
+    const first = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['a', 'b'],
+      present: ['a', 'b'],
+      applied: EMPTY,
+    })
+    expect(first.registered).toEqual(['a'])
+
+    deps.allow('b')
+    const second = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['a', 'b'],
+      present: ['a', 'b'],
+      applied: first.applied,
+    })
+    expect(second.registered).toEqual(['b'])
+    expect([...second.applied.keys()].sort()).toEqual(['a', 'b'])
+    // `a` 已在册不重复注册；`b` 共两次尝试（失败一次、成功一次）。
+    expect(deps.attempts.filter((name) => name === 'a')).toHaveLength(1)
+    expect(deps.attempts.filter((name) => name === 'b')).toHaveLength(2)
+  })
+
+  it('keeps the seals when the verification snapshot itself throws', async () => {
+    /* 复验读快照抛错只记警告：上抛会让整轮变成落地失败、状态不更新，而封条其实已贴上。 */
+    const deps = makeDeps({ demo: definition }, { snapshotThrows: true })
+    const result = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo'],
+      present: ['demo'],
+      applied: EMPTY,
+      // 复验只在生产调用点（`applySkillPhase` 传 true）才跑。
       verifyStillVisible: true,
     })
-    // 未抛错，且 `other` 的遮蔽保留了下来（`applied` 记录的是尝试注册的名字，
-    // 被同层顶掉的 `demo` 也在其中 —— 生效与否要看快照，见下）。
-    expect(handle.applied).toEqual(['demo', 'other'])
-    const snap = await skills.snapshot({})
-    expect(snap.skills.find((r) => r.name === 'other')?.invocation).toEqual({ modelInvocable: false })
-    expect(snap.skills.find((r) => r.name === 'demo')?.invocation).toEqual({ modelInvocable: true })
-    expect(released).toEqual([])
-    expect(warnings).toHaveLength(1)
-    expect(warnings[0]).toContain('demo')
-    expect(warnings[0]).toContain('遮蔽未生效')
+    expect(result.registered).toEqual(['demo'])
+    expect([...result.applied.keys()]).toEqual(['demo'])
+    expect(deps.warnings.some((line) => line.includes('skill shadow 复验失败'))).toBe(true)
   })
 
-  it('does not warn when every shadow landed', async () => {
-    const { skills, scoped, warnings, logger } = makeDeps({ demo: definition })
-    await applySkillShadow({
-      skills,
-      scoped,
-      cwd: '/x',
-      agent: { id: 's1' },
-      hidden: ['demo'],
-      serial: (op) => op(),
-      logger,
-      verifyStillVisible: true,
-    })
-    expect(warnings).toEqual([])
-  })
-
-  it('passes the host object as the scope, not a freshly built stand-in', async () => {
-    // 承重用例（真实缺陷复现）：`dsh-scope` 的层索引**全按对象身份**——
-    // `peek(scope)` 走 `this.scoped.get(scope)`，`scopeChainOf(key)` 走
-    // `scopeParents`（WeakMap）。传一个字段相同但 `!==` 本体的替身，查不到 agent 层，
-    // 退化成只读全局层 ⇒ **每一个**被遮蔽的名字都读回 `modelInvocable: true`。
-    //
-    // 实测（probe1 / 3131-3133，chat 工作区，hidden=137）：
-    //   scope = 替身（ctor=Object）         → exposed=69（68 个误报）
-    //   scope = 本体（ctor=ReactLoopAgent） → exposed=1（只有真漏的 browser-skill）
-    //   `agentAsScope_isSameAsScopeKey=false` 是同一回事的直接证据。
-    //
-    // 替身的 `snapshot` 只在 `scope === hostScope` 时读 Agent 层，因此本用例
-    // **真的会观察到后果**（传错对象 ⇒ 整批被误报为漏网 ⇒ 出现 warning），
-    // 而不是只断言「那个参数被传进去了」。
-    const hostAgent = { id: 's1', hostMark: 'ReactLoopAgent' }
-    const standIn = { id: 's1' }
-    const { skills, scoped, warnings, logger } = makeDeps({ demo: definition }, { hostScope: hostAgent })
-    const seen: Array<Record<string, unknown>> = []
-    const recording = {
-      get: skills.get.bind(skills),
-      snapshot: async (options: Record<string, unknown>) => {
-        seen.push(options)
-        return skills.snapshot(options as never)
-      },
+  it('keeps a userInvocable: false from the upstream definition instead of re-opening it', async () => {
+    /* `userInvocable` 必须是原值（缺失时归一 true）：写死 true 会把上游关掉的 `/name` 入口静默重开。 */
+    const closed = {
+      name: 'closed',
+      description: 'd',
+      content: 'BODY',
+      path: '/x/closed/SKILL.md',
+      whenToUse: 'w',
+      resourceBase: '/x/closed',
+      invocation: { modelInvocable: true, userInvocable: false },
     }
-    await applySkillShadow({
-      skills: recording as never,
-      scoped,
-      cwd: '/x',
-      agent: standIn,
-      scopeOf: hostAgent,
-      hidden: ['demo'],
-      serial: (op) => op(),
-      logger,
-      verifyStillVisible: true,
+    const deps = makeDeps({ closed })
+    const result = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['closed'],
+      present: ['closed'],
+      applied: EMPTY,
     })
-    // ① 复验那一次必须带**本体**，不能带替身。
-    const verifyCall = seen[seen.length - 1]
-    expect(verifyCall?.['scope']).toBe(hostAgent)
-    expect(verifyCall?.['scope']).not.toBe(standIn)
-    // ② 传对了对象 ⇒ 遮蔽读得到 ⇒ 不得有任何「遮蔽未生效」警告。
-    expect(warnings).toEqual([])
+    expect(result.registered).toEqual(['closed'])
+    expect(deps.registered[0]?.['invocation']).toEqual({ modelInvocable: false, userInvocable: false })
   })
 
-  it('reports the whole batch as leaked when the scope is a stand-in instead of the host object', async () => {
-    // 反面对照，证明上面的替身确实**有检测力**：去掉 `scopeOf` 之后，复验拿替身当
-    // scope，替身读不到 Agent 层 ⇒ 遮蔽「看不见」⇒ 整批误报。
-    // 这正是实机上 `exposed=69`（而非 1）的成因，锁住它可防止回归。
-    const hostAgent = { id: 's1', hostMark: 'ReactLoopAgent' }
-    const { skills, scoped, warnings, logger } = makeDeps({ demo: definition }, { hostScope: hostAgent })
-    await applySkillShadow({
-      skills,
-      scoped,
-      cwd: '/x',
-      // 故意不给 `scopeOf`：复验退回用这个替身当 scope。
-      agent: { id: 's1' },
-      hidden: ['demo'],
-      serial: (op) => op(),
-      logger,
-      verifyStillVisible: true,
+  it('does not seal a name the inventory does not list', async () => {
+    /* 策略说关、清单里没有：不释放也不注册；两个方向加「补偿」都会把清单抖动变成释放或每轮刷 warn。 */
+    const deps = makeDeps({ demo: definition, ghost: { ...definition, name: 'ghost' } })
+    const result = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo', 'ghost'],
+      present: ['demo'],
+      applied: EMPTY,
     })
-    expect(warnings).toHaveLength(1)
-    expect(warnings[0]).toContain('demo')
-    expect(warnings[0]).toContain('遮蔽未生效')
-  })
+    // `ghost` 不在清单里 ⇒ 不注册、不进 `applied`，也不读它的定义。
+    expect(result.registered).toEqual(['demo'])
+    expect([...result.applied.keys()]).toEqual(['demo'])
+    expect(deps.looked.has('ghost')).toBe(false)
+    expect(deps.warnings).toEqual([])
 
-  it('passes verification when the shadow landed, even though the name stays listed', async () => {
-    // 承重用例：遮蔽成功后**名字仍在 snapshot 里**，只是 `modelInvocable` 变 false。
-    // 若判据退回「名字在不在」，本用例会误判为泄漏并抛错 ⇒ 用它锁死正确判据。
-    const { skills, scoped, logger } = makeDeps({ demo: definition })
-    const handle = await applySkillShadow({
-      skills,
-      scoped,
-      cwd: '/x',
-      agent: { id: 's1' },
-      hidden: ['demo'],
-      serial: (op) => op(),
-      logger,
-      verifyStillVisible: true,
-    })
-    expect(handle.applied).toEqual(['demo'])
-    // 名字确实还在清单里（这正是错误判据会踩的坑）。
-    const snap = await skills.snapshot({})
-    expect(snap.skills.map((row) => row.name)).toEqual(['demo'])
-  })
-
-  it('skips registration for a name the registry does not know', async () => {
-    const { skills, scoped, registered, warnings, logger } = makeDeps({})
-    const handle = await applySkillShadow({
-      skills,
-      scoped,
-      cwd: '/x',
-      agent: { id: 's1' },
-      hidden: ['ghost'],
-      serial: (op) => op(),
-      logger,
-    })
-    expect(handle.applied).toEqual([])
-    expect(registered).toEqual([])
-    expect(warnings).toHaveLength(1)
-  })
-
-  it('uses raw host identity for definition lookup and registration', async () => {
-    const hostAgent = { id: 's1' }
-    const standIn = { id: 's1' }
-    const { skills, scoped, logger } = makeDeps({ demo: definition })
-    const lookupScopes: unknown[] = []
-    const registrationScopes: unknown[] = []
-    const recordingSkills = {
-      ...skills,
-      get: async (name: string, options: { scope: unknown; cwd: string }) => {
-        lookupScopes.push(options.scope)
-        return skills.get(name, options)
-      },
-    }
-    const recordingScoped: ScopedSkillsFace = {
-      register: (skill, agent) => {
-        registrationScopes.push(agent)
-        return scoped.register(skill, agent)
-      },
-    }
-
-    await applySkillShadow({
-      skills: recordingSkills,
-      scoped: recordingScoped,
-      cwd: '/x',
-      agent: standIn,
-      scopeOf: hostAgent,
-      hidden: ['demo'],
-      serial: (op) => op(),
-      logger,
-    })
-
-    expect(lookupScopes).toHaveLength(1)
-    expect(lookupScopes[0]).toBe(hostAgent)
-    expect(registrationScopes).toHaveLength(1)
-    expect(registrationScopes[0]).toBe(hostAgent)
-  })
-
-  it('fetches replacement definitions before releasing the previous shadow', async () => {
-    const { skills, scoped, registered, released, logger } = makeDeps({
-      demo: definition,
-      next: { ...definition, name: 'next' },
-    })
-    const first = await applySkillShadow({
-      skills, scoped, cwd: '/x', agent: { id: 's1' }, hidden: ['demo'],
-      serial: (op) => op(), logger,
-    })
-    const events: string[] = []
-    const replacementSkills = {
-      ...skills,
-      get: async (name: string, options: { scope: unknown; cwd: string }) => {
-        events.push(`get:${name}`)
-        if (name === 'next') throw new Error('definition fetch failed')
-        return skills.get(name, options)
-      },
-    }
-
-    await expect(applySkillShadow({
-      skills: replacementSkills, scoped, cwd: '/x', agent: { id: 's1' }, hidden: ['next'],
-      serial: (op) => op(), logger, previous: first.release,
-    })).rejects.toThrow('definition fetch failed')
-
-    expect(events).toEqual(['get:next'])
-    expect(released).toEqual([])
-    expect(registered).toHaveLength(1)
-  })
-
-  it('cleans partial registrations and attempts to restore the previous shadow', async () => {
-    const { skills, scoped, registered, released, logger } = makeDeps({
-      demo: definition,
-      next: { ...definition, name: 'next' },
-      broken: { ...definition, name: 'broken' },
-    })
-    const first = await applySkillShadow({
-      skills, scoped, cwd: '/x', agent: { id: 's1' }, hidden: ['demo'],
-      serial: (op) => op(), logger,
-    })
-    const failingScoped: ScopedSkillsFace = {
-      register: (skill, agent) => {
-        if (skill['name'] === 'broken') throw new Error('registration failed')
-        return scoped.register(skill, agent)
-      },
-    }
-
-    await expect(applySkillShadow({
-      skills, scoped: failingScoped, cwd: '/x', agent: { id: 's1' }, hidden: ['next', 'broken'],
-      serial: (op) => op(), logger, previous: first.release,
-    })).rejects.toThrow('registration failed')
-
-    expect(released).toEqual(['demo', 'next'])
-    expect(registered.map((item) => item['name'])).toEqual(['demo', 'next', 'demo'])
-  })
-
-  it('retains a partial disposer that throws before undo for later cleanup', async () => {
-    const active = new Set<string>()
-    let partialDisposeAttempts = 0
-    const { skills, logger } = makeDeps({ demo: definition, next: { ...definition, name: 'next' }, broken: { ...definition, name: 'broken' } })
-    const scoped: ScopedSkillsFace = {
-      register: (skill) => {
-        const name = String(skill['name'])
-        if (name === 'broken') throw new Error('replacement failed')
-        active.add(name)
-        return () => {
-          if (name === 'next' && partialDisposeAttempts++ === 0) throw new Error('undo failed before removal')
-          active.delete(name)
-        }
-      },
-    }
-    const first = await applySkillShadow({
-      skills, scoped, cwd: '/x', agent: { id: 's1' }, hidden: ['demo'],
-      serial: (op) => op(), logger,
-    })
-
-    await expect(applySkillShadow({
-      skills, scoped, cwd: '/x', agent: { id: 's1' }, hidden: ['next', 'broken'],
-      serial: (op) => op(), logger, previous: first.release,
-    })).rejects.toThrow('replacement failed')
-
-    expect(active).toEqual(new Set(['demo', 'next']))
-    first.release()
-    expect(partialDisposeAttempts).toBe(2)
-    expect(active).toEqual(new Set())
-  })
-
-  it('does not restore an old same-name shadow over an unresolved partial registration', async () => {
-    const active = new Map<string, string>()
-    let disposeAttempts = 0
-    const warnings: string[] = []
-    const oldDefinition = { ...definition, content: 'old' }
-    const newDefinition = { ...definition, content: 'new' }
-    const { skills } = makeDeps({ demo: oldDefinition, broken: { ...definition, name: 'broken' } })
-    const scoped: ScopedSkillsFace = {
-      register: (skill) => {
-        const name = String(skill['name'])
-        if (name === 'broken') throw new Error('replacement failed')
-        const content = String(skill['content'])
-        active.set(name, content)
-        return () => {
-          if (content === 'new' && disposeAttempts++ === 0) throw new Error('new shadow still active')
-          active.delete(name)
-        }
-      },
-    }
-    const logger = { warn: (message: string) => warnings.push(message) }
-    const first = await applySkillShadow({
-      skills, scoped, cwd: '/x', agent: { id: 's1' }, hidden: ['demo'],
-      serial: (op) => op(), logger,
-    })
-
-    await expect(applySkillShadow({
-      skills: { ...skills, get: async (name, options) => name === 'demo' ? newDefinition : skills.get(name, options) },
-      scoped, cwd: '/x', agent: { id: 's1' }, hidden: ['demo', 'broken'],
-      serial: (op) => op(), logger, previous: first.release,
-    })).rejects.toThrow('replacement failed')
-
-    expect(active.get('demo')).toBe('new')
-    expect(warnings.some((message) => message.includes('尚未释放'))).toBe(true)
-    first.release()
-    expect(active.has('demo')).toBe(false)
-  })
-
-  it('continues restoring later old definitions when one restoration throws', async () => {
-    const active = new Set<string>()
-    let failDemoRestore = false
-    const warnings: string[] = []
-    const { skills } = makeDeps({ demo: definition, other: { ...definition, name: 'other' }, broken: { ...definition, name: 'broken' } })
-    const scoped: ScopedSkillsFace = {
-      register: (skill) => {
-        const name = String(skill['name'])
-        if (name === 'broken') throw new Error('replacement failed')
-        if (name === 'demo' && failDemoRestore) {
-          failDemoRestore = false
-          throw new Error('demo restore failed')
-        }
-        active.add(name)
-        return () => { active.delete(name) }
-      },
-    }
-    const logger = { warn: (message: string) => warnings.push(message) }
-    const first = await applySkillShadow({
-      skills, scoped, cwd: '/x', agent: { id: 's1' }, hidden: ['demo', 'other'],
-      serial: (op) => op(), logger,
-    })
-    failDemoRestore = true
-
-    await expect(applySkillShadow({
-      skills, scoped, cwd: '/x', agent: { id: 's1' }, hidden: ['broken'],
-      serial: (op) => op(), logger, previous: first.release,
-    })).rejects.toThrow('replacement failed')
-
-    expect(active).toEqual(new Set(['other']))
-    expect(warnings.some((message) => message.includes('demo restore failed'))).toBe(true)
-    first.release()
-    expect(active).toEqual(new Set())
-  })
-
-  it('retains failed initial cleanup for the next apply without a previous handle', async () => {
-    let attempts = 0
-    const { skills } = makeDeps({ demo: definition, other: { ...definition, name: 'other' }, broken: { ...definition, name: 'broken' } })
-    const registrations: string[] = []
-    const logger = { warn: () => {} }
-    const scoped: ScopedSkillsFace = {
-      register: (skill) => {
-        const name = String(skill['name'])
-        registrations.push(name)
-        if (name === 'broken') throw new Error('initial replacement failed')
-        return () => {
-          if (name !== 'demo') return
-          attempts += 1
-          if (attempts <= 2) throw new Error('initial cleanup failed')
-        }
-      },
-    }
-    const agent = { id: 'initial' }
-    await expect(applySkillShadow({
-      skills, scoped, cwd: '/x', agent, hidden: ['demo', 'broken'],
-      serial: (op) => op(), logger,
-    })).rejects.toThrow('initial replacement failed')
-
-    await applySkillShadow({
-      skills, scoped, cwd: '/x', agent, hidden: ['other'],
-      serial: (op) => op(), logger,
-    })
-    await applySkillShadow({
-      skills, scoped, cwd: '/x', agent, hidden: ['other'],
-      serial: (op) => op(), logger,
-    })
-    expect(attempts).toBe(3)
-    expect(registrations).toContain('other')
-  })
-
-  it.each([false, true])('skips unresolved names while unrelated names proceed (previous=%s)', async (hasPrevious) => {
-    const { skills, logger } = makeDeps({ demo: definition, other: { ...definition, name: 'other' }, broken: { ...definition, name: 'broken' } })
-    const registrations: string[] = []
-    const scoped: ScopedSkillsFace = {
-      register: (skill) => {
-        const name = String(skill['name'])
-        registrations.push(name)
-        if (name === 'broken') throw new Error('install failed')
-        return () => { if (name === 'demo') throw new Error('still registered') }
-      },
-    }
-    const agent = {}
-    const base = { skills, scoped, cwd: '/x', agent, serial: <T>(op: () => Promise<T>) => op(), logger }
-    const first = hasPrevious ? await applySkillShadow({ ...base, hidden: ['demo'] }) : undefined
-    if (!hasPrevious) {
-      await expect(applySkillShadow({ ...base, hidden: ['demo', 'broken'] })).rejects.toThrow('install failed')
-    }
-    registrations.length = 0
+    // 它随后出现在清单里：下一轮才贴上。
     const next = await applySkillShadow({
-      ...base, hidden: ['demo', 'other'], ...(first === undefined ? {} : { previous: first.release }),
+      ...baseInput(deps),
+      denied: ['demo', 'ghost'],
+      present: ['demo', 'ghost'],
+      applied: result.applied,
     })
-    expect(registrations).toEqual(['other'])
-    expect(next.applied).toEqual(['other'])
+    expect(next.registered).toEqual(['ghost'])
+    expect([...next.applied.keys()].sort()).toEqual(['demo', 'ghost'])
   })
 
-  it('keeps the shadow disposer when verification snapshot rejects', async () => {
-    const { skills, scoped, registered, released, logger, warnings } = makeDeps({ demo: definition })
-    const rejectingSkills = {
-      ...skills,
-      snapshot: async () => { throw new Error('snapshot failed') },
-    }
-
-    const handle = await applySkillShadow({
-      skills: rejectingSkills, scoped, cwd: '/x', agent: { id: 's1' }, hidden: ['demo'],
-      serial: (op) => op(), logger, verifyStillVisible: true,
+  it('keeps existing seals when the inventory shrinks', async () => {
+    // 回归：把「策略 ∩ 清单」当目标集会在清单缩短时整组释放再重贴；逐名维护下一个都不许释放。
+    const deps = makeDeps({ a: { ...definition, name: 'a' }, b: { ...definition, name: 'b' }, c: { ...definition, name: 'c' } })
+    const first = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['a', 'b', 'c'],
+      present: ['a', 'b', 'c'],
+      applied: EMPTY,
     })
-    handle.release()
+    expect(first.registered).toEqual(['a', 'b', 'c'])
+    expect(deps.released).toEqual([])
 
-    expect(registered).toHaveLength(1)
-    expect(released).toEqual(['demo'])
-    expect(warnings.join(' ')).toContain('snapshot failed')
+    const second = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['a', 'b', 'c'],
+      present: ['a'],
+      applied: first.applied,
+    })
+    // 清单一度读短（重扫）：封条原样留着。
+    expect(second.released).toEqual([])
+    expect(deps.released).toEqual([])
+    expect([...second.applied.keys()].sort()).toEqual(['a', 'b', 'c'])
   })
 
-  it('runs remaining disposers after one disposer throws', async () => {
-    const released: string[] = []
-    const warnings: string[] = []
-    const scoped: ScopedSkillsFace = {
-      register: (skill) => () => {
-        const name = String(skill['name'])
-        released.push(name)
-        if (name === 'demo') throw new Error('dispose failed')
-      },
-    }
-    const handle = await applySkillShadow({
-      skills: makeDeps({ demo: definition, other: { ...definition, name: 'other' } }).skills,
-      scoped, cwd: '/x', agent: { id: 's1' }, hidden: ['demo', 'other'],
-      serial: (op) => op(), logger: { warn: (message) => warnings.push(message) },
+  it('releases only the names whose policy was lifted', async () => {
+    const deps = makeDeps({ a: { ...definition, name: 'a' }, b: { ...definition, name: 'b' } })
+    const first = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['a', 'b'],
+      present: ['a', 'b'],
+      applied: EMPTY,
     })
+    const second = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['b'],
+      present: ['a', 'b'],
+      applied: first.applied,
+    })
+    expect(second.released).toEqual(['a'])
+    expect(deps.released).toEqual(['a'])
+    expect([...second.applied.keys()]).toEqual(['b'])
+  })
 
-    handle.release()
+  it('seals a name again after it was released, without touching the neighbours', async () => {
+    // 同一名字要先撕旧封条才能重贴（同层同名是 first-wins + 空 disposer）；序列「禁用→解除→再禁用」验证第三轮拿回新封条。
+    const deps = makeDeps({ demo: definition, a: { ...definition, name: 'a' } })
+    const first = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo', 'a'],
+      present: ['demo', 'a'],
+      applied: EMPTY,
+    })
+    const lifted = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['a'],
+      present: ['demo', 'a'],
+      applied: first.applied,
+    })
+    expect(lifted.released).toEqual(['demo'])
 
-    expect(released).toEqual(['demo', 'other'])
-    expect(warnings.join(' ')).toContain('dispose failed')
+    const again = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo', 'a'],
+      present: ['demo', 'a'],
+      applied: lifted.applied,
+    })
+    expect(again.registered).toEqual(['demo'])
+    expect([...again.applied.keys()].sort()).toEqual(['a', 'demo'])
+    expect(deps.shadowed).toEqual(new Set(['a', 'demo']))
+    // 三次注册：demo、a 各一次，解除后再贴 demo 一次。
+    expect(deps.registered.map((skill) => skill['name'])).toEqual(['demo', 'a', 'demo'])
+  })
+
+  it('reads a definition only for names it has not sealed yet', async () => {
+    const deps = makeDeps({ a: { ...definition, name: 'a' }, b: { ...definition, name: 'b' } })
+    const first = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['a', 'b'],
+      present: ['a', 'b'],
+      applied: EMPTY,
+    })
+    deps.looked.clear()
+    await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['a', 'b'],
+      present: ['a', 'b'],
+      applied: first.applied,
+    })
+    // 清单不变 ⇒ 一轮零次 `get`。
+    expect([...deps.looked.entries()]).toEqual([])
+    expect(deps.registered).toHaveLength(2)
+  })
+
+  it('warns but keeps the other seals when one skill cannot be hidden', async () => {
+    // 「少关一个」（被别的插件抢注）是常态，不能回滚全部遮蔽：抛错会冒到 `agent/created` 的 catch 而 fail-open，
+    // 结果是一个 skill 都关不上。
+    const deps = makeDeps({ demo: definition, other: { ...definition, name: 'other' } })
+    deps.reject('demo')
+    const result = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo', 'other'],
+      present: ['demo', 'other'],
+      applied: EMPTY,
+      verifyStillVisible: true,
+    })
+    expect([...result.applied.keys()]).toEqual(['demo', 'other'])
+    expect(deps.warnings.join('\n')).toContain('遮蔽未生效')
+  })
+
+  it('retries a name whose definition could not be read, instead of giving up on it', async () => {
+    /* 第二条跳过路径：`skills.get` 抛错只跳过本轮；名字与下一条刻意不重叠，否则归因不出是哪条路径。 */
+    const deps = makeDeps(
+      { 'r-a': { ...definition, name: 'r-a' }, 'r-b': { ...definition, name: 'r-b' } },
+      { getThrows: ['r-b'] },
+    )
+    const first = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['r-a', 'r-b'],
+      present: ['r-a', 'r-b'],
+      applied: EMPTY,
+    })
+    expect(first.registered).toEqual(['r-a'])
+
+    deps.allowGet('r-b')
+    const second = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['r-a', 'r-b'],
+      present: ['r-a', 'r-b'],
+      applied: first.applied,
+    })
+    expect(second.registered).toEqual(['r-b'])
+    expect(deps.looked.get('r-b')).toBe(2)
+  })
+
+  it('retries a name the registry only later learns how to describe', async () => {
+    /* 第三条跳过路径：注册表给不出定义（`get` 返回 `undefined`），同样只跳过本轮。 */
+    const definitions: Record<string, Record<string, unknown>> = { 'm-a': { ...definition, name: 'm-a' } }
+    const deps = makeDeps(definitions)
+    const first = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['m-a', 'm-b'],
+      present: ['m-a', 'm-b'],
+      applied: EMPTY,
+    })
+    expect(first.registered).toEqual(['m-a'])
+
+    definitions['m-b'] = { ...definition, name: 'm-b' }
+    const second = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['m-a', 'm-b'],
+      present: ['m-a', 'm-b'],
+      applied: first.applied,
+    })
+    expect(second.registered).toEqual(['m-b'])
+    expect(deps.shadowed).toEqual(new Set(['m-a', 'm-b']))
+  })
+
+  it('does not seal a name the registry cannot describe', async () => {
+    // 清单说它在、注册表给不出定义：留待下一轮，不动其他封条。
+    const deps = makeDeps({ other: { ...definition, name: 'other' } })
+    const result = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['ghost', 'other'],
+      present: ['ghost', 'other'],
+      applied: EMPTY,
+    })
+    expect(result.registered).toEqual(['other'])
+    expect([...result.applied.keys()]).toEqual(['other'])
+    expect(deps.warnings.join('\n')).toContain('找不到它的定义')
+  })
+
+  it('keeps the seal in place when its disposer throws, and retries next round', async () => {
+    // 释放失败=封条还在：不能从 `applied` 删（去重注册会被宿主静默吞掉），也不能记成已释放；
+    // 留在原位、下一轮重试。
+    const deps = makeDeps({ demo: definition })
+    const first = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo'],
+      present: ['demo'],
+      applied: EMPTY,
+    })
+    deps.failRelease('demo')
+    const second = await applySkillShadow({
+      ...baseInput(deps),
+      denied: [],
+      present: ['demo'],
+      applied: first.applied,
+    })
+    expect(second.released).toEqual([])
+    expect([...second.applied.keys()]).toEqual(['demo'])
+    expect(deps.warnings.join('\n')).toContain('释放 skill「demo」的遮蔽失败')
+  })
+
+  it('keeps failing loudly on every later round, instead of pretending the seal is gone', async () => {
+    // 单次失败区分不出两套记账：若释放先登记后调用，第三轮会因去重直接返回、把「没放掉」记成放掉了；
+    // 逐名释放必须裸调，并在这里钉住。
+    const deps = makeDeps({ demo: definition })
+    const first = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo'],
+      present: ['demo'],
+      applied: EMPTY,
+    })
+    deps.failRelease('demo')
+    const second = await applySkillShadow({
+      ...baseInput(deps),
+      denied: [],
+      present: ['demo'],
+      applied: first.applied,
+    })
+    const third = await applySkillShadow({
+      ...baseInput(deps),
+      denied: [],
+      present: ['demo'],
+      applied: second.applied,
+    })
+    expect(second.released).toEqual([])
+    expect(third.released).toEqual([])
+    expect([...third.applied.keys()]).toEqual(['demo'])
+    expect(deps.warnings.filter((line) => line.includes('遮蔽失败')).length).toBe(2)
+  })
+
+  it('does not re-register a name whose seal is still in place after a failed release', async () => {
+    // 释放失败时名字留在 `applied` ⇒ 下一轮不重复注册：同层同名再注册会被宿主先到先得静默丢弃，
+    // 表现为「registered 多了一条、遮蔽却没变」。
+    const deps = makeDeps({ demo: definition })
+    const first = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo'],
+      present: ['demo'],
+      applied: EMPTY,
+    })
+    deps.failRelease('demo')
+    const second = await applySkillShadow({
+      ...baseInput(deps),
+      denied: [],
+      present: ['demo'],
+      applied: first.applied,
+    })
+    expect([...second.applied.keys()]).toEqual(['demo'])
+    // 策略又要关它，但封条还在原位 ⇒ 本轮不注册、不重复读定义。
+    deps.looked.clear()
+    const third = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo'],
+      present: ['demo'],
+      applied: second.applied,
+    })
+    expect(third.registered).toEqual([])
+    expect([...deps.looked.keys()]).toEqual([])
+    expect([...third.applied.keys()]).toEqual(['demo'])
+  })
+
+  it('treats a row without an invocation field as possibly visible when verifying', async () => {
+    // 复验问的是「现在还能不能被模型调用」：缺字段 ⇒ 不知道，当成「没泄漏」会漏报，故用 `!== false`。
+    const deps = makeDeps({ demo: definition }, { missingInvocation: ['demo'] })
+    const outcome = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo'],
+      present: ['demo'],
+      applied: EMPTY,
+      verifyStillVisible: true,
+    })
+    // 封条照旧保留（复验只报警、不回滚）。
+    expect([...outcome.applied.keys()]).toEqual(['demo'])
+    expect(deps.warnings.join('\n')).toContain('遮蔽未生效')
+  })
+
+  it('re-verifies against the raw host scope and warns when the reading misses', async () => {
+    // `dsh-scope` 按对象身份查层：复验传替身会误报「未生效」，故 hostScope 用只有它自己能命中的对象。
+    const hostScope = { id: 'host' }
+    const deps = makeDeps({ demo: definition }, { hostScope })
+    const ok = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo'],
+      present: ['demo'],
+      applied: EMPTY,
+      verifyStillVisible: true,
+      scopeOf: hostScope,
+    })
+    expect(deps.warnings).toEqual([])
+    expect([...ok.applied.keys()]).toEqual(['demo'])
+
+    const wrong = await applySkillShadow({
+      ...baseInput(deps),
+      denied: ['demo'],
+      present: ['demo'],
+      applied: EMPTY,
+      verifyStillVisible: true,
+      scopeOf: { id: 'not-host' },
+    })
+    expect([...wrong.applied.keys()]).toEqual(['demo'])
+    expect(deps.warnings.join('\n')).toContain('遮蔽未生效')
   })
 })

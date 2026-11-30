@@ -1,16 +1,10 @@
 /**
- * 客户端 Context 的测试替身（`src/client/index.tsx` 的 `apply` 收的那种）。
- *
- * **为什么不复用 `tests/support/fake-ctx.ts`**：那个替身是**宿主侧**的，只声明
- * `get/on/effect/inject/logger`。客户端的 `apply` 需要的是另一套面（`slots`/`layout`/`locale`），
- * 两套面没有交集，硬塞进一个类型只会让两边都变糊。这里单独造一个客户端替身。
- *
- * **为什么只记录不执行**：`slots.register` 返回 disposer、`slots.inject` 会回调注册函数；
- * 测试关心的是「注册了什么」（名字/id/order），不是「渲染成什么」。因此替身把 `inject`
- * 实现为**立即回调**（与官方行为一致：槽位可用即注册），把 `register` 实现为记录 + 返回 disposer。
+ * 客户端 Context 替身（`src/client/index.tsx` 的 `apply` 收的那种）。不复用宿主侧 `fake-ctx.ts`：那边只有
+ * `get/on/effect/inject/logger`，客户端要 `slots`/`layout`/`locale`，两套面无交集。只记录不渲染：
+ * `inject` 立即回调（槽位可用即注册，与官方一致），`register` 记录并返回 disposer。
  */
 
-/** 一次槽位注册的可读快照（形状来自官方 `BaseOptions` + `KindOptions`）。 */
+/** 一次槽位注册的快照（形状来自官方 `BaseOptions` + `KindOptions`）。 */
 export interface SlotRegistration {
   name: string
   id?: string
@@ -26,14 +20,11 @@ export interface FakeClientContextOptions {
   onSlotRegister?: (options: SlotRegistration) => void
   /** 每次 `layout.selectPanel(panelId)` 时回调。 */
   onSelectPanel?: (panelId: string) => void
-  /** `locale.bind(ns)` 的替身：把 key 原样返回（测试断言的是 key 或中文词条）。 */
+  /** `locale.bind(ns)` 的替身：key 原样返回（断言的是 key 或中文词条）。 */
   translate?: (key: string) => string
 }
 
-/**
- * 造一个最小客户端 Context 替身。
- * 结构性满足 `ClientContextLike`；返回值上带 `slotRegistrations` / `selectPanelCalls` / `effects` 便于断言。
- */
+/** 造最小客户端 Context 替身：满足 `ClientContextLike`，另带 `slotRegistrations`/`selectPanelCalls`/`effects` 便于断言。 */
 export function makeFakeClientCtx(options: FakeClientContextOptions = {}) {
   const slotRegistrations: SlotRegistration[] = []
   const selectPanelCalls: string[] = []
@@ -82,18 +73,9 @@ export function makeFakeClientCtx(options: FakeClientContextOptions = {}) {
       return typeof disposer === 'function' ? (disposer as () => void) : () => {}
     },
     /**
-     * 模拟 cordis 的**可选服务**读取入口，必须与真实宿主一致。
-     *
-     * 真实 cordis 的服务是注入代理：读一个**未在 `inject` 里声明**的服务属性会
-     * 直接抛错（实测 `cannot get property "sessionState" without inject`），
-     * 而不是返回 `undefined`。所以生产代码只能走 `ctx.get(name)`。
-     * 这个替身**故意只提供 `get`、不提供任何服务属性**，
-     * 好让「不小心改回属性读取」在测试里立刻失败。
-     * 见 `src/client/index.tsx` 的 `ClientContextLike.get` 注释。
-     *
-     * **不提供 `sessionState`**：那个服务在 DSH 里根本不存在。
-     * 曾经的 `get('sessionState') → { blank }` 替身给了生产代码一个假契约，
-     * 掩盖了「入口从未注册」的缺陷。现在返回 `undefined`，与真实宿主一致。
+     * 可选服务只能走 `ctx.get(name)`：真实 cordis 服务是注入代理，读未在 `inject` 声明的属性会直接抛错
+     * （实测 `cannot get property "sessionState" without inject`），不返回 `undefined`。替身只给 `get`、
+     * 不给服务属性，也不实现 `sessionState`（DSH 里不存在），让改回属性读取的写法立刻失败。
      */
     get(_name: string): unknown {
       return undefined

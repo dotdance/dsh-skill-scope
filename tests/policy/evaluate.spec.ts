@@ -1,15 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { hiddenNames, openResolver, type EffectivePolicy } from '../../src/policy/evaluate.ts'
+import { deniedNames, hiddenNames, openResolver, type EffectivePolicy } from '../../src/policy/evaluate.ts'
 import type { LayerPolicy } from '../../src/policy/schema.ts'
 import type { WorkspacePolicy } from '../../src/policy/workspace-schema.ts'
 
 /**
- * 夹具分两类，**故意不共用一个构造器**：两层形状已经不同了。
- *
- * - 全局层是黑名单（`{mode, skills[], mcps[]}`），`whitelist` 已于 2026-10-13 删除；
- * - 工作区层是逐项绝对状态（`{skills: {名字: 布尔}}`），键不存在 = 跟随全局。
- *
- * 用同一个构造器会让「把工作区当成黑名单传进去」这种错误在编译期消失。
+ * 夹具故意不共用构造器：全局层是黑名单（`{mode, skills[], mcps[]}`），
+ * 工作区层是逐项绝对状态（键不存在 = 跟随全局）；共用会让「把工作区当黑名单传」在编译期消失。
  */
 const global = (skills: string[], mcps: string[] = []): LayerPolicy => ({
   mode: 'blacklist',
@@ -66,8 +62,7 @@ describe('openResolver（单名字取值）', () => {
   })
 
   it('工作区的显式 false 不会被 `||` 吞掉', () => {
-    // 回归守卫：写成 `local || 全局` 时，`false` 会回落到全局状态（true），
-    // 表现为「明令关」完全不生效。`??` 才是正确写法。
+    // 回归：写成 `local || 全局` 时 `false` 会回落到全局 true，「明令关」完全不生效；`??` 才对。
     const effective: EffectivePolicy = { global: global([]), workspace: workspace({ b: false }) }
     expect(openResolver(effective, 'skills')('b')).toBe(false)
   })
@@ -106,22 +101,20 @@ describe('hiddenNames（两层生效集）', () => {
     expect(out.skills).toEqual(['b'])
   })
 
-  it('key 与清单顺序无关，只看隐藏集合本身', () => {
+  it('清单顺序不影响结果：输出按名字排序', () => {
     const one = hiddenNames(inv, { global: global(['b']), workspace: workspace({ c: false }) })
     expect(one.skills).toEqual(['b', 'c'])
-    expect(one.key).toBe('skills=b,c|mcps=')
     const reordered = hiddenNames(
       { skills: ['c', 'b', 'a'], mcps: [] },
       { global: global(['b']), workspace: workspace({ c: false }) },
     )
-    expect(reordered.key).toBe(one.key)
+    expect(reordered.skills).toEqual(one.skills)
   })
 
-  it('空隐藏集产出空 key', () => {
+  it('空隐藏集产出空列表', () => {
     expect(hiddenNames({ skills: ['a'], mcps: ['m'] }, { global: global([]), workspace: null })).toEqual({
       skills: [],
       mcps: [],
-      key: 'skills=|mcps=',
     })
   })
 
@@ -141,5 +134,29 @@ describe('hiddenNames（两层生效集）', () => {
     // 名字已卸载（清单里没有它）时，求值必须忽略它，而不是报错或凭空生成一行。
     const out = hiddenNames(inv, { global: global([]), workspace: workspace({ gone: false }) })
     expect(out.skills).toEqual([])
+  })
+})
+
+describe('deniedNames（执行层的关闭名单，不经过清单求交）', () => {
+  /*
+   * 与 `hiddenNames` 的区别只有一件：不求交。清单是易变量（目录重扫期间会变短），
+   * 执行层按它求交会把清单抖动变成「先全放再按残缺清单重贴」，所以断言「清单里没有也能交出来」。
+   */
+  it('hands out names the policy denies even when no inventory lists them', () => {
+    const effective: EffectivePolicy = {
+      global: global(['ghost-skill'], ['ghost-server']),
+      workspace: workspace({ 'local-only': false }, { 'local-server': false }),
+    }
+    expect(deniedNames(effective, 'skills')).toEqual(['ghost-skill', 'local-only'])
+    expect(deniedNames(effective, 'mcps')).toEqual(['ghost-server', 'local-server'])
+  })
+
+  it('lets a workspace `true` lift a global entry, and keeps the result sorted', () => {
+    const effective: EffectivePolicy = {
+      global: global(['b', 'a'], ['y', 'x']),
+      workspace: workspace({ b: true, c: false }, { y: true, z: false }),
+    }
+    expect(deniedNames(effective, 'skills')).toEqual(['a', 'c'])
+    expect(deniedNames(effective, 'mcps')).toEqual(['x', 'z'])
   })
 })

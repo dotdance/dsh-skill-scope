@@ -37,11 +37,7 @@ describe('normalizePolicy（宽松读）', () => {
     expect(validatePolicyInput({ mode: 'blacklist', skills: many, mcps: [] }).ok).toBe(false)
   })
 
-  /*
-   * 元素级丢弃：`z.array(...).catch([])` 的 `.catch` 挂在**数组**上，一个坏名字会让
-   * 整份名单归零（实测 `{"skills":["good-one","Bad Name"]}` → `skills: []`），512 条
-   * 有效关闭项一起被放开，而面板与日志都看不见。下面几条钉住逐元素过滤。
-   */
+  /* 元素级丢弃：`.catch` 若挂在数组上，一个坏名字会让整份名单归零、有效关闭项一起被放开且面板看不见。 */
   it('drops only the malformed name instead of voiding the whole list', () => {
     const r = normalizePolicy({ mode: 'blacklist', skills: ['good-one', 'Bad Name'], mcps: [] }, 'blacklist')
     expect(r.policy.skills).toEqual(['good-one'])
@@ -71,11 +67,7 @@ describe('normalizePolicy（宽松读）', () => {
     expect(huge.warning).toContain('…')
   })
 
-  /*
-   * 数量上限本身也是同一条缺陷的边界形态：`.max(MAX_NAMES)` 曾挂在 zod 上，
-   * 在元素过滤**之前**跑，「512 条合法 + 1 条 junk = 513」会先被判超限、由整份
-   * `.catch()` 清空 ⇒ 512 条有效关闭项照旧全失效。下面两条钉住「按过滤后的有效名字判」。
-   */
+  /* 数量上限同理：`.max()` 若在元素过滤之前跑，「512 合法 + 1 junk」会先判超限整份清空；下面两条按过滤后名字判。 */
   it('keeps 512 valid names when the 513th element is junk', () => {
     const many = Array.from({ length: 512 }, (_, i) => `s${i}`)
     const r = normalizePolicy({ mode: 'blacklist', skills: [...many, 'Bad Name'], mcps: [] }, 'blacklist')
@@ -106,15 +98,14 @@ describe('normalizePolicy（宽松读）', () => {
   })
 
   it('stays silent when the only anomaly is a duplicate name', () => {
-    // 曾把「只有重复项」误报成「已忽略字段：skills」，用户会以为整份名单失效。
+    // 「只有重复项」若误报成「已忽略字段」，用户会以为整份名单失效。
     const r = normalizePolicy({ mode: 'blacklist', skills: ['a', 'a'], mcps: [] }, 'blacklist')
     expect(r.policy.skills).toEqual(['a'])
     expect(r.warning).toBeUndefined()
   })
 
   it('renders non-finite numbers literally instead of null', () => {
-    // `JSON.stringify(NaN)` 与 `JSON.stringify(Infinity)` 都是 `"null"`，两条不同的
-    // 坏值会渲染成同一条，日志里分不清用户写了什么。
+    // `JSON.stringify(NaN)` 与 `Infinity` 都是 `null`，两种坏值会渲染成同一条，日志里分不清。
     const r = normalizePolicy({ mode: 'blacklist', skills: [Number.NaN, Number.POSITIVE_INFINITY], mcps: [] }, 'blacklist')
     expect(r.warning).toContain('NaN')
     expect(r.warning).toContain('Infinity')
@@ -124,18 +115,13 @@ describe('normalizePolicy（宽松读）', () => {
   it('never splits a surrogate pair when truncating', () => {
     const r = normalizePolicy({ mode: 'blacklist', skills: ['😀'.repeat(30)], mcps: [] }, 'blacklist')
     const warning = r.warning ?? ''
-    // 孤立代理（U+D800–U+DFFF 单独出现）会在日志里显示成方块：截断必须按码点。
+    // 孤立代理（U+D800–U+DFFF 单独出现）在日志里显示成方块：截断必须按码点。
     expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(warning)).toBe(false)
     expect(warning).toContain('…')
   })
 })
 
-/**
- * 展示开关 `showOfficialSkills`：一段**与名单无关**的全局状态。
- *
- * 它与名单同文件、同 revision，所以读侧（宽松）必须能容忍缺键与坏值，
- * 写侧（严格）必须能接受它可选。
- */
+/** 展示开关 `showOfficialSkills` 与名单无关：读侧要容忍缺键与坏值，写侧视为可选。 */
 describe('showOfficialSkills（官方 skill 展示开关）', () => {
   it('defaults to false when the key is absent (old files keep the old behavior)', () => {
     expect(normalizePolicy({ mode: 'blacklist', skills: [], mcps: [] }, 'blacklist').policy.showOfficialSkills).toBe(false)
@@ -148,7 +134,7 @@ describe('showOfficialSkills（官方 skill 展示开关）', () => {
   })
 
   it('falls back to false **and names the key** when the stored value is not a boolean', () => {
-    // 静默退回会让「官方 skill 又不见了」变成无法解释的现象，所以 warning 必须点名。
+    // 静默退回会让「官方 skill 又不见了」无从解释，warning 必须点名。
     const r = normalizePolicy({ mode: 'blacklist', skills: [], mcps: [], showOfficialSkills: 'yes' }, 'blacklist')
     expect(r.policy.showOfficialSkills).toBe(false)
     expect(r.warning).toContain('showOfficialSkills')

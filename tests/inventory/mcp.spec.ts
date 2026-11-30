@@ -6,7 +6,7 @@ describe('serverNameOf', () => {
     ['mcp__foo__bar__lookup', 'foo__bar', 2],
     ['mcp__unknown__nested__lookup', 'unknown', 2],
   ])('bounds known-set work by name boundaries for %s', (tool, want, maxLookups) => {
-    // Catch reintroducing a scan over every unrelated configured server.
+    // 回归：防止重新引入对每个无关已配置 server 的扫描。
     const known = new Set([...Array.from({ length: 512 }, (_, i) => `unrelated_${i}`), 'foo__bar'])
     const iterator = vi.spyOn(known, Symbol.iterator)
     const has = vi.spyOn(known, 'has')
@@ -18,7 +18,7 @@ describe('serverNameOf', () => {
 
   it('takes the server name after the mcp__ prefix, not the text before the first __', () => {
     expect(serverNameOf('mcp__gbrain__search')).toBe('gbrain')
-    // 工具名本身含 `__`，所以 must 取「紧跟 mcp__ 之后的那一段」，而非第一个 `__` 之前。
+    // 工具名本身含 `__`：取紧跟 `mcp__` 之后的那一段，而不是第一个 `__` 之前。
     expect(serverNameOf('mcp__codegraph__codegraph_explore')).toBe('codegraph')
   })
 
@@ -32,22 +32,19 @@ describe('serverNameOf', () => {
   })
 
   /**
-   * 已知 server 名集合存在时走**最长前缀匹配**（设计 4.3）。
-   *
-   * 这条路径的意义在于 server 名允许下划线：非贪婪启发式遇到
-   * `mcp__server_na__me__tool` 会切出 `server_na`，而真正的 server 名是
-   * `server_na__me`。有权威集合时不该猜。
+   * 有已知 server 名集合时走最长前缀匹配：server 名允许下划线，启发式会把
+   * `mcp__server_na__me__tool` 切成 `server_na`；有权威集合时不该猜。
    */
   it('uses longest-prefix matching against a known server set', () => {
     const known = new Set(['server_na__me', 'server_na'])
-    // 两个候选都是前缀；取更长的那个。
+    // 两个候选都是前缀时取更长的。
     expect(serverNameOf('mcp__server_na__me__tool', known)).toBe('server_na__me')
-    // 只有短的那个匹配得上时，用短的。
+    // 只有短的匹配得上时用短的。
     expect(serverNameOf('mcp__server_na__other', known)).toBe('server_na')
   })
 
   it('recognizes an undefined, not a partial, prefix match', () => {
-    // `foo` 是 `foobar` 的前缀，但工具名是 `foobar__x`，所以 `foo` 不该命中。
+    // `foo` 是 `foobar` 的前缀，但工具名是 `foobar__x`，边界不成立。
     const known = new Set(['foo'])
     expect(serverNameOf('mcp__foobar__x', known)).toBe('foobar')
   })
@@ -140,7 +137,7 @@ describe('classifyMcp', () => {
       {
         serverName: 'ghost',
         toolCount: 0,
-        // loader-only server 没有工具 ⇒ 空数组（不是 `undefined`：「没有」是确定事实）。
+        // loader-only server 没有工具 ⇒ 空数组：「没有」是确定事实。
         toolNames: [],
         source: 'global',
         restrictable: false,
@@ -179,8 +176,7 @@ describe('classifyMcp', () => {
       {
         serverName: 'gbrain',
         toolCount: 1,
-        // `toolNames` 与 `toolCount` 必须来自**同一批去重后的名字**，
-        // 否则展开区列出 2 条而摘要写着 1，用户会以为清单被漏掉了。
+        // `toolNames` 与 `toolCount` 必须来自同一批去重后的名字，否则展开区 2 条、摘要写 1。
         toolNames: ['mcp__gbrain__search'],
         source: 'scope',
         restrictable: true,
@@ -208,8 +204,7 @@ describe('classifyMcp', () => {
   })
 
   it('sorts each server’s tool names ascending, keeping the full mcp__ form', () => {
-    // 展开区按这个名字逐条列；次序必须由服务端固定（前端不再排一次）。
-    // 同时钉住「不剥前缀」：用户要拿这串字符去对照日志与源码。
+    // 次序由服务端固定（前端不再排一次），且不剥前缀：用户要拿这串字符对照日志与源码。
     const rows = classifyMcp({
       scopeToolNames: ['mcp__gbrain__search', 'mcp__gbrain__capture', 'mcp__gbrain__put_page'],
       restrictableNames: new Set(),

@@ -8,12 +8,13 @@ import {
 } from '../../src/agent/prompt.ts'
 
 /**
- * 搭一套替身：`section` 记下每次注册并按名字返回一个计入 `releases` 的 disposer。
- * `sectionOrder` 默认返回宿主的 `MCP_SERVERS`（3100），可注入 `null` 模拟读不到。
+ * 替身：`section` 记下每次注册并返回计入 `releases` 的 disposer；`sectionOrder` 默认 3100，可注入 `null`。
  */
 function makeDeps(options: { order?: number | null; throwOn?: number } = {}) {
   const registered: PromptSectionDefinition[] = []
   const releases: string[] = []
+  /** 注册 / 释放的**时序**（`makeDeps` 里 `section()` 与各 disposer 依次 push）。 */
+  const order: string[] = []
   const prompt: ScopedPromptFace = {
     section: (definition) => {
       // `throwOn` 模拟「第 n 次注册时宿主抛错」，用来钉住半注册回滚。
@@ -21,19 +22,20 @@ function makeDeps(options: { order?: number | null; throwOn?: number } = {}) {
         throw new Error('section boom')
       }
       registered.push(definition)
+      // 与 `releases` 分开记：顺序错了时两边各自都对得上，只有时序断言能发现。
+      order.push('registered')
       return () => {
         releases.push(definition.name)
       }
     },
     sectionOrder: () => (options.order === undefined ? 3100 : options.order),
   }
-  return { prompt, registered, releases }
+  return { prompt, registered, releases, order }
 }
 
 describe('sectionNamesOf', () => {
   it('targets both the instruction section and the on-demand catalog section', () => {
-    // 段落名必须与 `dsh-mcp-client` 注册的逐字一致（`server-context.ts:45,58`）：
-    // 差一个字符就会变成「多出一段」而不是「顶掉原来那段」。
+  // 段落名必须与 `dsh-mcp-client` 注册的逐字一致（正文段 `mcp:<server>`、目录段 `mcp:<server>:tools`），差一字符就是「多出一段」。
     expect(sectionNamesOf('stitch')).toEqual({
       instructions: 'mcp:stitch',
       catalog: 'mcp:stitch:tools',
@@ -47,12 +49,11 @@ describe('覆盖内容', () => {
     await applyPromptSuppression({ prompt, servers: ['stitch'], key: 'stitch', previous: null })
     // 正文与目录段都是空串 ⇒ 渲染时整段消失，prompt 里不会出现 server 名。
     expect(registered.map((section) => section.text())).toEqual(['', ''])
-    // `replacement: ''` 是**必须**的：不传的话宿主会补一句
-    // `The earlier instructions from mcp:stitch no longer apply.`，连内部段落名一起写进 prompt。
+    // `replacement: ''` 必须传：否则宿主会补一句「earlier instructions … no longer apply」，
+    // 连内部段落名一起写进 prompt。
     expect(registered.map((section) => section.replacement)).toEqual(['', ''])
-    // `retirement` 是**另一条**通知路径：段落一个同名可见注册都不剩时，宿主取最后一次
-    // 被销毁的定义上的 `retirement`（`dsh-system-prompt/lib/index.js:636`）。给通用文案，
-    // 既不留 server 名，也不会踩「空串抛 TypeError」那条（`:483`）。
+    // `retirement` 是另一条通知路径：同名段落一个都不剩时宿主取最后被销毁定义的
+    // `retirement`；给通用文案，既不留 server 名，也不踩「空串抛 TypeError」。
     const retirement = registered.map((section) => section.retirement)
     expect(retirement).toEqual(['This MCP server is no longer available.', 'This MCP server is no longer available.'])
     // 段落名不在这句文案里（内部名 `mcp:<server>` 会原样进 prompt）。
@@ -70,7 +71,6 @@ describe('applyPromptSuppression', () => {
       previous: null,
     })
     expect(registered.map((section) => section.name)).toEqual(['mcp:stitch', 'mcp:stitch:tools'])
-    // 两段都是空串：整段消失，而不是留下一句「这里是空的」或「已作废」。
     expect(registered[0]?.text()).toBe('')
     expect(registered[1]?.text()).toBe('')
     // 排序值来自宿主，不是硬编码常数。
@@ -100,8 +100,7 @@ describe('applyPromptSuppression', () => {
   })
 
   it('registers the new sections before releasing the old ones', async () => {
-    const { prompt, registered, releases } = makeDeps()
-    const order: string[] = []
+    const { prompt, registered, releases, order } = makeDeps()
     const out = await applyPromptSuppression({
       prompt,
       servers: ['stitch'],
@@ -113,10 +112,10 @@ describe('applyPromptSuppression', () => {
         },
       },
     })
-    // 先注册新的、再撤旧的：反过来的话注册抛错时旧覆盖已撤，被隐藏 server 的完整说明
-    // 立刻回到 prompt，而调用方状态里还留着旧 key ⇒ 此后永不撤销。
+    // 先注册新的再撤旧的：反过来注册抛错时旧覆盖已撤、完整说明立刻回到 prompt，
+    // 而调用方还留着旧 key。断言时序而非「各自发生过」，否则先释放后注册仍全绿。
     expect(registered).toHaveLength(2)
-    expect(order).toEqual(['released'])
+    expect(order).toEqual(['registered', 'registered', 'released'])
     out?.release()
     expect(releases).toEqual(['mcp:stitch', 'mcp:stitch:tools'])
   })

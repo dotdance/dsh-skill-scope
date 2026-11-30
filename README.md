@@ -118,4 +118,20 @@ dsh plugin --profile web add @dotdance/dsh-skill-scope
 
 关掉一个 Skill 只把它的**模型自动调用**关掉。你仍然可以在会话里手敲 `/名字` 调用它。
 
----
+## 更多文档
+
+- [设计说明](docs/design.md)：策略模型（全局 / 工程两层）、执行机制、不变量与已知限制。
+- [宿主运行时事实](docs/dsh-runtime-facts.md)：本插件依赖的宿主行为、实测结论与源码位置索引。
+
+## 开发
+
+```sh
+pnpm install
+pnpm run check   # typecheck + build + test
+```
+
+`pnpm run deploy` 构建后把本仓库作为插件装进指定 profile。
+
+## 许可证
+
+MIT

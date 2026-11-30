@@ -5,18 +5,9 @@ import { handleGlobal, type RouteDeps } from '../../src/routes/handlers.ts'
 import type { PluginContextLike } from '../../src/routes/session.ts'
 
 /**
- * 宿主 `tools` 服务的**代际差异**回归。
- *
- * 用户实测报错：`路由处理失败：TypeError: deps.tools.schemas is not a function`。
- * 事实来源（读 `/opt/homebrew/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai/dsh-tools`）：
- *
- * - 0.2.2-rc.5 / 0.2.3-alpha.1：`schemas(scope?)` 公开、`view(scope)` 返回
- *   `{ visible, registrations, knownNames, restrictableNames }`；
- * - 0.2.3-alpha.3：`schemas()` 与 `view()` 都不存在，改为 `getAll(scope)`（公开）
- *   与 `names(scope)`（返回 `{ restrictable, known }`）。
- *
- * 所以「用哪一代」只能运行时按能力探测，不能在类型上写死。本文件用两代替身分别
- * 驱动 `handleGlobal`，确保任何一代都不会让整条只读路由变成 `internal`。
+ * 宿主 `tools` 服务的代际差异回归：0.2.2 系有 `schemas(scope?)`/`view(scope)`，0.2.3-alpha.3 换成
+ * `getAll(scope)`/`names(scope)`（返回 `{restrictable, known}`）。只能运行时探测，不能在类型上写死；
+ * 两代替身各驱动一遍 `handleGlobal`，确保任何一代都不会让只读路由整条变成 `internal`。
  */
 function makeFs(): PolicyFsLike {
   return {
@@ -44,8 +35,8 @@ function makeDeps(tools: unknown): RouteDeps {
 }
 
 /**
- * 0.2.3-alpha.3 形态：`get` / `getAll` / `restrict` / `names`，外加运行时仍存在的
- * `visible`（TS 上是 private）。`visible` 才是旧 `schemas` 的等价物：不经 root。
+ * alpha.3 形态：`get`/`getAll`/`restrict`/`names`，外加运行时仍存在、类型上是 private 的 `visible`
+ * ——它才是旧 `schemas` 的等价物（不经 root）。
  */
 function toolsAlpha3() {
   const all = [{ name: 'bash' }, { name: 'mcp__codegraph__codegraph_explore' }]
@@ -61,7 +52,7 @@ function toolsAlpha3() {
   }
 }
 
-/** 只有 `getAll` / `names` 的 alpha.3 变体：钉住「没有 `visible` 时退到 `getAll`」。 */
+/** 没有 `visible` 的 alpha.3 变体：钉住退到 `getAll` 的路径。 */
 function toolsAlpha3WithoutVisible() {
   const all = [{ name: 'bash' }, { name: 'mcp__codegraph__codegraph_explore' }]
   return {
@@ -70,7 +61,7 @@ function toolsAlpha3WithoutVisible() {
   }
 }
 
-/** 0.2.2 形态：`schemas` + `view`。`view().visible` 不在替身里，钉住 `schemas` 这一档。 */
+/** 0.2.2 形态：`schemas` + 不含 `visible` 的 `view`，钉住 `schemas` 这一档。 */
 function toolsLegacy() {
   const all = [{ name: 'bash' }, { name: 'mcp__codegraph__codegraph_explore' }]
   return {
@@ -79,7 +70,7 @@ function toolsLegacy() {
   }
 }
 
-/** 0.2.2 形态的另一种：只有 `view()`（`visible` + `restrictableNames` 都在里面）。 */
+/** 0.2.2 的另一形态：只有 `view()`，`visible` 与 `restrictableNames` 都在里面。 */
 function toolsLegacyViewOnly() {
   const all = [{ name: 'bash' }, { name: 'mcp__codegraph__codegraph_explore' }]
   return {
@@ -108,9 +99,8 @@ describe('tools 服务代际兼容', () => {
   })
 
   it('PTC root 下 getAll 只回程序入口时，仍按 visible 列出 MCP 行', async () => {
-    // 宿主事实（`dsh-tools/lib/index.js:663`、`:670-672`）：`getAll` 走 `selectRoot`，
-    // 「a PTC root only its program entry」。若拿 `getAll` 当可见面，PTC profile 上
-    // 面板会一行 MCP 都没有；`visible`（`:591-605`）不经 root，必须优先。
+    // 宿主事实：`getAll` 走 `selectRoot`，PTC root 只回程序入口；拿它当可见面会让 PTC profile
+    // 一行 MCP 都没有，而 `visible` 不经 root，必须优先。
     const tools = {
       ...toolsAlpha3(),
       getAll: () => [{ name: 'run_code' }],
@@ -146,9 +136,7 @@ describe('tools 服务代际兼容', () => {
   })
 
   it('getAll 抛 TOOL_REGISTRY_UNAVAILABLE 时退回 names().known，面板仍列出 server', async () => {
-    // 实测（真实 ToolsService 实例，未挂 root registry）：
-    // `getAll()` 抛 `TOOL_REGISTRY_UNAVAILABLE`，而 `names()` 只读层、照常可用。
-    // 这条路径必须在没有 root 的 profile 上仍能画出 MCP 行。
+  // 真实 ToolsService 未挂 root registry 时 `getAll()` 抛 `TOOL_REGISTRY_UNAVAILABLE`，而 `names()` 只读层照常可用。
     const tools = {
       getAll: () => {
         throw Object.assign(new Error('no root'), { code: 'TOOL_REGISTRY_UNAVAILABLE' })
@@ -166,10 +154,7 @@ describe('tools 服务代际兼容', () => {
   })
 
   it('names().known 排在 getAll 之前：PTC root 只剩 run_code 时仍能列出 server', async () => {
-    // `getAll` 过 `selectRoot`，PTC profile 只回程序入口（`run_code`）。它返回**非 null**
-    // 的数组，所以只要排在 `names().known` 之前，`known` 就永远轮不到——面板会说
-    // 「这台 server 没有工具」，而实际上工具都在。宁可偏多（known 含被挡掉的名字），
-    // 不能偏少：用户要靠这一行把 server 打开。
+  // `getAll` 过 `selectRoot`，PTC profile 只回 `run_code`；排在 `known` 之前时 known 永远轮不到，面板会说「没有工具」。
     const tools = {
       getAll: () => [{ name: 'run_code' }],
       names: () => ({ known: new Set(['mcp__codegraph__codegraph_explore']) }),
@@ -178,13 +163,12 @@ describe('tools 服务代际兼容', () => {
     expect(result.ok).toBe(true)
     if (!result.ok) return
     expect(result.value.inventory.mcps.map((row) => row.serverName)).toEqual(['codegraph'])
-    // 没有 `restrictable` 就只读：这里 names() 没给 restrictable，面板不该谎称可关。
+    // names() 没给 restrictable 时只读：面板不该谎称可关。
     expect(result.value.inventory.mcps[0]?.restrictable).toBe(false)
   })
 
   it('names() 自己抛错时不逃逸成 internal', async () => {
-    // 审查发现：`names` 这一档原先没包 try，抛错会从 `toolNamesOf` 逃到
-    // `readMcpRows`，让整条只读路由变成 `路由处理失败：…`——正是本次要消灭的形态。
+    // `names` 这档若没包 try，抛错会逃到 `readMcpRows`，把只读路由整条变成「路由处理失败」。
     const tools = {
       names: () => {
         throw new Error('scoped context disposed')

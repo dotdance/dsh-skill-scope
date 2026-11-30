@@ -7,13 +7,10 @@ import { WorkspaceChip, WorkspaceModal } from '../../src/client/WorkspaceModal.t
 import { makeFakeClientCtx } from '../support/fake-client-ctx.ts'
 
 /**
- * 不变量 5、24、C2。
+ * 工作区入口 chip 与 WorkspaceModal：注册时机、三态策略、卡片版式与分组渲染。
  *
- * - chip 只在空白会话出现 → 不变量 24（C2：会话已有内容时不提供工程策略入口）
- * - `live: false` 必须标「非实时」→ 不变量 24（无 live Agent 就不许假装实时）
- * - 空白会话是 live 路径 → 空白会话**有** live Agent
- * - 继承/全局关闭汇总 → 不变量 5（工作区读取必须显式带 scope: agent）
- * - 已存在策略文件 → 设计 7.3（策略文件状态）
+ * 守的产品约束：chip 只在空白会话出现（已有内容时不提供工程策略入口）；`live: false` 必须标
+ * 「非实时」；工作区读取由服务端带 scope: agent 解析。
  */
 
 /** `Response` 形替身：`post` 只读 `ok` 与 `json()`。 */
@@ -23,14 +20,9 @@ function jsonOk(body: unknown, status = 200): Response {
 
 const workspaceValue = {
   /*
-   * 三态夹具：`workspace` 是**逐项表**，键不存在 = 跟随全局。
-   *
-   * - `global` 关掉 MCP `gbrain`（全局黑名单，没有「开」的可能）。
-   * - `workspace` 关掉 skill `md-word-count`（本工程显式决定 ⇒ 与全局不同 ⇒ 标红）。
-   *
-   * 这样段头的两个数不相等（skill 段 2 项、1 项被关），任何「只显示总数」的实现
-   * 都会让断言失败。注意 `workspace` 里不要放清单里不存在的名字：分组用例会自带
-   * 三行 skill 夹具，那份夹具里才有 `gbrain-status`。
+   * 三态夹具：`workspace` 是逐项表，键不存在 = 跟随全局。全局关了 MCP `gbrain`，本工程关了
+   * skill `md-word-count`（与全局不同 ⇒ 标红），段头两数因此不相等，「只显示总数」的实现过不了。
+   * `workspace` 里不要放清单里没有的名字：分组用例自带三行 skill 夹具，那里才有 `gbrain-status`。
    */
   global: { mode: 'blacklist' as const, skills: [], mcps: ['gbrain'], showOfficialSkills: false },
   workspace: { skills: { 'md-word-count': false }, mcps: {} },
@@ -103,9 +95,8 @@ afterEach(() => {
 })
 
 describe('WorkspaceModal chip registration', () => {
-  // 回归防护（实测缺陷）：入口曾在**注册期**用 `ctx.get('sessionState')` 判断空白会话，
-  // 而 DSH 里不存在该服务 → 恒为 undefined → 入口**从未注册**，工作区控制 UI 完全不显示。
-  // 正确契约是**无条件注册** + **渲染期**用 `useSession(s => s.blank)` 决定是否渲染。
+  // 入口必须无条件注册：注册期读 `ctx.get('sessionState')` 恒为 undefined（DSH 无该服务），
+  // 那样入口从不注册。是否渲染由渲染期 `useSession(s => s.blank)` 决定。
   it('registers the workspace entry unconditionally, with no registration-time session read', () => {
     const ctx = makeFakeClientCtx({ onSlotRegister: (options) => slotRegistrations.push(options) })
     apply(ctx)
@@ -113,7 +104,6 @@ describe('WorkspaceModal chip registration', () => {
     const names = slotRegistrations.map((r) => r['name'])
     expect(names).toContain('conversation.input.right')
     expect(names).toContain('shell.overlay')
-    // 注册期不得读取任何会话状态服务：那正是导致入口从未注册的缺陷。
     expect(ctx.get('sessionState')).toBeUndefined()
   })
 
@@ -214,23 +204,15 @@ describe('WorkspaceModal', () => {
   })
 
   /**
-   * 回归守卫：MCP 段那行「继承自全局：N 项（全局已关闭 M 项）」已于 2026-10-14 按用户要求
-   * **删除**。这里测的是它的**缺席**，而不是显示内容。
-   *
-   * 测缺席而不是删掉用例，是因为「删干净」本身是需求：只删 JSX 而把 `between` 接线、
-   * `inherited` 字段或本地推导留着，下次有人接回去就会复活。所以同时钉住下列三点：
-   *   - 屏幕上看不到这句话（`{total}` 插值后的任何形态）；
-   *   - `WiredCapabilityBody` 收不到 `between`（两段之间不留空节点）；
-   *   - `inherited` 不再被前端读取（服务端仍返回该字段，前端不许拿它渲染）。
-   *
-   * 注意这里**不能**只断言 `queryByText('继承自全局') === null`：React 会把相邻文本节点
-   * 分开，`继承自全局：` 与后面的数字是两个节点，整串匹配本就匹配不到，那样的断言
-   * 即使这行还在也会「通过」——是一条假守卫。
+   * 「继承自全局：N 项」这行已删除，本用例守它的**缺席**：JSX、`between` 接线与 `inherited`
+   * 读取都不能留下，否则下次有人接回去就复活。
+   * 不能只断言 `queryByText('继承自全局')`：React 把 `继承自全局：` 与数字渲染成两个文本节点，
+   * 整串匹配本就命中不了，那条断言是假守卫。
    */
   it('no longer renders the inherited-from-global summary line', async () => {
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
-    // 等面板真的加载完（否则空查询恒为 null，这条用例毫无意义）。
+    // 等面板加载完：空查询恒为 null，下面的缺席断言才有意义。
     await screen.findByTestId('mcp-local-db')
     expect(screen.queryByTestId('mcp-inherited')).toBeNull()
     expect(document.body.textContent).not.toContain('继承自全局')
@@ -238,41 +220,27 @@ describe('WorkspaceModal', () => {
   })
 
   /**
-   * 三态语义的承重用例：**全局关闭的项仍然被列出**。
-   *
-   * 旧语义（2026-10-14）里服务端把它们从 `inventory` 整条摘除，UI 里既没有行也没有计数。
-   * 三态落地后这条必须反过来：题面要求「workspace 拿与全局一样的完整列表」，否则用户在
-   * 本工程里**没有入口**把全局关闭的项打开（按钮不存在，不是按钮点不动）。
-   *
-   * 同时保留旧的两条**缺席**断言（不得再出现任何「被全局关闭 N 项」的计数或只读名单）：
-   * 完整列表不等于把内部记账摊给用户看。
+   * 全局关闭的项仍然列在清单里：否则用户在本工程**没有入口**把它打开（按钮不存在，不是点不动）。
+   * 但不得出现「被全局关闭 N 项」的计数或只读名单：完整列表不等于把内部记账摊给用户。
    */
   it('lists a globally closed MCP row without marking it and reports no closed count', async () => {
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
-    // 等面板加载完，否则空查询恒为 null，这条用例毫无意义。
+    // 等面板加载完，否则空查询恒为 null。
     await screen.findByTestId('mcp-local-db')
 
-    // ① 行在（这是本次改动的新要求）。
     const gbrain = screen.getByTestId('mcp-gbrain')
-    // ② 开关是关的：本工程没在 `workspace` 里表过态，所以跟着全局（全局关了它）。
+    // 本工程没在 `workspace` 里表过态，所以开关跟着全局（全局关了它）。
     expect(within(gbrain).getByRole('switch', { name: 'gbrain' }).getAttribute('aria-checked')).toBe('false')
-    // ③ 不标跨层差异：跟随全局 ≠ 改过全局。
     expect(within(gbrain).queryByTestId('ws-overridden')).toBeNull()
 
-    // ④ 旧的缺席断言照旧。
     expect(screen.queryByTestId('globally-closed')).toBeNull()
     expect(document.body.textContent).not.toContain('被全局关闭')
     expect(document.body.textContent).not.toContain('另有')
     expect(screen.queryByText('被全局关闭（不可在此启用）')).toBeNull()
   })
 
-  /**
-   * 反向对照：**真的改过全局的那一项必须标红**。
-   *
-   * 夹具里 `md-word-count` 在 `workspace` 里是 `false`，而全局开着它 ⇒ 跨层不一致。
-   * 没有这条，上一条用例「不标红」的断言在没有标记实现时也会通过。
-   */
+  /** 反向对照：改过全局的那一项必须标红，否则上一条「不标红」在没有标记实现时也会通过。 */
   it('marks a row whose state differs from the global setting', async () => {
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
@@ -282,12 +250,7 @@ describe('WorkspaceModal', () => {
     expect(within(screen.getByTestId('ws-skill-academic-verify')).queryByTestId('ws-overridden')).toBeNull()
   })
 
-  /**
-   * 顶部说明段的新文案（2026-10-14 终态）。整句精确匹配：写成独立 `t()` 值，
-   * 不做插值，所以这一句必须能被当成**一个完整字符串**找到。
-   *
-   * 注意用 `findByText` 对整句匹配是可行的——它没有 `{n}` 插值，React 只渲染一个文本节点。
-   */
+  // 文案是独立 `t()` 值、没有 `{n}` 插值，React 只渲染一个文本节点，所以可以整句 `findByText`。
   it('renders the final top intro wording', async () => {
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
@@ -299,11 +262,8 @@ describe('WorkspaceModal', () => {
   })
 
   /**
-   * 「与全局不同」视图按钮（2026-10-20 用户要求：在 已启用/已禁用 之后加一个）。
-   *
-   * 它问的是**跨层差异**，不是开关位置 —— 判据必须是 `row.overridden`。
-   * 夹具里 `md-word-count` 在 `workspace` 里被关（全局开着）⇒ 唯一一条不同；
-   * `gbrain` 在全局被关、本工程没表态 ⇒ 跟随，不进这个视图。
+   * 「与全局不同」按**跨层差异**筛选（判据 `row.overridden`），不是按开关位置：
+   * 夹具里只有 `md-word-count` 与全局不一致，`gbrain` 跟随全局因而不入列表。
    */
   it('filters down to items that differ from the global setting', async () => {
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
@@ -313,24 +273,18 @@ describe('WorkspaceModal', () => {
 
     await user.click(screen.getByTestId('view-overridden'))
 
-    // ① 改过全局的那一项还在。
+    // 改过全局的那一项还在。
     expect(screen.getByTestId('ws-skill-md-word-count')).toBeTruthy()
-    // ② 跟随全局的技能被筛掉。
     expect(screen.queryByTestId('ws-skill-academic-verify')).toBeNull()
-    // ③ 跟随全局的 MCP 也被筛掉（全局关了 gbrain，本工程没改它）。
     expect(screen.queryByTestId('mcp-gbrain')).toBeNull()
 
-    // ④ 切回「全部」应当把两者都放回来 —— 视图只是谓词，不是一次删除。
+    // 切回「全部」应恢复两者：视图只是谓词，不是删除。
     await user.click(screen.getByTestId('view-all'))
     expect(screen.getByTestId('ws-skill-academic-verify')).toBeTruthy()
     expect(screen.getByTestId('mcp-gbrain')).toBeTruthy()
   })
 
-  /**
-   * 反向对照：**全局层不许出现这个按钮**。
-   *
-   * 全局层没有「上一层」，「与全局不同」在那里无定义；真渲染了只会得到一个永远空着的列表。
-   */
+  // 全局层没有「上一层」，「与全局不同」在那里只会是永远空的列表。
   it('renders the overridden view button in the workspace bar only', async () => {
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
@@ -339,11 +293,8 @@ describe('WorkspaceModal', () => {
   })
 
   it('shows the official-skills switch in the view bar and saves it with the workspace policy', async () => {
-    /*
-     * 开关是**全局**展示状态，但工作区面板也展示（用户要求）。它随 `workspace/save`
-     * 一起提交，服务端只改全局文件里的那一个键；`mergeSaved` 不合并 `inventory`，
-     * 所以成功后还会再读一次，让官方行真的出现。
-     */
+    // 这个开关是全局展示状态，但随 `workspace/save` 提交；`mergeSaved` 不合并 `inventory`，
+    // 所以保存后要再读一次清单，官方行才会出现。
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
     const bar = await screen.findByTestId('view-row')
     const toggle = within(bar).getByRole('switch', { name: '显示官方 Skill' })
@@ -367,18 +318,10 @@ describe('WorkspaceModal', () => {
 
   it('saves through the workspace route and merges only revision and workspace', async () => {
     /*
-     * 承重不变量：保存响应**只合并 `revision` 与 `workspace`**，绝不整体替换视图。
-     *
-     * 这里故意让保存响应回吐一份「什么都变了」的完整视图 —— 也就是本仓库 host 侧
-     * `src/routes/handlers.ts` 的真实行为（它的 `exists` 与 `cwd` 都是**写文件之前**采集的
-     * 旧值）。若实现把整份响应铺回 state，这两个字段会被悄悄换掉。
-     *
-     * 断言按 **URL 过滤**而不是 `toHaveBeenCalledWith` 的调用序号：读取与保存在同一次
-     * 交互里都会打 `fetch`，用序号会把「哪个先发」这种无关实现细节钉进测试。
-     *
-     * 2026-10-14：原先靠「未创建，保存后创建」状态行观察 merge 结果，该行已按用户要求
-     * 删除。改为直接断言**视图里存下来的 revision**——保存响应回吐 `r2`，而标题行的工程名
-     * 仍取自读取时的 cwd，二者都证明 merge 没有整体替换。
+     * 承重不变量：保存响应只合并 `revision` 与 `workspace`，不整体替换视图。host 侧
+     * `src/routes/handlers.ts` 回吐的 `exists`/`cwd` 是写文件**之前**采集的旧值，铺回 state
+     * 会被悄悄换掉。断言按 URL 过滤而非调用序号：读与存都会打 `fetch`，序号会把无关的
+     * 发送顺序钉进测试。
      */
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       if (String(url) === '/api/skill-scope/workspace') {
@@ -417,15 +360,8 @@ describe('WorkspaceModal', () => {
 })
 
 /**
- * 批量操作按钮（「全部启用」/「全部禁用」）已于 2026-10-13 按用户要求**移除**。
- *
- * 用户原话："删除全部启用 全部禁用按钮"。移除的理由是这两个按钮的价值不足以承担
- * 它们的风险：一次点击会改写整段名单（Skills 或 MCP），而破坏性的那一个还得再弹一次
- * `confirm`；逐项开关已经能表达同样的意图，且每一步都可回滚。
- *
- * 这一组用例从「测批量行为」改为**反向守卫**：确保按钮真的不再出现，且配套的
- * `setAll` / `confirmDisableAll` 没有被留成死代码。测试从测行为转为测缺席，
- * 是因为"删干净"本身就是本次的需求——只删 JSX 而留下接线，下次有人接回去就会复活。
+ * 批量按钮（全部启用 / 全部禁用）已移除，本组是**反向守卫**：按钮不再出现，配套的
+ * `setAll` / `confirmDisableAll` 也没被留成死代码。只删 JSX 而留下接线，下次就会复活。
  */
 describe('WorkspaceModal · 批量按钮已移除', () => {
   it('renders no batch buttons on the skill segment', async () => {
@@ -451,17 +387,14 @@ describe('WorkspaceModal · 批量按钮已移除', () => {
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
     await screen.findByRole('region', { name: 'Skill' })
 
-    // 加载完就够：任何交互都不该触发 `confirm`（原先只有「全部禁用」会）。
+    // 任何交互都不该触发 `confirm`（原先只有「全部禁用」会）。
     expect(confirmMock).not.toHaveBeenCalled()
   })
 
   it('still toggles a single capability and saves', async () => {
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
-    /*
-     * 回归守卫：删批量按钮时最容易连带删坏逐项开关的接线。
-     * 这条用例确认单个开关仍然能走通保存路径。
-     */
+    // 删批量按钮时最容易连带删坏逐项开关的接线：确认单个开关仍能走通保存路径。
     const skills = await screen.findByRole('region', { name: 'Skill' })
     fetchMock.mockClear()
     await user.click(within(skills).getByRole('switch', { name: 'md-word-count' }))
@@ -477,7 +410,7 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
     const card = await screen.findByTestId('ws-skill-academic-verify')
-    // 可切换能力必须有开关（不变量 21：只能切换已存在的名字）。
+    // 可切换能力必须有开关（只能切换已存在的名字）。
     expect(within(card).getByRole('switch', { name: 'academic-verify' })).toBeTruthy()
     // 状态 tag 用 success 语气表示「已启用」。
     expect(within(card).getByTestId('tag').getAttribute('data-tone')).toBe('success')
@@ -504,11 +437,7 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
   })
 
   it('writes the plugin name as the source for a plugin-provided skill', async () => {
-    /*
-     * 用户诉求的一半：「如果来源是某个插件，来源就写插件名」。
-     * 直接给一条 `sourceLabel: 'superpowers-dsh'` 的行，断言渲染出插件名本身
-     * （而不是路径、也不是 `custom`）。
-     */
+    // 「来源」要写插件名本身（不是路径、也不是 `custom`）：`sourceLabel` 为插件名时原样渲染。
     fetchMock.mockResolvedValueOnce(
       jsonOk({
         ok: true,
@@ -540,11 +469,8 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
   })
 
   it('localizes the source value for a runtime-injected skill', async () => {
-    /*
-     * runtime 注入的 skill 没有磁盘出处（服务端给 `sourceLabel: null`）。
-     * 「来源」的值**必须出文案**，不能留空：分组头写着「运行时注入」，
-     * 展开后「来源」是空白，用户会以为详情没加载出来。
-     */
+    // runtime 注入的 skill 没有磁盘出处（`sourceLabel: null`），「来源」必须出文案：
+    // 留空会让用户以为详情没加载出来。
     fetchMock.mockResolvedValueOnce(
       jsonOk({
         ok: true,
@@ -576,14 +502,8 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
   })
 
   it('omits the source row entirely on an MCP card, which has no origin concept', async () => {
-    /*
-     * MCP 行没有「出处」概念（它们不由 skill provider 提供）。此时「来源」整行
-     * **不渲染**，而不是渲染成「来源：（空）」——后者是一条无信息的噪音行，
-     * 还会让用户以为这里本该有内容却没加载出来。
-     *
-     * 用 `mcp-local-db`（本层启用中）而不是 `mcp-gbrain`（跟随全局、处于关态），
-     * 避免把「来源行缺失」和「开关关着」两件事混在一起。
-     */
+    // MCP 行没有「出处」概念：「来源」整行不渲染，而不是渲染成「来源：（空）」——那是无信息的
+    // 噪音行。用本层启用的 `mcp-local-db`，避免与「开关关着」混为一谈。
     fetchMock.mockResolvedValueOnce(jsonOk({ ok: true, value: workspaceValue }))
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
@@ -596,11 +516,8 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
   })
 
   it('lists the full tool names on an MCP card when it is expanded', async () => {
-    /*
-     * 用户诉求：MCP 卡片展开后要能看见里面**有哪些**工具，而不是只有 `4 tools` 一个数字。
-     * 断言用的是**完整** `mcp__<server>__<tool>` 形态（不是剥了前缀的短名）：
-     * 用户要拿这串字符去对照日志与源码。
-     */
+    // 展开后要看见**有哪些**工具，而不是只有 `4 tools` 一个数字；断言用完整
+    // `mcp__<server>__<tool>` 形态（不剥前缀），用户要拿它对照日志与源码。
     fetchMock.mockResolvedValueOnce(jsonOk({ ok: true, value: workspaceValue }))
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
@@ -621,11 +538,7 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
   })
 
   it('omits the tool list entirely on a loader server that produced no tools', async () => {
-    /*
-     * `ghost` 是 loader 挂了但没产出工具的行（`toolNames: []`）。展开后**不能**出现一个
-     * 空标题 —— 那是一条无信息的噪音行，还会让用户以为清单没加载出来。
-     * 这与「MCP 行不渲染来源行」是同一原则（见上一条用例）。
-     */
+    // `ghost` 的 `toolNames` 为空：展开后不得出现空的「工具」标题（同「MCP 行不渲染来源行」）。
     fetchMock.mockResolvedValueOnce(jsonOk({ ok: true, value: workspaceValue }))
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
@@ -645,10 +558,7 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
     // 两个分区都还在。
     expect(screen.getByTestId('mcp-local-db')).toBeTruthy()
 
-    /*
-     * 关键点：**一个**搜索框同时管两个分区。分别输入两个词各自命中一个分区，
-     * 证明它不是「只过滤技能」或「只过滤 MCP」的半套实现。
-     */
+    // 一个搜索框同时管两个分区：两个词各自命中一个分区，才排除半套实现。
     const box = screen.getByRole('searchbox')
     await userEvent.type(box, 'academic')
     expect(screen.getByTestId('ws-skill-academic-verify')).toBeTruthy()
@@ -661,14 +571,8 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
   })
 
   it('narrows both numbers of the section and group counts when searching', async () => {
-    /*
-     * 计数的分子分母都取**过滤后**的行。若分母改成「过滤前的总数」，搜索 `academic`
-     * 时会显示 `1/2`，而屏幕上只有 1 张卡片 —— 用户会以为有一项被藏起来了。
-     *
-     * 夹具（见 `workspaceValue`）：skill 段 2 项、其中 `md-word-count` 被关（`1/2`）；
-     * MCP 段清单里 3 项，但 `gbrain` 被全局关闭、工作区不再列出，
-     * 所以段头是 `2/2` 而不是 `3/3` —— 分母同样只数**眼前这些行**。
-     */
+    // 分子分母都取**过滤后**的行：分母用过滤前总数时，搜 `academic` 会显示 `1/2` 而屏幕上
+    // 只有 1 张卡片。夹具里 MCP 段清单 3 项，全局关掉的 `gbrain` 不进分母，所以是 `2/3`。
     fetchMock.mockResolvedValueOnce(jsonOk({ ok: true, value: workspaceValue }))
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
@@ -710,14 +614,8 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
   })
 
   it('renders a read-only row with no switch and no reason copy', async () => {
-    /*
-     * 原先这条叫「keeps the read-only reason visible without expanding the card」，
-     * 断言默认视图里能看到原因文案「未加载」（不变量 22/26 的旧要求）。
-     * 用户 2026-10-14 明确要求删除卡片上的原因文案（原话：「删除每个 skill 里展示的
-     * "备注"这行文案, 不用展示这个」；追问后确认「两处都删，完全不再展示原因文案」），
-     * 故断言改为：只读行仍然**没有开关**，且**没有任何原因文案**。
-     * 不变量 22/26 的「只读」语义仍由「没有开关」承载。
-     */
+    // 只读行没有开关，也没有任何原因文案（用户要求完全不再展示原因）；
+    // 「只读」语义只由「没有开关」承载。
     fetchMock.mockResolvedValueOnce(jsonOk({ ok: true, value: workspaceValue }))
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
@@ -728,14 +626,9 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
   })
 
   it('locks an upstream-disabled skill: no switch, labelled, no override mark, counted as off', async () => {
-    /*
-     * 上游 SKILL.md 写了 `disable-model-invocation: true` 的 skill。
-     * 本插件的开关只做减法，点了也打不开它，所以**不渲染开关**；但必须标出原因
-     * （`row-locked`：锁形图标 + 短文案，完整理由进 `title` 与展开区），
-     * 否则用户看到的只是一张莫名点不动的灰卡。
-     * 这一行同时**计进分母、不计进分子**（段头 1/2 与两张卡片一致），
-     * 并且不挂「与全局不同」——它的状态不是本工程造成的。
-     */
+    // 上游 SKILL.md 写了 `disable-model-invocation: true`：本插件开关只做减法，点了也打不开它，
+    // 所以不渲染开关，改用 `row-locked` 标出原因（完整理由进 `title` 与展开区），
+    // 否则用户只看到一张莫名点不动的灰卡。它计进分母不计进分子，且不挂「与全局不同」。
     const value = {
       ...workspaceValue,
       inventory: {
@@ -754,42 +647,28 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
     expect(within(row).queryByRole('switch')).toBeNull()
     expect(within(row).getByTestId('row-locked').textContent).toBe('skill 内已禁用')
     expect(within(row).getByTestId('row-locked').getAttribute('title')).toContain('disable-model-invocation')
-    /*
-     * 图形与文字并存：锁形图标是「我改不了」与「我关的」这两类灰卡唯一的非阅读区分，
-     * 缺了它这条标注就只是第二段小字（用户原话要的就是锁形）。
-     */
+    // 锁形图标是「我改不了」与「我关的」两类灰卡唯一的非阅读区分。
     expect(within(row).getByTestId('row-locked').querySelector('svg')).not.toBeNull()
-    /*
-     * 关闭态与计数：灰卡 + 锁形标注，**不再**叠一个「已禁用」tag。
-     * 那个 tag 与用户亲手关掉的行长得一模一样，会把「谁关的」稀释掉；
-     * 状态仍由灰态、锁形标注与展开区的「状态」明细表达。计 1/2（可见两行，只有 academic-verify 算启用）。
-     */
+    // 不再叠「已禁用」tag：它与用户亲手关掉的行长得一样，会稀释「谁关的」；
+    // 状态由灰态、锁形标注与展开区明细表达。计 1/2（两行里只有 academic-verify 算启用）。
     expect(within(row).queryByText('已禁用')).toBeNull()
     expect(screen.getByTestId('ws-skill-count').textContent).toBe('1/2 项')
-    // 上游禁用不是本工程的差异，不标红（`workspace` 里那笔残留 false 也不该被当成本工程的关）。
+    // 上游禁用不是本工程的差异，不标红（`workspace` 里的残留 false 也不算本工程的关）。
     expect(within(row).queryByTestId('ws-overridden')).toBeNull()
-    // 邻行不受影响，仍然是可切换的正常行。
+    // 邻行不受影响。
     const normal = screen.getByTestId('ws-skill-academic-verify')
     expect(within(normal).getByRole('switch', { name: 'academic-verify' })).toBeTruthy()
     expect(within(normal).queryByTestId('row-locked')).toBeNull()
-    /*
-     * 完整理由必须能在**展开区**读到，不能只挂 `title`：`title` 需要悬停，
-     * 触屏设备没有悬停，那些设备上这行就变成「点不动也没有解释」。
-     * 这一步放在最后：展开后「已禁用」会出现在「状态」明细里，
-     * 先跑收起态的精确断言（此时它必须**不存在**），再展开。
-     */
+    // 完整理由必须能在展开区读到：只挂 `title` 要悬停，触屏设备上这行就变成「点不动也没解释」。
+    // 展开后「已禁用」会出现在「状态」明细里，所以上一条收起态断言必须先跑。
     await userEvent.click(within(row).getByRole('button', { name: /展开/ }))
     expect(within(row).getByText('disable-model-invocation: true', { exact: false })).toBeTruthy()
   })
 
   it('renders the switch as a two-layer track and thumb', async () => {
-    /*
-     * 回归守卫：开关改成「外层透明 button + 内层 track/thumb」两层结构，
-     * 因为原先画在 button 自身上的 1px 边框会把 28x16 的内容区吃成 26x14，
-     * 深色主题下滑块几乎看不出位移。
-     * 内层两个 span 必须是 `aria-hidden` 的纯装饰——可达名只由 button 的 aria-label 提供，
-     * 否则屏幕阅读器会把轨道和滑块也当成内容念出来。
-     */
+    // 开关是「外层透明 button + 内层 track/thumb」两层：画在 button 上的边框会把 28x16 内容区
+    // 吃成 26x14，深色主题下滑块几乎看不出位移。内层 span 必须 `aria-hidden`，
+    // 可达名只由 aria-label 提供。
     fetchMock.mockResolvedValueOnce(jsonOk({ ok: true, value: workspaceValue }))
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
@@ -804,11 +683,9 @@ describe('WorkspaceModal · 卡片版式（目标效果对齐）', () => {
 
 describe('WorkspaceModal skill grouping', () => {
   /**
-   * 三行分属两组，用来验证分组渲染与「每组独立折叠」。
-   *
-   * `workspace` 必须**自己重述**：下面把 `inventory.skills` 换成另一批名字，
-   * 若沿用基础夹具的逐项表，被关掉的名字就不在这批里 —— 组头计数会退化成 `2/2`，
-   * 「只显示总数的写法」也能让它通过。
+   * 三行分属两组，验证分组渲染与每组独立折叠。`workspace` 必须自己重述：下面换了
+   * `inventory.skills` 的名字，沿用基础夹具的逐项表会让被关项不在清单里，组头计数
+   * 退化成 `2/2`，「只显示总数」的写法也能通过。
    */
   const groupedValue = {
     ...workspaceValue,
@@ -830,8 +707,7 @@ describe('WorkspaceModal skill grouping', () => {
     // 组名取服务端算好的 `groupLabel`（插件名 / 文件夹名），不是绝对路径。
     const gbrain = await screen.findByTestId('group:/r/gbrain/skills')
     expect(within(gbrain).getByText('gbrain')).toBeTruthy()
-    // 计数是 `启用/总量`。夹具里 `gbrain-status` 已被关掉（见 `groupedValue.workspace`），
-    // 所以是 `1/2` 而不是 `2`——只显示总数看不出组里有几项被关。
+    // 计数是 `启用/总量`：`gbrain-status` 被关 ⇒ `1/2`，只显示总数看不出有项被关。
     expect(within(gbrain).getByText('1/2')).toBeTruthy()
     expect(within(gbrain).getByTestId('ws-skill-gbrain-status')).toBeTruthy()
 
@@ -842,17 +718,13 @@ describe('WorkspaceModal skill grouping', () => {
   })
 
   it('collapses one group without collapsing the others', async () => {
-    /*
-     * 「每组各自持有一份折叠状态」是承重行为：若用一个布尔表示整段折叠，
-     * 折掉 `gbrain` 会连 `superpowers-dsh` 一起折掉，视觉分组就退化成整段折叠。
-     */
+    // 每组各持一份折叠状态：用一个布尔表示整段折叠，折掉 `gbrain` 会连另一组一起折掉。
     fetchMock.mockResolvedValueOnce(jsonOk({ ok: true, value: groupedValue }))
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
     const gbrain = await screen.findByTestId('group:/r/gbrain/skills')
     const superpowers = screen.getByTestId('group:/r/node_modules/superpowers-dsh/skills')
-    // 用组头按钮的**精确可达名**（组名 + 计数），而不是 `/gbrain/` —— 正则会把卡片里
-    // `展开: gbrain-status` 那个按钮也匹配进来，`getByRole` 于是因多个命中而抛错。
+    // 用组头按钮的精确可达名（组名 + 计数）：`/gbrain/` 会把卡片里「展开: …」的按钮也匹配进来。
     const toggle = within(gbrain).getByRole('button', { name: 'gbrain1/2' })
 
     expect(toggle.getAttribute('aria-expanded')).toBe('true')
@@ -868,8 +740,8 @@ describe('WorkspaceModal skill grouping', () => {
   })
 
   it('shows a localized label for the group that has no path', async () => {
-    // runtime 注入的 skill 没有路径，服务端给空 `groupLabel`；前端必须换成文案，
-    // 不能渲染空串（用户会看到一个光秃秃的箭头）或哨兵值（一串控制字符）。
+    // runtime 注入的 skill 没有路径，`groupLabel` 是空串：前端必须换文案，不能渲染空串
+    // （光秃秃的箭头）或哨兵值（控制字符）。
     fetchMock.mockResolvedValueOnce(
       jsonOk({
         ok: true,
@@ -890,13 +762,8 @@ describe('WorkspaceModal skill grouping', () => {
   })
 
   it('stays flat when the server sends no group fields', async () => {
-    /*
-     * 旧版服务端（或不返回分组的路径）不给 `group`。此时必须保持扁平列表——
-     * 补一个空组会把「服务端没给」伪装成「给了空组」，还会让 MCP 段也跟着被分组。
-     *
-     * 这里**必须显式构造无 `group` 的载荷**，不能复用 `workspaceValue`：那份夹具
-     * 已经带分组字段（它是当前的正常形态），套用它这条用例就测不到降级路径。
-     */
+    // 服务端不给 `group` 时必须保持扁平：补一个空组会把「没给」伪装成「给了空组」，还会让
+    // MCP 段跟着分组。必须显式构造无 `group` 的载荷——`workspaceValue` 已带分组字段。
     fetchMock.mockResolvedValueOnce(
       jsonOk({
         ok: true,

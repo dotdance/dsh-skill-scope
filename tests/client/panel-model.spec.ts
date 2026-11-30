@@ -3,13 +3,9 @@ import { toSkillRows } from '../../src/client/panel-model.ts'
 import type { SkillRowValue } from '../../src/client/types.ts'
 
 /**
- * `toSkillRows` 的「上游禁用模型调用」分支（纯函数单测，不起 DOM）。
- *
- * 为什么单独测这一层：`WorkspaceModal.spec` / `GlobalPanel.spec` 走的是完整挂载，
- * 一条断言失败要翻三层（路由 → 行派生 → 卡片）。这里直接喂线上形状，把
- * `upstreamModelInvocable` 与 `modelInvocable` 的**四种组合**逐一定死，
- * 尤其是「本插件遮蔽（`modelInvocable: false` 但上游允许）」这一格 —— 那是最容易
- * 写反的一格：写反的后果是用户自己关掉的行被永久锁死，面板再也打不开它。
+ * `toSkillRows` 的「上游禁用模型调用」分支（纯函数，不起 DOM）：把 `upstreamModelInvocable`
+ * 与 `modelInvocable` 的四种组合逐一钉死。最容易写反的是「本插件遮蔽（`modelInvocable: false`
+ * 但上游允许）」那格——写反会把用户自己关掉的行永久锁死，面板再也打不开它。
  */
 
 /** 只映射本文件用到的两条词条，其余回落到 key，便于断言文案而非硬编码。 */

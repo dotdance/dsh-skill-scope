@@ -7,7 +7,7 @@ import {
   EMPTY_POLICY,
   serializeGlobalPolicy,
 } from '../../src/policy/schema.ts'
-import { globalPolicyPath, policyLockPath, workspacePolicyPath } from '../../src/policy/paths.ts'
+import { globalPolicyPath, workspacePolicyPath } from '../../src/policy/paths.ts'
 import { PolicyStore, nodePolicyFs, sha256Hex, type PolicyFsLike } from '../../src/policy/store.ts'
 
 /** 内存文件系统替身：把 `Map` 当作磁盘，并记录被抛错模拟的写。 */
@@ -127,10 +127,8 @@ describe('PolicyStore', () => {
   })
 
   /*
-   * 全局文件的解析警告必须在**唯一的数据源**处落日志：`loadGlobal` 有三个消费方
-   * （面板 `readGlobalValue`、工作区视图、执行路径 `hooks.evaluate`），只在路由层记
-   * 就意味着「用户从不打开面板」时坏策略一行日志都没有。
-   * 同时按 `revision + warning` 去重：`agent/created` 会反复读同一份文件。
+   * 解析警告必须在唯一数据源处落日志：`loadGlobal` 有三个消费方（面板、工作区视图、执行路径），只在路由层记
+   * 的话「用户从不打开面板」时坏策略一行日志都没有；按 `revision + warning` 去重，因为 `agent/created` 反复读。
    */
   it('reports the global parse warning once per revision', async () => {
     const broken = '{ "skills": ["a", "Bad Name"] }'
@@ -179,8 +177,7 @@ describe('PolicyStore', () => {
   })
 
   /**
-   * 工作区面板也展示「显示官方 Skill」开关，而它存在**全局**文件里；工作区面板没有
-   * 全局 revision。`setGlobalShowOfficialSkills` 因此走锁内「读—改—写」，只动那一个键。
+   * 工作区面板也展示「显示官方 Skill」，而它存在全局文件里、面板没有全局 revision：该方法走锁内读—改—写，只动那个键。
    */
   it('updates only the display switch and keeps the name lists', async () => {
     const { store, files } = makeStore({
@@ -229,11 +226,9 @@ describe('PolicyStore', () => {
   it('runs every save inside the file lock, passing the policy path itself', async () => {
     const { store, lockFiles } = makeStore()
     await store.saveGlobal(EMPTY_POLICY, null)
-    // 传给 withFileLock 的必须是**策略文件路径**：库自己拼 `${filename}.lock`
-    // （appendix: `dsh-atomic-write/lib/index.js:189`）。若传 `policyLockPath(...)`
-    // （已带 `.lock`），锁名会变成 `*.lock.lock` —— 实测报错信息里出现过。
+    // 必须传策略文件路径：库自己拼 `${filename}.lock`，传已带 `.lock` 的会变成 `*.lock.lock`。
     expect(lockFiles.at(-1)).toBe(globalPolicyPath())
-    expect(lockFiles.at(-1)).not.toBe(policyLockPath(globalPolicyPath()))
+    expect(lockFiles.at(-1)).not.toBe(`${globalPolicyPath()}.lock`)
   })
 
   it('serializes concurrent saves through one queue', async () => {
@@ -260,23 +255,9 @@ describe('PolicyStore', () => {
 })
 
 /**
- * 真实文件系统上的回归测试。
- *
- * 内存替身 `PolicyFsLike` 不经过 `withFileLock`，**无法复现**这个缺陷：
- * 缺陷发生在 `withFileLock` 用 `wx` 建锁文件时（父目录不存在 → ENOENT），
- * 而替身的 `makeLock()` 只是记录路径然后直接调用回调。
- * 因此这一组必须走真实的 `$DSH_HOME` 解析路径与真实的原子写/文件锁。
- *
- * 实测缺陷原文：
- * `写入策略文件失败：/home/user/.dsh/skill-scope/global.json：
- *  Error: ENOENT: no such file or directory, open
- *  '/home/user/.dsh/skill-scope/global.json.lock.lock'`
- * 两个原因叠加：① 锁不会建父目录；② 锁名被多拼了一次 `.lock`。
- *
- * **重定向手法**：不往 `PolicyStore` 注入路径（`StoreDeps` 里没有这个字段，
- * 也不该为一个测试加宽生产接口），而是改 `process.env.DSH_HOME`——
- * `dshHomePath()` 每次调用都走 `resolveDshHome()` 现读 `$DSH_HOME`
- * （`dsh-home-paths/lib/index.js:109,132-133`），所以改环境变量即可生效。
+ * 真实文件系统回归：内存替身不经过 `withFileLock`，复现不了这个缺陷——缺陷出在用 `wx` 建锁文件时父目录不存在
+ * （`ENOENT … open '…/global.json.lock.lock'`：父目录未建 + 锁名多拼一次）。重定向手法：不注入路径（`StoreDeps`
+ * 没有该字段，也不该为测试加宽生产接口），改 `process.env.DSH_HOME`——`dshHomePath()` 每次经 `resolveDshHome()` 现读。
  */
 describe('真实文件系统：全局策略目录不存在时也能写入（回归）', () => {
   let home: string
@@ -296,28 +277,22 @@ describe('真实文件系统：全局策略目录不存在时也能写入（回�
 
   it('creates the missing parent directory and succeeds on the first global save', async () => {
     const target = globalPolicyPath()
-    // 前置断言：`$DSH_HOME/skill-scope/` 必须不存在——这正是线上首写的情形。
+    // 前置断言：`$DSH_HOME/skill-scope/` 必须不存在——线上首写即此情形。
     expect(existsSync(dirname(target))).toBe(false)
 
     const store = new PolicyStore({ fs: nodePolicyFs, logger: { warn: () => {} } })
 
     const outcome = await store.saveGlobal({ mode: 'blacklist', skills: ['b', 'a'], mcps: [], showOfficialSkills: false }, null)
     expect(outcome.ok).toBe(true)
-    // 目录被建出来了，文件真的落盘。
     expect(existsSync(target)).toBe(true)
-    // 落盘形状是**扁平**的 `{mode,skills,mcps}`（`serializeGlobalPolicy` → `toRows`，
-    // 没有 `.default` 包装——那是工作区文件才有的层名）；名字去重并升序（`SORTED_UNIQUE`）。
+    // 落盘形状是扁平的 `{mode,skills,mcps}`（没有 `.default` 包装，那是工作区层才有的），名字去重升序。
     const written = JSON.parse(await readFile(target, 'utf8'))
     expect(written).toEqual({ mode: 'blacklist', skills: ['a', 'b'], mcps: [], showOfficialSkills: false })
   })
 })
 
 describe('工作区策略', () => {
-  // 工作区用例必须用**真实存在**的 cwd：`saveWorkspace` 内部会调
-  // `ensureParentDir`（真实 `mkdir`，不走注入的 fs 替身），把 cwd 写成
-  // `/home/user/proj/demo` 这类固定路径时，只有在作者本机恰好存在才通过，
-  // 换到 CI 的干净 runner 就 `EACCES`。用 `mkdtemp` 造一次性目录，
-  // 平台无关且彼此隔离。
+  // 必须用真实存在的 cwd：`saveWorkspace` 内部真实 `mkdir`（不走注入的 fs 替身），固定路径只在作者本机存在、CI 上 EACCES。
   let cwd: string
 
   beforeEach(async () => {
@@ -348,8 +323,7 @@ describe('工作区策略', () => {
   })
 
   it('loads from the workspace path and reports it', async () => {
-    // 旧格式：`default` 行 + 数组。数组元素一律读成 `false`（「关」）。
-    // `mode` 不再参与——工作区层现在存的是逐项绝对状态，没有模式可言。
+    // 旧格式：`default` 行 + 数组，元素一律读成 false；`mode` 不再参与（工作区层存逐项绝对状态）。
     const { store } = makeStore({
       [workspacePolicyPath(cwd)]: '{"default":{"mode":"whitelist","skills":["a"],"mcps":[]}}',
     })
@@ -369,7 +343,7 @@ describe('工作区策略', () => {
   })
 
   it('drops entries that agree with the global layer when saving', async () => {
-    // 写盘按**全局当前状态**剔除同向条目。全局在锁内读取，才不会在两次读之间漂移。
+    // 写盘按全局当前状态剔除同向条目；全局在锁内读取，才不会在两次读之间漂移。
     const { store, files } = makeStore({
       [globalPolicyPath()]: serializeGlobalPolicy({ mode: 'blacklist', skills: ['a'], mcps: [], showOfficialSkills: false }),
     })

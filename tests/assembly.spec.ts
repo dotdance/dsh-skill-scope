@@ -1,20 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 import { assemble, readConfiguredServers, watchManagerServers, type AssemblyContext } from '../src/assembly.ts'
 import { apply, inject, name } from '../src/index.ts'
-import { makeFakeCtx, type FakeContext } from './support/fake-ctx.ts'
+import { makeFakeCtx } from './support/fake-ctx.ts'
 
-/**
- * 装配层单测。
- *
- * **这一层为什么必须单独测**：`src/index.ts` 的 `apply()` 早期是 Task-1 骨架，
- * 只打一行日志、从不调用 `registerRoutes()` / `installAgentHooks()`。
- * 下层（routes/handlers、agent/hooks、policy/store）各自都有单测且全绿，
- * **但没有任何用例断言「它们被接线了没有」**，于是「插件根本不注册路由」这个缺陷
- * 一路漏到运行期——实测症状是工作区控制 UI 打不开（`/api/skill-scope/workspace` 返回
- * 宿主的 404 body `{"error":"Not Found"}`，不是插件的 `bad_request`）。
- * 本文件补的就是这个缺口。
- */
+/** 装配层单测：断言 `apply()` 真的接线了路由、事件与 mcpManager 订阅——没接线时面板看到的是宿主 404。 */
 
 /** 宿主 inject 保证到场的三个服务，用最小替身顶上。 */
 function hostServices(extra: Record<string, unknown> = {}): Record<string, unknown> {
@@ -42,17 +32,7 @@ function recordingConnection(registered: string[], dispose: () => Promise<void> 
   }
 }
 
-/**
- * **每条路由一个独立句柄**的 connection 替身：每次被调用都把 path 记进 `handled`。
- *
- * 为什么需要它：`recordingConnection` 让 4 条路由共用同一个 `dispose`，
- * `toHaveBeenCalledTimes(4)` 于是无法区分「4 条各自释放一次」与「同一条释放 4 次」，
- * 也发现不了解放错对象。要断言「每条路由各自被释放」，句柄必须一一对应。
- *
- * **故意不幂等**：宿主真实的 disposer 是幂等的，但替身若也去重，「重复 dispose 不重复
- * 释放」这条断言就变成替身自己的性质、而不是 `src/assembly.ts` 里 `released` 守卫的性质
- * （实测：替身自带去重时，删掉 `released` 守卫用例仍然全绿）。去重是**被测方**的责任。
- */
+/** 每条路由一个独立句柄，故意不幂等：去重是 `released` 守卫的责任，替身代做会抹掉幂等用例的信号。 */
 function perRouteConnection(registered: string[], handled: string[]): Record<string, unknown> {
   return {
     fetch: {
@@ -94,29 +74,17 @@ describe('assemble：路由接线', () => {
     expect([...handled].sort()).toEqual([...registered].sort())
     expect(handled).toHaveLength(4)
 
-    // 幂等：再调两次不得再碰宿主句柄（替身**不**替我们做去重）。
-    //
-    // 这条守的是**不变量**，两层各自实现：`src/assembly.ts:310-315` 的 `released` 与
-    // `src/routes/register.ts:132-135` 的 `cleanup`。所以单删任一层仍然绿（实测），
-    // 两层一起去掉才红 —— 断言不再是替身自带的性质，但也不是单层的信号。
+    // 幂等：再调两次不得再碰宿主句柄（替身不去重）；不变量由 `released` 与注册处 cleanup 两层各自实现，单删一层仍绿。
     await assembly.disposeRoutes()
     await assembly.disposeRoutes()
     expect(handled).toHaveLength(4)
 
-    // 注入回调与注册链路都没抛：cordis 会把它吞进 `_error`，单测里只有替身这条通道
-    // 能看见（否则「注册抛错」会表现成「路由少了」而不是失败）。
+    // 注入回调与注册链路都没抛：cordis 会把错误吞进 `_error`，只有替身这条通道看得见。
     expect(ctx.errors).toEqual([])
   })
 
-  /*
-   * 真实时序下的释放：`ctx.inject` 的回调在微任务里才跑（cordis `Fiber._reload()` 首句
-   * `await Promise.resolve()`），所以 `assemble()` 同步返回时路由**还没注册**。
-   *
-   * 交出去的必须是**转发函数**而不是那个 `let` 的值。交值就等于永久交出初始的 no-op：
-   * 卸载不释放路由 → 重载时同 path 二次注册被宿主拒绝 → 新实例一条路由都没有，
-   * 面板整片 404 到重启。上面那条用例走的是同步 `inject` 替身，恰好照不出这个缺陷，
-   * 所以这里必须显式打开 `deferInject`。
-   */
+  /* 真实时序：`inject` 回调在微任务才跑，`assemble()` 同步返回时路由尚未注册——必须交转发函数，否则卸载不释放。
+   * 同步执行回调的替身照不出这个差异（`deferInject: true` 才是真机行为）。 */
   it('releases routes that only register on a later microtask', async () => {
     const registered: string[] = []
     const handled: string[] = []
@@ -135,15 +103,8 @@ describe('assemble：路由接线', () => {
     expect(handled).toHaveLength(4)
   })
 
-  /*
-   * 服务 churn：cordis 在 `connection` 被移除又提供时会**重跑** `inject` 回调，并先调用
-   * 上一次回调**返回的** disposer（`Fiber._reload()`，真 cordis 探针实测：
-   * `RERUN_LOG = [callback, ---remove---, dispose, ---reprovide---, callback]`）。
-   *
-   * 回调不 return disposer 的话，本插件没有任何机会在 churn 时收手：同 path 二次注册，
-   * 宿主 webserver 直接抛 `webserver: duplicate exact route`（`dsh-host-webserver/lib/index.js:375`）。
-   * 这里直接调替身收下的句柄模拟 cordis 的自动释放，并顺带钉住幂等。
-   */
+  /* churn 时 cordis 先调上次回调返回的 disposer；不 return 就没收手机会，同 path 二次注册会让宿主 webserver
+   * 直接抛 duplicate exact route。 */
   it('hands cordis a disposer so service churn cannot double-register', async () => {
     const registered: string[] = []
     const handled: string[] = []
@@ -156,7 +117,7 @@ describe('assemble：路由接线', () => {
     expect(registered).toHaveLength(4)
     expect(ctx.injectDisposers).toHaveLength(1)
 
-    // 模拟 cordis：churn 时先调回调返回的 disposer。
+    // 模拟 cordis：churn 时先调回调返回的 disposer；与 `disposeRoutes` 撞在同一次卸载上也要幂等。
     await ctx.injectDisposers[0]?.()
     expect(handled).toHaveLength(4)
     // 幂等：cordis 的自动调用与 `disposeRoutes` 可能撞在同一次卸载上。
@@ -165,15 +126,7 @@ describe('assemble：路由接线', () => {
     expect(handled).toHaveLength(4)
   })
 
-  /*
-   * churn 之后 `disposeRoutes` 必须指向**新闭包**。
-   *
-   * 这条守的是 `src/assembly.ts` 里 `let released = false` 的**作用域**：它必须留在回调
-   * 体内（每次重跑一个新闭包）。一旦有人把它提到 `assemble` 作用域或模块作用域，
-   * 语义立刻变成「第一次释放后永久 no-op」——churn 后新注册的 4 条路由永远释放不掉，
-   * 宿主重复路由抛错、面板 404。实测把 `released` 外提后，本文件其它用例仍全绿，
-   * 只有这一条会红。
-   */
+  /* churn 后 `disposeRoutes` 必须指向新闭包：`released` 留在回调体内，外提后新路由永远释放不掉。 */
   it('survives a connection churn and still releases the routes the new callback registered', async () => {
     const registered: string[] = []
     const handled: string[] = []
@@ -194,24 +147,15 @@ describe('assemble：路由接线', () => {
     expect(handled.slice(4).sort()).toEqual([...registered.slice(4)].sort())
   })
 
-  /*
-   * `inject` 的第一条契约：**依赖不齐就不执行**。
-   *
-   * 生产上把 `ctx.inject(['connection'], …)` 的服务名写错一个字母，回调永不执行、4 条路由
-   * 静默缺失（面板打开看到的是宿主的 404 body），日志一行没有。替身原来无视 `names`
-   * 无条件执行，这个缺陷在单测里永远照不出来。
-   */
+  /* `inject` 依赖不齐就不执行：服务名写错一个字母，路由静默缺失且日志一行没有。 */
   it('keeps the routes pending until the declared service shows up', async () => {
     const registered: string[] = []
     const ctx = makeFakeCtx(hostServices())
 
     const assembly = assemble(ctx as unknown as AssemblyContext)
     expect(registered).toEqual([])
-    /*
-     * 两条可选嵌套注入：`connection`（4 条路由）与 `mcpManager`（配置变化订阅）。
-     * 后者不能退回同步 `ctx.get('mcpManager')`：真机上 manager 比本插件晚挂载，
-     * 同步读只会拿到 undefined，订阅静默不建立（真机实测 `manager=undefined`）。
-     */
+    /* 两条可选嵌套注入：`connection`（4 条路由）与 `mcpManager`（配置变化订阅）；后者不能退回同步 `ctx.get`，
+     * 真机上 manager 晚于本插件挂载，同步取只会拿到 undefined。 */
     expect(ctx.pendingInjects).toHaveLength(2)
 
     // 宿主在装配之后才提供 connection：依赖齐了，回调才跑。
@@ -229,8 +173,8 @@ describe('assemble：事件接线', () => {
     const ctx = makeFakeCtx(hostServices())
     assemble(ctx as unknown as AssemblyContext)
 
-    // `agent/created` 是串行派发，收窄必须挂在这里才能早于首次装配（设计 5.2）。
-    // 后两个事件名是**斜杠**：必须与宿主 emit 逐字一致，写成点号会静默收不到（见 hooks.ts 注册处注释）。
+    // `agent/created` 是串行派发，收窄必须挂在最早的订阅点；后两个事件名带斜杠，
+    // 必须与宿主 emit 逐字一致，写成点号会静默收不到。
     expect([...ctx.listeners.keys()].sort()).toEqual(['agent/created', 'agent/disposed', 'skills/change', 'tools/change'])
   })
 
@@ -241,9 +185,7 @@ describe('assemble：事件接线', () => {
 
     expect(() => assembly.disposeHooks()).not.toThrow()
 
-    // 断言每条事件都**退光**，而不是断言 `listeners.size === 0`：
-    // 替身的 `on` 用 `listeners.set(event, filtered)`，退订后 Map 里仍留着空数组这个键，
-    // 所以 `size` 永远是 4，拿它当断言测的是替身的实现细节而不是行为。
+    // 断言每条事件都退光而非 `listeners.size === 0`：替身退订后仍留着空数组键，`size` 恒为 4。
     expect([...ctx.listeners.values()].every((entries) => entries.length === 0)).toBe(true)
   })
 
@@ -289,9 +231,8 @@ describe('readConfiguredServers', () => {
   })
 
   it('merges mcpManager entries and skips retained records of removed servers', async () => {
-    // Settings 暴露的是 manager 的 `Config.servers`，那条路径**不产生 loader 行**：
-    // 只读 loader 会把这类 server 当成不存在，既不收窄工具也不撤 prompt 段落。
-    // `list()` 还会带出「条目已删、实例没能确认关闭」的残留记录（`configured: false`），
+    // Settings 里的 server 不产生 loader 行，只读 loader 会把它当成不存在；
+    // `list()` 还会带出「条目已删、实例未确认关闭」的残留记录（`configured: false`），
     // 那些名字不该出现在面板里。
     const ctx = makeFakeCtx(
       hostServices({
@@ -362,9 +303,8 @@ describe('plugin entry：apply 接线', () => {
 
     expect(registered.length).toBe(4)
     expect(ctx.listeners.has('agent/created')).toBe(true)
-    // 四条 effect：`apply` 自己的两条（disposeHooks / disposeRoutes）、
-    // `installAgentHooks` 内部那条 `ctx.effect(() => stopAll)`（src/agent/hooks.ts:331），
-    // 以及本次新增的 `mcpManager.watch` 订阅（配置变化即时生效）。
+    // 四条 effect：apply 自己的 disposeHooks / disposeRoutes、installAgentHooks 内部的
+    // stopAll effect，以及 mcpManager.watch 订阅（配置变化即时生效）。
     expect(ctx.effects.length).toBe(4)
   })
 
@@ -377,13 +317,7 @@ describe('plugin entry：apply 接线', () => {
   })
 })
 
-/**
- * 可控的 `AsyncIterable`：测试自己决定什么时候推下一批视图，以及什么时候结束。
- *
- * 不用真实 `mcpManager`：要测的是「名字集合变了才回调」这条判据，与连接状态机无关。
- * 手写而不是攒数组，是因为要断言「推送 → 回调」的**时序**（推一批、让出微任务、再看结果），
- * 攒数组只能测到最终值、测不到「状态变化不触发回调」。
- */
+/** 可控 `AsyncIterable`：测试自己控制推送时机与结束；只测「名字集合变了才回调」，不碰连接状态机。 */
 function pushable<T>(): { push(value: T): void; end(): void; iterable: AsyncIterable<T> } {
   const buffer: T[] = []
   let wake: (() => void) | null = null
@@ -427,18 +361,8 @@ async function flush(times = 4): Promise<void> {
   for (let index = 0; index < times; index += 1) await Promise.resolve()
 }
 
-/**
- * 装配 ctx 的最小替身。
- *
- * `inject` **同步**执行回调：`watchManagerServers` 用的是 `ctx.inject(['mcpManager'], …)`
- * 订阅，不是同步 `ctx.get('mcpManager')` —— 真机上 `mcpManager` 在本插件装配**之后**才挂载，
- * 同步读只会拿到 `undefined`（真机实测 `manager=undefined watch=absent`），于是订阅静默不建立。
- * 替身若不同步跑回调，就把被测的那条边整段跳过了：测试全绿而线上毫无作用。
- *
- * 与真 cordis 一致，替身**收下并转发回调返回的 disposer**（`disposeInjections`），
- * 也支持 `replaceManager`：服务换人时先跑旧 disposer、再用新服务跑一次注入回调 ——
- * 「每代订阅各用一个 `AbortController`」那条约束只有这样才测得到。
- */
+/** 装配 ctx 最小替身：`inject` 同步执行并收 disposer，`replaceManager` 模拟换人（先跑旧 disposer）；
+ * 真机上 manager 晚于本插件挂载，同步 `ctx.get` 只会拿到 undefined。 */
 type WatchCtx = AssemblyContext & {
   disposeInjections: () => void
   replaceManager: (next: unknown) => void
@@ -534,9 +458,8 @@ describe('watchManagerServers：配置变化驱动', () => {
     await flush()
     expect(calls).toHaveLength(1)
 
-    // 残留清理记录（用户已删、实例没关干净）**不进**名字集合 → 不算变化。
-    // 这一条是必须的：`list()` 会把这类记录一起带出来，若不过滤，删掉的 server
-    // 会每隔几次状态推送就重新触发一次重落地，而且面板上会重新出现。
+    // 残留记录（`configured: false`）不进名字集合：`list()` 会把它们带出来，
+    // 不过滤的话已删的 server 会反复触发重落地并重新出现在面板上。
     stream.push([{ name: 'a', configured: true }, { name: 'b', configured: false }])
     await flush()
     expect(calls).toHaveLength(1)
@@ -550,8 +473,7 @@ describe('watchManagerServers：配置变化驱动', () => {
     const calls: number[] = []
     const ctx = watchCtx({
       list: () => [],
-      // 真实 `watch(signal)` 在 signal 中止时结束流（`dsh-mcp-manager` 的类型注释：
-      // "aborting ends only this stream"），替身照做。
+      // 真实 `watch(signal)` 在 signal 中止时结束流（“aborting ends only this stream”），替身照做。
       watch: (signal: AbortSignal) => {
         signal.addEventListener('abort', () => stream.end())
         return stream.iterable
@@ -563,8 +485,7 @@ describe('watchManagerServers：配置变化驱动', () => {
     stream.push([])
     await flush()
     dispose()
-    // 让流真正结束再去推：真实 `watch` 的中止是异步收尾（manager 侧先中止、再结束迭代器），
-    // 同步推一条「结束之后」的视图并不存在，那样测到的是替身的缓冲语义而不是被测方的行为。
+    // 真实 `watch` 的中止是异步收尾，先让流结束再推，否则测到的是替身的缓冲语义。
     await flush()
     stream.push([{ name: 'late', configured: true }])
     await flush()
@@ -598,8 +519,7 @@ describe('watchManagerServers：配置变化驱动', () => {
   })
 
   it('重落地失败后**不推进基线**：同一名字集合的下一次推送仍会重试', async () => {
-    // 回归用例（2026-11-29 审查）：`last` 曾经在 `await onChange()` **之前**就被写成新值，
-    // 于是一次失败会把这个名字集合永久标成「已落地」，warn 里承诺的重试永不发生。
+    // `last` 不能在 `await onChange()` 之前推进：否则一次失败就永久标成「已落地」，重试永不发生。
     const stream = pushable<unknown[]>()
     const calls: number[] = []
     const warnings: string[] = []
@@ -656,11 +576,7 @@ describe('watchManagerServers：配置变化驱动', () => {
       list: () => [],
       watch: () => second.iterable,
     })
-    /*
-     * 旧流这里不再推进：`pushable` 的 `end()` 之后还能塞值，测到的是替身的缓冲语义，
-     * 不是被测方的行为（真实 `watch` 在中止后不会再 yield）。要测的只有一件事 ——
-     * 新订阅拿到的是**新的** controller：共用同一个 signal 的话，它到这里已经哑掉。
-     */
+    /* 旧流不再推进（`pushable` 的 `end()` 之后还能塞值，测到的是替身语义）；这里只验新订阅拿到新的 controller。 */
     second.push([{ name: 'b', configured: true }])
     await flush()
     expect(calls).toEqual(['first', 'first'])

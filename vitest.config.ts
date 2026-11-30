@@ -22,6 +22,18 @@ export default defineConfig({
   },
   test: {
     include: ['tests/**/*.spec.ts', 'tests/**/*.spec.tsx'],
+    /**
+     * 单条用例 15 秒上限。
+     *
+     * 本仓库有一类守卫，删掉后不是「断言红」而是**卡住**，分两种形态、只有一种被它覆盖：
+     * - **异步停顿**（`await` 永不 settle）：超时给出上界，变成一条具名失败。
+     * - **忙循环 / 微任务饥饿**（`schedule.applying` 互斥、`requestAgentApply` 的轮次循环被删）：
+     *   定时器根本排不上，`testTimeout` **不生效**——实测删掉 `schedule.applying = false`
+     *   后单跑 `tests/agent/hooks.spec.ts` 150 s 只打印 `RUN`、零报告，`--testTimeout=2000` 同样不触发。
+     *   那类只能靠评审守住（见 `docs/design.md` §5.3 的「不可断言」一类）。
+     * 正常用例都在 100 ms 级，这一上限对它们没有影响。
+     */
+    testTimeout: 15_000,
     // 默认 node 环境；需要 DOM 的用例在文件首行加 `// @vitest-environment jsdom`。
     environment: 'node',
     /**

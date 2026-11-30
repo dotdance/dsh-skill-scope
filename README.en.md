@@ -119,4 +119,22 @@ record is dropped.
 
 Switching a skill off only disables its **automatic invocation by the model**. You can still call it by typing `/name` in a session.
 
----
+## Further reading
+
+- [Design notes](docs/design.md): the two-layer policy model (global / workspace), how it is enforced,
+  the invariants, and the known limits.
+- [Host runtime facts](docs/dsh-runtime-facts.md): the host behaviours this plugin depends on, with
+  measured results and source locations.
+
+## Development
+
+```sh
+pnpm install
+pnpm run check   # typecheck + build + test
+```
+
+`pnpm run deploy` builds and adds this repository to a profile as a plugin.
+
+## License
+
+MIT

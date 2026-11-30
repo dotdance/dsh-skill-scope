@@ -1,11 +1,11 @@
 # DSH 宿主运行时事实（实测）
 
 本文件记录本插件**依赖的宿主行为**。这些事实不在 DSH 的公开文档里，或与直觉相反，因此每条都
-在已装 `0.2.1-alpha.2` 上实测过，并给出可复读的源码位置。它们解释了插件为什么写成现在的样子；
-改动本插件前先读本文件，可以避免重新踩一遍这些坑。
+实测过并给出可复读的源码位置。它们解释了插件为什么写成现在的样子；改动本插件前先读本文件，
+可以少踩一遍这些坑。
 
-基准：DSH `0.2.3-alpha.3`（2026-11-28 装机版）；标 `0.2.1-alpha.2` 的行号出自升级前的实测，升级后
-可能位移。引用格式 `<包>/lib/<文件>:<行号>`。
+基准：DSH `0.2.3-alpha.3`；标 `0.2.1-alpha.2` 的行号出自升级前的装机副本，可能位移。
+引用格式 `<包>/lib/<文件>:<行号>`。
 
 ---
 
@@ -15,12 +15,12 @@
 
 `ctx.get('fs')` 是**模型能力缝**，不是宿主自己的文件工具。它的沙箱围栏按**目标路径**判定：
 
-- `dsh-fs-sandbox/lib/index.js:157-166` 的 `checkedTarget`：`policy = sandboxPolicy ?? this.ctx.sandboxPolicy.resolve()`；
+- `dsh-fs-sandbox/lib/index.js:189` 的 `checkedTarget`：`policy = sandboxPolicy ?? this.ctx.sandboxPolicy.resolve()`；
   `mode === 'danger-full-access'` 直接放行、`'read-only'` 直接抛错，否则要求目标落在可写根内。
-- 可写根集合在 `dsh-sandbox/lib/index.js:166-173` 的 `writableRoots`：
+- 可写根集合在 `dsh-sandbox/lib/index.js:279` 的 `writableRoots`：
   `[...new Set([policy.workspaceRoot, '/tmp', tmpdir()])]`。
 
-**`$DSH_HOME` 永远不在可写根内**，所以「带不带 `sandboxPolicy`」是无关变量——设计原先以为它是个
+**`$DSH_HOME` 永远不在可写根内**，所以「带不带 `sandboxPolicy`」是无关变量——设计最初以为它是个
 可调参数，实际不是。四种组合的实测结果：
 
 | 组合 | 目标 | 结果 |
@@ -32,7 +32,7 @@
 
 错误文本（两种写法完全相同）：
 
-```
+```text
 FsError code=FS_SANDBOX_DENIED: cannot write "<path>":
 file access denied under workspace-write mode
 ```
@@ -51,7 +51,9 @@ file access denied under workspace-write mode
 
 **结论：`restrictableNames` 只含继承来的工具名；注册在该 Agent 自己层上的工具进 `visible`，但不进 `restrictableNames`，因此永远遮不住。**
 
-`dsh-tools/lib/index.js` 的 `view(scope)`（约 `:2957-2985`）逐行：
+以下引用的是 **`0.2.1-alpha.2` 那一代**的实现与行号（`view(scope)` 在 `0.2.3-alpha.3` 已被删除，现行方法是 `visible()` 与 `names(scope)`，见本节末「`0.2.3-alpha.3`：`schemas` / `view` 已被删除」）：
+
+`dsh-tools/lib/index.js` 的 `view(scope)`（`0.2.1-alpha.2`：`:2957-2985`）逐行：
 
 ```js
 view(scope) {
@@ -103,7 +105,7 @@ register registered restrict selectRoot setRoot visible` —— **没有** `sche
   所以 PTC profile 下 `getAll` 只回程序入口（如 `run_code`），MCP 工具一个都看不见。
   `visible(scope)`（`:591-605`）是 `this.read(...)` 的纯层视图，不选 root，是旧 `schemas` 的语义对应物；
   它在 TS 上是 `private`，运行时存在——与本插件此前依赖 `private view` 是同一类依赖。
-- **顶层 `visible` 不是「两代都有」的**（2026-11-29 逐包 `npm pack` 复核）：`0.2.2-rc.5`、
+- **顶层 `visible` 不是「两代都有」的**（逐包 `npm pack` 复核）：`0.2.2-rc.5`、
   `0.2.3-alpha.1`、`0.2.3-alpha.2` 的 `dsh-tools/lib/types/index.d.ts` 里**都没有** `visible`，
   只有公开的 `schemas()` 加 TS `private view()`（运行时在 prototype，`0.2.2-rc.5/lib/index.js:477`
   `view(scope) { … }`、`:464` 读 `restrictableNames`）。顶层 `visible` / `names` / `getAll`
@@ -129,7 +131,7 @@ register registered restrict selectRoot setRoot visible` —— **没有** `sche
 可收窄集按 `names().restrictable` → `view().restrictableNames` 尝试；
 每档各自兜错，全部读不到才返回 `null`，由调用方 warn 后**放弃本轮**（不是当成空清单）。
 
-`getAll` 排在 `names().known` **之后**（2026-11-29 调整）：它返回非 `null` 数组但会**静默少报**
+`getAll` 排在 `names().known` **之后**：它返回非 `null` 数组但会**静默少报**
 （PTC root 只回 `run_code`，而 `run_code` 没有 `mcp__` 前缀、解析不出 server 名），
 排在 `known` 之前会让面板得到「这台 server 一个工具都没有」。`known` 偏多（含被挡掉的名字、
 含别的 Agent 的 inclusion 才可见的名字），但永不偏少——面板的第一职责是让用户看见并关掉它。
@@ -138,22 +140,24 @@ register registered restrict selectRoot setRoot visible` —— **没有** `sche
 
 1. **ACP 每会话 MCP**：`dsh-acp/lib/index.js:212` 文档写 `@param agentCtx - unpublished Agent scope that
    owns the MCP clients and tools.`；`:216` `mountAcpMcpServers(agentCtx, …)`；`:218`
-   `await agentCtx.plugin(McpClient, config)`。调用点 `:702` / `:721`，在 Agent 发布**之前**。
-2. **子 Agent 的结构化输出工具**：`dsh-subagent/lib/index.js:914`
-   `childCtx.tools.register({ … STRUCTURED_OUTPUT_TOOL … })`。该工具描述是
+   `await agentCtx.plugin(McpClient, config)`。调用点 `:657`（create 路径）/ `:673`（restore 路径），在 Agent 发布**之前**。
+2. **子 Agent 的结构化输出工具**：`dsh-subagent/lib/index.js:1091-1124`
+   `childCtx.tools.register({ … STRUCTURED_OUTPUT_TOOL … })`（`:914` 是 zod `.extend(`，不是注册点）。该工具描述是
    `"Report your final structured result. Call this exactly once…"`，**必须**出现在模型工具表里 ——
    这也是「own 层注册对模型可见」的直接证据。
 
-**不要拿 `dsh-plugin-codegraph-project` 当 own 层实例**：它的 MCP 注册在**根 ctx**（`lib/index.js:164`、
+**不要拿 `dsh-plugin-codegraph-project` 当 own 层实例**（该包已从本机卸载，下面的行号出自 0.2.1-alpha.2 时代的装机副本，只能按符号名复读）：它的 MCP 注册在**根 ctx**（`lib/index.js:164`、
 `:165`、`:500`；`lib/agent-tools.js:299` 用的是文档写明的 root `ctx.tools`），落 GLOBAL 层，**可**被
 `restrict`。它 `lib/index.js:268` 的 `agent.ctx` 只用于会话记账；`lib/pool.js` 是**传输层客户端池**
 （每个 `projectRoot` 一个 `Client`，缓存 `this.toolList`，`:202` 发 `tools/list`），**不注册任何工具**。
 
 ### `restrict` 的四条错误面（实测可复现）
 
+下表行号出自 `0.2.1-alpha.2` 装机版的实测，升级到 `0.2.3-alpha.3` 后已位移 —— 复读时按**文案** grep，别按行号跳。`0.2.3-alpha.3` 上：`filter 全空` 在 `dsh-tools/lib/index.js:573`、`名字不在可收窄集` 在 `:579-581`（且措辞改成 `inherited tool`、只校验 `allow`）。
+
 | 情形 | 错误文本 |
 | --- | --- |
-| filter 全空 | `tools.restrict({}) is a no-op: pass \`allow\` and/or \`deny\` …`（`:2898`） |
+| filter 全空（`allow` 与 `deny` 都不给） | `tools.restrict({}) is a no-op: pass \`allow\` and/or \`deny\` …`（`:2898`） |
 | 命名保留的 PTC 传输名 | `tools.restrict() cannot name reserved PTC mode presentation transport "run_code" …` |
 | 名字不在可收窄集 | `tools.restrict() names unknown global tool "X"; known global tools: <排序全集>`（`:2905-2906`） |
 | 非 scoped context | `tools.restrict() requires a scoped context (agent.ctx): a context-global restriction would mask every agent — deny the tool for the intended agent instead` |
@@ -165,12 +169,13 @@ register registered restrict selectRoot setRoot visible` —— **没有** `sche
 
 `restrict` **遮模型可见列表**；`guard` **只拦调用、不遮列表**。两者都可在 agent 作用域注册：
 
-- `dsh-tools/lib/index.js:2909-2917` 文档原文：「A plain-context guard applies globally;
-  **one registered through `agent.ctx` applies only to that agent.** Any matching guard may deny by
-  returning a reason, while no guard can force-allow a call another guard denied.」
-- `:2925-2931` 的 `guardReason(exec)` 先查 `this.layers.global`，再按 `chainLayers` **从最远祖先到本层**
-  逐层查 guard。
-- `:2919-2921` 的 `guard(guard)` 走 `this.layers.effect(this.ctx, …)`，即注册进**当前 ctx 所在层**。
+- `0.2.3-alpha.3` 的 API 文档原文只有一句：「Register a monotonic denial in the calling scope.」
+  （`dsh-tools/lib/index.js:800`；类型 `dsh-tools/lib/types/index.d.ts:233`）——**作用域由调用方的 ctx 决定**，
+  在 `agent.ctx` 上注册就只作用于该 Agent。
+- 判定在 `checkGuards(exec)`（同文件 `:808-812`）：先查 `this.guards.global`，再按 `chainLayers(exec.agent)`
+  **从最远祖先到本层**逐层查 guard，返回首个 denial。`0.2.1-alpha.2` 时代这个函数叫 `guardReason(exec)`，
+  升级后改名，语义不变。
+- `guard(guard)`（`dsh-tools/lib/index.js:800`）走 `this.layers.effect(this.ctx, …)`，即注册进**当前 ctx 所在层**。
 
 ⇒ `agent.ctx.get('tools')` 上挂 `guard` 或调 `restrict` **都可行**（`agent.ctx.get('tools')` 是可达的；
 属性式 `ctx.tools` 才要求 `inject`）。
@@ -184,14 +189,16 @@ register registered restrict selectRoot setRoot visible` —— **没有** `sche
 
 ### `agent/created` 早于该 Agent 的首次装配
 
-`agent/created` 是 **serial** 派发、监听器被逐个 `await`（`dsh-agent/lib/index.js:579`），注册时刻早于
+`agent/created` 是 **serial** 派发、监听器被逐个 `await`（`dsh-agent/lib/index.js:734`），注册时刻早于
 任何 agent 创建。事件时序实测为：
 
-```
-agent/created → system-prompt/assemble → agent/pre-step
+```mermaid
+flowchart LR
+  A["agent/created"] --> B["system-prompt/assemble"]
+  B --> C["agent/pre-step"]
 ```
 
-`dsh-agent-loop/lib/index.js:907` 先 `assemble()`，`:909` 才 `dispatch.waterfall("agent/pre-step", …)`。
+`dsh-agent-loop/lib/index.js` 在 `:718` 先 `loopCtx.systemPrompt.assemble({…})`，`:724` 才 `dispatch.waterfall("agent/pre-step", {…})`。
 
 因此**在该事件里落地收窄，该 Agent 的第一次装配就不含被禁工具**；挪到 `agent/pre-step` 只能影响下一次
 装配（实测：`agent/created` 臂首次装配 24 个工具且不含被拒工具，`agent/pre-step` 臂为 25 个且含它）。
@@ -204,10 +211,10 @@ agent/created → system-prompt/assemble → agent/pre-step
 
 ### waterfall 事件必须 `next()` 透传
 
-- `EventsService.dispatch(type, args)`（`@deepseek-ai/cordis/lib/index.js:258-264`）**完全不按 `type`
+- `EventsService.dispatch(type, args)`（`@deepseek-ai/cordis/lib/index.js:871`）**完全不按 `type`
   过滤**监听器 —— `type` 只用于广播 `internal/dispatch`。所以 `ctx.on(name, fn)` 注册的回调会参与该名字
   的**每一种**派发模式，包括 `waterfall`。
-- `waterfall`（`:307-325`）文档原文：「不调用 `next()` 的监听器**否决链的其余部分，包括内建行为**」。
+- `waterfall`（`:933`，那句「a listener that does not call `next()` vetoes the …」在 `:927`）文档原文：「不调用 `next()` 的监听器**否决链的其余部分，包括内建行为**」。
 
 实测代价：一个只观察、既不 `next()` 也不返回值的 `system-prompt/assemble` 监听器会让宿主在
 `step_start` **之前**崩于 `Cannot read properties of undefined (reading 'contexts')`。
@@ -224,23 +231,24 @@ agent/created → system-prompt/assemble → agent/pre-step
 
 ### 空白会话已有 live Agent
 
-`session.create` 时就建 Agent，`agents.list()`（`dsh-agent/lib/types/index.d.ts:357`）可枚举活跃 Agent：
+`session.create` 时就建 Agent，`agents.list()`（`dsh-agent/lib/types/index.d.ts:365`）可枚举活跃 Agent：
 
-- `dsh-api-session-controller/lib/index.js:688` 的 `create(request)`（注释 `Create or idempotently adopt one
-  ordinary Session`）在建会话时就调 `this.agents.ensureSession(sessionId, cwd, …)`（`:704`）；
-- `ensureSession`（`:255`）→ `createOrAdopt`（`:414`）→ `this.ctx.agents.create({…})`（`:452`）；
-- 工厂侧 `dsh-agent-loop/lib/index.js:1841` `await prepared.publish("startup")`，`publish`（`:1779-1796`）
-  先 `agents.enter(agent, parentAgent)` 再 `await loopCtx.agents.announce(agent, source, …)` —— 新 Agent
-  一建就发布。
+- `dsh-api-session-controller/lib/index.js:735` 的 `async create(request)` 是建会话入口；
+- 链路：`createMinted(cwd, composition)`（`:415`）→ `createAgent(sessionId, cwd, composition)`（`:418`）→
+  `await this.ctx.agents.create({…})`（`:424`）；`:867` 是 adopt 已有会话的分支（不是新建）；
+- 旧写法里的 `ensureSession` / `createOrAdopt` 在 0.2.3-alpha.3 的该包里**不存在**（grep 零命中）；
+- 工厂侧在 `dsh-agent-loop/lib/index.js:1593-1594` 先 `loopCtx.agents.enter(agent)`、紧接着
+  `await loopCtx.agents.announce(agent, source, signal)` —— 新 Agent 一建就发布（`enter` 写 store、
+  `announce` 发 `agent/created`）。
 
 ⇒ 空白会话**不必等新会话**即可生效。因此本插件用「保存即重新落地、下一回合装配起生效」，而不是
 「新会话生效」。
 
 ### `turn/end` 不是总线事件
 
-`turn/end` 是 agent-loop 写进**会话记录**的条目（`dsh-agent-loop/lib/index.js:1029`
+`turn/end` 是 agent-loop 写进**会话记录**的条目（`dsh-agent-loop/lib/index.js:840`
 `this.session.append("turn/end", …)`），`ctx.on('turn/end', …)` **永不触发**。要在总线上观察「一轮结束」
-用 `agent/turn-stopping`（`:1001`，serial）。
+用 `agent/turn-stopping`（`:810`，serial）。
 
 ### `skills/change` 的监听器失败被隔离
 
@@ -257,12 +265,12 @@ agent/created → system-prompt/assemble → agent/pre-step
 ### system prompt 段落：同名覆盖在作用域层生效、空文本在渲染阶段被丢弃
 
 MCP server 的说明文字由 `dsh-mcp-client` 注册成 `mcp:<server>` 段落，`text` 是**无参闭包**
-（`server-context.ts:47`）⇒ 宿主无法按 Agent 过滤。本插件因此改为「在该 Agent 作用域注册同名段落顶掉它」，
-这条路依赖宿主的两条行为。探针直连宿主实现验证（`tmp/2026-11-26-probe-section/probe.mjs`，
+（`server-context.ts:39`）⇒ 宿主无法按 Agent 过滤。本插件因此改为「在该 Agent 作用域注册同名段落顶掉它」，
+这条路依赖宿主的两条行为。探针直连宿主实现验证（
 `new Context()` + `app.plugin(SystemPrompt)` + `createScope` 造 scope 层 + `assemble({ scope })`，
-不启动 Agent 循环；脚本与产物是开发期临时文件，同附录，不随仓库保留）：
+不启动 Agent 循环；探针脚本是开发期临时文件，未随仓库保留）：
 
-```
+```text
 sectionOrder: 3100                      ← getSectionOrder('MCP_SERVERS')，宿主回报，非硬编码
 step1 全局只有一份：            mcp:probe = "PROBE GLOBAL BODY: you may call mcp__probe__search"
 step2 scope 视图（覆盖前）：    同 step1（作用域内可见全局注册）
@@ -290,7 +298,7 @@ step7 渲染后：                  renderPrompt() 不含 "PROBE2 CATALOG"，但
 真要观察「覆盖之后模型收到什么」，就得传 `session` 并 mock 出 committed 状态。`probe2.mjs` 就是这么做的，
 `stateOf()` 返回 `{ sections: [{ name: 'mcp:probe', order: 3100, text: 'PROBE GLOBAL BODY: …' }] }`：
 
-```
+```text
 写法 A  text: () => 'The earlier instructions supplied by MCP server "probe" no longer apply.'
         已提交会话 → 两条 text：宿主 "The following replaces the earlier instructions from mcp:probe."
                                + 本插件那句（两行）
@@ -302,16 +310,16 @@ step7 渲染后：                  renderPrompt() 不含 "PROBE2 CATALOG"，但
 ```
 
 结论：`assembleSystemAdmission` 对「committed 文本变了」的段落一律要发一条更新
-（`index.ts:105-110` 的通知句在 `section.replacement === undefined` 时才自动生成），
+（`dsh-system-prompt/src/admission.ts:134-139` 的通知句在 `section.replacement === undefined` 时才自动生成；bundle `dsh-system-prompt/lib/index.js:107-108`），
 所以**光有空串不足以静默**，还必须传 `replacement: ''` 把通知位压空。反过来，只要段落文本是空串，
-新会话里它压根不进 `updates`（`:95` 的 `if (complete || section.text.length > 0) updates.push(section)` 拦住了），
+新会话里它压根不进 `updates`（`dsh-system-prompt/src/admission.ts:110` 的 `if (complete || section.text.length > 0) updates.push(section)` 拦住了；bundle `dsh-system-prompt/lib/index.js:83`），
 因此「关掉的 server 在全新会话里没有任何字样」是可靠的，不依赖宿主的通知措辞。
 
 ## 5. Skill 登记表的层序与重名
 
-- `register` 落在**本 Agent 层**（`dsh-skill/lib/index.js:195` 的 `scopeOf(this.ctx)`）。
-- 层内**同名 first-wins**：`dsh-skill/lib/index.js:195-198` 遇到同层重名时静默丢弃后来者，只记一条
-  warning，并返回 **no-op disposer**：
+- `register` 落在**本 Agent 层**（`dsh-skill/lib/index.js:206-208`：`register(skill)` 里 `scopeOf(this.ctx)`）。
+- 层内**同名 first-wins**：`dsh-skill/lib/index.js:210-212` 遇到同层重名时只 `logger.warn` 并返回 **no-op disposer**，
+  后来者被静默丢弃：
 
   ```js
   const existingLayer = scope === void 0 ? this.layers.global : this.layers.peek(scope)
@@ -321,7 +329,7 @@ step7 渲染后：                  renderPrompt() 不含 "PROBE2 CATALOG"，但
   }
   ```
 
-- `collectFresh`（`:299`）的层序是 `[layers.global, ...chainLayers(options.scope)]`，**agent 层压 global 层**，
+- `collectFresh`（`:311-312`）的层序是 `[layers.global, ...chainLayers(options.scope)]`，**agent 层压 global 层**，
   所以 shadow 能覆盖上游那一条。
 
 ⇒ **若别的插件在本插件之前把同名 Skill 注册进同一个 Agent 层，本插件的遮蔽副本会被丢弃，该 Skill 关不掉。**
@@ -340,7 +348,7 @@ step7 渲染后：                  renderPrompt() 不含 "PROBE2 CATALOG"，但
 ### 不要用「每轮先撕后贴」硬碰
 
 用「每轮 `agent/pre-step` 先撕后贴 + 回读复验 + 失败抛错」硬碰的代价是每轮 `revision += 2N`、
-`collectCache.clear()`（`dsh-skill/lib/index.js:376-380`）——**与 prompt cache 直接冲突**，且**并未真正
+`collectCache.clear()`（`dsh-skill/lib/index.js:389-393`）——**与 prompt cache 直接冲突**，且**并未真正
 解决**上面 `browser-skill` 的案例。本插件**不采用**每轮重装。
 
 复验失败的语义是**只记 warning 并保留其余生效项**，**不回滚、不抛错**：早先的「回滚 + 抛错」设计会落到
@@ -351,7 +359,7 @@ step7 渲染后：                  renderPrompt() 不含 "PROBE2 CATALOG"，但
 无 `connection` 的 headless profile 能正常装配。但 `apply()` 执行时**所有**待查服务都还没就绪
 （实测 `services.ready` 等了约 142 ms）：
 
-```
+```text
 apply: {"fs":"absent","skills":"absent","tools":"absent","agents":"absent",
         "sandboxPolicy":"absent","connection":"absent","systemPrompt":"absent"}
 services.ready: {"ready":true,"waitedMs":142}
@@ -367,15 +375,14 @@ services.ready: {"ready":true,"waitedMs":142}
 
 ⇒ 「全局层清单 = `snapshot({})`」成立，**不需要**中性 cwd、也不需要自建扫描。
 
-**一条实现前提**：`dsh-skill-filesystem/lib/index.js:810-817` 的 `findProjectRoot` 靠**从 cwd 向上找存在
+**一条实现前提**：`dsh-skill-filesystem/lib/index.js:821` 的 `findProjectRoot` 靠**从 cwd 向上找存在
 `.git` 的祖先**判定工程根（只判存在，不判是否合法仓库），找不到就返回原 cwd。所以测试 fixture 若要有
 工程层 Skill，必须自带一个 `.git` 标记目录。
 
 ## 8. 名称解析
 
-MCP 工具名形如 `mcp__<server>__<raw>`。解析必须**去掉前导 `mcp__` 后取到下一个 `__` 之前**；
-写成「第一个 `__` 之前」会得到 `mcp`。`serverName` 的官方正则是 `^[A-Za-z0-9_-]{1,32}$`（不允许 `__`）。
-用 loader 行做交叉校验即可拿到权威 server 名集合。
+MCP 工具名形如 `mcp__<server>__<raw>`。解析**优先**用已知 server 名集合做最长前缀匹配（`src/inventory/mcp.ts` 的 `serverNameOf`：先 `lastIndexOf('__')` 从长到短回溯、命中已知名即返回），只有遇到未知 server 时才退化为「去掉前导 `mcp__` 后取到下一个 `__` 之前」的启发式；写成「第一个 `__` 之前」会得到 `mcp`。`serverName` 的官方正则是 `^[A-Za-z0-9_-]{1,32}$`（`_` 在字符类里，所以 `__` **可以**出现——按第一个 `__` 切分会切错，见 `docs/design.md` §4.3 的「允许下划线」与 §4.3 的「三路并集」）。
+用 loader 行做交叉校验**不够**：Settings 路径（`mcpManager` 的 `Config.servers`）不产生 loader 行，所以权威名集合是**三路并集**——配置名（loader 行 ∪ `mcpManager.list()`）∪ 上轮已隐藏 ∪ 策略名前缀匹配，见 `docs/design.md` §4.3。
 
 ## 9. MCP server 清单：两个来源，只有一个是可订阅的
 
@@ -402,7 +409,7 @@ MCP 工具名形如 `mcp__<server>__<raw>`。解析必须**去掉前导 `mcp__` 
 
 ### 9.1 `mcpManager` 比本插件晚挂载：必须用 `ctx.inject` 订阅，不能同步 `get`
 
-**实测结论（2026-11-29，隔离 web 实例）**：本插件 `assemble()` 执行时
+**实测结论（隔离 web 实例）**：本插件 `assemble()` 执行时
 `ctx.get('mcpManager')` 返回 `undefined`；同一进程里一个**排在后面的**探针插件（`--patch` 插入的行）
 在 `apply()` 里已经能拿到 `object`。差 0.8 秒，够把订阅整段跳过。
 
@@ -477,11 +484,11 @@ bundle 静默缺席，插件像没装。
 
 ---
 
-## 附：实测方法
+## 附 A：实测方法（开发期探针）
 
 上述结论由两组探针在真实 headless profile 上取得，驱动命令：
 
-```
+```bash
 dsh --profile headless --patch <绝对路径>/probe.patch.yml "…"
 ```
 
@@ -496,3 +503,80 @@ dsh --profile headless --patch <绝对路径>/probe.patch.yml "…"
 3. **会话记录** `*.jsonl` —— `agent/turn-stopping`、`agent/status`、`agent/error` 的实际到达情况。
 
 探针脚本与原始产物是开发期临时文件（`tmp/`，不受版本控制），未随仓库保留；本文件是它们的结论摘要。
+
+---
+
+## 附 B：宿主符号索引
+
+按结论查宿主源码位置。行号随版本漂移，引用前先按符号名复核：`grep -n "<符号名>" <PKG>/<包>/lib/index.js`。
+
+| 结论 | 引用 |
+| --- | --- |
+| Skill 读取时最近层同名胜出（`chainLayers` 由远及近合并，最近者覆盖） | `<PKG>/dsh-skill/lib/index.js:311-312`；分层顺序 `<PKG>/dsh-scope/lib/index.js:162-169` |
+| `registerProvider` 原子注册、同层重名抛错 | `<PKG>/dsh-skill/lib/index.js:160-191`（报错对象见 `:114`） |
+| `register()` 用 `scopeOf(this.ctx)` 落层、同层重名只告警并返回空 disposer | `<PKG>/dsh-skill/lib/index.js:206-228`（`:207` 校验、`:211` 告警、`:212` 空 disposer） |
+| `snapshot()` / `list()` 签名与 `SkillViewOptions.scope` | `<PKG>/dsh-skill/lib/index.js:237`（`list`）、`:247`（`snapshot`） |
+| **读取可见层只由显式 `options.scope` 决定**（`[global, ...chainLayers(options.scope)]`） | `<PKG>/dsh-skill/lib/index.js:311-312`（`collectFresh`） |
+| `chainLayers(undefined)` 为空链（`scopeChainOf(undefined)` 无 key ⇒ 循环不入） | `<PKG>/dsh-scope/lib/index.js:162-169` |
+| `snapshot()` / `toSummary()` 不返回 `content`；`get()` 才取全量 | `<PKG>/dsh-skill/lib/index.js:247-252`（`snapshot`）、`:504-516`（`toSummary`）、`:263`（`get`） |
+| Skill 注册校验（名称、非空 description、invocation；**不校验 content**） | `<PKG>/dsh-skill/lib/index.js:478-482`（`validateRuntimeSkill`） |
+| `restrict(filter)` 语义：相交、只过滤继承层、**只有 `allow` 里的未知名字抛错**（`deny` 不校验） | `<PKG>/dsh-tools/lib/index.js:568-583`（空过滤抛错 `:573`、未知 `allow` 校验 `:579-581`、相交匹配 `:395`） |
+| `guard`：**按调用方作用域生效**（「Register a monotonic denial in the calling scope」）⇒ 经 `agent.ctx` 注册只对该 agent 生效（own 层工具的候选退化路；本插件未采纳） | `<PKG>/dsh-tools/lib/index.js:800`（文案 `:796`）；类型声明 `guard(guard: ToolGuard)` 在 `<PKG>/dsh-tools/lib/types/index.d.ts:233`（同文件 `:229` 是那句「Register a monotonic denial in the calling scope」） |
+| `checkGuards(exec)`：先查 `guards.global`，再按 `chainLayers(exec.agent)` 由远及近逐层查，返回首个 denial | `<PKG>/dsh-tools/lib/index.js:808-812` |
+| preset 移入 agent 平面后成为**祖先**贡献（所以 preset 的 MCP 可 restrict）：`own` 特指 `layers.peek(scope)` 那一层，preset 层不属 `own` | `<PKG>/dsh-tools/lib/index.js:597`、`:616` |
+| `visible(scope)`：`:597` 的 `if (layer === own) continue;` 让 own 跳过 restriction 求交、`:602` 把 own 的候选并入可见面；`names(scope)`：`:616` 用 `filter((layer) => layer !== own)` 把 own 排除在 `restrictable` 之外、`:620` 才把 own 名字补进 `known` | `<PKG>/dsh-tools/lib/index.js:591-605`、`:612-623` |
+| 读取面：`get(name, scope)` / `getAll(scope)`（`getAll` 需 root registry，不可得时抛 `TOOL_REGISTRY_UNAVAILABLE`）；都不等价于 `restrictableNames` | `<PKG>/dsh-tools/lib/index.js:657`、`:670-672` |
+| **`assemble()` 先收工具、最后广播 `system-prompt/assemble`** | `<PKG>/dsh-system-prompt/lib/index.js:597`（`assemble`）、`:685`（`waterfall(..., "system-prompt/assemble", ...)`） |
+| `assembleContextFor` 返回 `{agent, scope: agent}` | `<PKG>/dsh-agent/lib/index.js:435` |
+| `agent/created` 派发点 | `<PKG>/dsh-agent/lib/index.js:734`（`this.ctx.serial(entry.carrier, "agent/created", …)`） |
+| 官方 `system-prompt/assemble` 监听器范例（带副作用，会被重跑两遍） | `<PKG>/dsh-working-directory/lib/index.js:77`（`ctx.on("system-prompt/assemble", …)`） |
+| 模型可见的技能目录是 `agent/pre-step` 注入的 user 消息 | `<PKG>/dsh-tool-skill/lib/index.js:939-969`（`:949` 过滤 `isModelInvocable`；`:883` 工具调用校验） |
+| UI 斜杠菜单按 `isUserInvocable` 过滤 | `<PKG>/dsh-api-session-controller/lib/index.js:3234`（`.filter(isUserInvocable).map(...)`） |
+| `publicToolName` 截断 + 12 位 hash，仍保留 `mcp__<server>__` 前缀 | `<PKG>/dsh-mcp-client/lib/index.js:621-628`（`publicToolName(serverName, rawName)`；`HASH_LENGTH = 12` 在 `:597`） |
+| agent-scoped MCP 可存在（工具落在传入 ctx 的那一层）；`SERVER_NAME_PATTERN` | `<PKG>/dsh-mcp-client/lib/index.js:2856`（`const owner = scopeOf(ctx) ?? ctx[Context.root]`）、`:1748`（`/^[A-Za-z0-9_-]{1,32}$/`） |
+| per-project MCP 的**连接**先例（注意 `pool.js` 是**传输层客户端池**，每个 projectRoot 一个 `Client`、`:202` 发 `tools/list`，**不注册任何工具**） | `dsh-plugin-codegraph-project/lib/pool.js:88-89`（行号同上：按符号名复读）、`:202` |
+| codegraph 的工具注册点（**根 ctx**）与 per-session 路由 + 根 guard | （该包已不在本机）`dsh-plugin-codegraph-project/lib/index.js:164`、`:165`、`:500`；`lib/agent-tools.js:233`、`:237`、`:248`、`:299`、`:383` |
+| codegraph 注释「经 `agent.ctx` 挂 guard 在 DSH 不可达」不成立（反例：`agent.ctx.get('tools').restrict` 探针 2 实测成功；guard 见下行） | （该包已不在本机）`dsh-plugin-codegraph-project/lib/agent-tools.js:362-369` |
+| 作用域根解析：项目根只在有 `cwd` 时出现 | `<PKG>/dsh-skill-filesystem/lib/index.js:162`（`if (this.includeDefaultRoots && cwd !== void 0) {`） |
+| `findProjectRoot` | `<PKG>/dsh-skill-filesystem/lib/index.js:821`（`async function findProjectRoot(cwd, fs) {`） |
+| **own 层注册的工具确实对模型可见**（子 Agent 的结构化输出工具必须被调用） | `<PKG>/dsh-subagent/lib/index.js:1091-1124`（`:1091` `childCtx.tools.register({`；`:1122` 同层 `guard`） |
+| ACP 把每会话 MCP 挂进**未发布的 Agent 作用域**（own 层），且在 Agent 发布**之前**完成 | `<PKG>/dsh-acp/lib/index.js:212`（文档）、`:216`、`:218`（`mountAcpMcpServers` 里逐个 `agentCtx.plugin(McpClient, config)`）、`:617`（`composeAgent`）、`:619`（`mountAcpMcpServers(agentCtx, options.mcpServers, options.cwd)`）、`:644`（官方 JSDoc：「Compose a fresh Agent and all requested MCP clients before publication」）、`:652`（`agents.create`）、`:657`（create 路径的 `setup`）、`:673`（restore 路径） |
+| 空白会话已有 live Agent：`session.create` → `createMinted` → `createAgent` → `ctx.agents.create` | `<PKG>/dsh-api-session-controller/lib/index.js:232`（命中复用或在 `:337` 新建）、`:415-416`（`createMinted`）、`:418`（`createAgent`）、`:424`（`ctx.agents.create`，`:867` 是 adopt 路径） |
+| 活跃 Agent 可枚举 | `<PKG>/dsh-agent/lib/types/index.d.ts:365`（`list(): Agent[]`；`roots()` 不在该文件里） |
+| `agent/created` 之前先 `agents.enter`（写入 store）再 `announce` | `<PKG>/dsh-agent-loop/lib/index.js:1593`（`loopCtx.agents.enter(agent)`）、`:1594`（`agents.announce(agent, source, signal)`）；`<PKG>/dsh-agent/lib/index.js:648-650`（`register` 里 `yield this.enter(agent)`）、`:668`（enter 里核对 id）、`:734`（派发 `agent/created`） |
+| `turn/end` **不是**总线事件（是写进会话记录的条目，`ctx.on('turn/end')` 永不触发） | `<PKG>/dsh-agent-loop/lib/index.js:840`（`this.session.append("turn/end", …)`） |
+| `tools/result` 是 emit（观察者安全，监听器失败被隔离）；`tools/pre-execute`/`execute`/`post-execute` 是 waterfall | `<PKG>/dsh-tools/lib/types/events.d.ts:17`（`tools/pre-execute`）、`:48`（`tools/result`）、`:62`（`tools/change`） |
+| Agent 的 ctx 就是其作用域上下文 | `<PKG>/dsh-agent-loop/lib/index.js:580-581`（`createScope` + `this.ctx = this.scope.ctx`） |
+| `createScope` / `scopeOf` 实现 | `<PKG>/dsh-scope/lib/index.js:293-314` |
+| Agent 是自己的 scope key；`agent.id === session.id` | `<PKG>/dsh-agent/lib/index.js:669`（`scopeTarget(agent, agent)`）、`:668`（`agent id … does not match session id` 即抛） |
+| `agent/disposed` 事件与 `ctx.agents.enter` | `<PKG>/dsh-agent/lib/types/runtime-types.d.ts:268`（`'agent/disposed'(...)`）、`lib/types/index.d.ts:339`（`enter(agent: Agent): () => void`） |
+| `connection.fetch` 访问器与 `registerFetchRoute` | `<PKG>/dsh-client-connection/lib/index.js:407-409`（`get fetch()`）、`:452`（`registerFetchRoute(owner, route)`） |
+| Fetch 路由校验规则 | `<PKG>/dsh-client-connection/lib/index.js:503-520`（`rpcFetchHandler` 的 `fetch(request, peer)`：方法/路径 404、content-type、JSON、信封校验） |
+| Host/Origin 与登录态闸门（`admit`） | `<PKG>/dsh-client-connection/lib/index.js:412`（`admit(request) {`） |
+| 官方 `resolveDshHome` / `dshHomePath` | `<PKG>/dsh-home-paths/lib/types/index.d.ts:59`（`resolveDshHome`）、`:79`（`dshHomePath`） |
+| 兼容性由 `engines.dsh` 或 peerDependencies 判定；**`engines.dsh` 优先且单独决定** | `<PKG>/dsh-app-boot/lib/index.js:7990-8011`（`unmetRequirements`：`:7992-7997` 是 `engines.dsh` 分支并**提前 return**，`:7998-8010` 才是 peer 回退分支）、`:8012-8014`（该函数的官方 JSDoc 明文：「An own `engines.dsh` range decides alone and peerDependencies are ignored」）、`<PKG>/dsh-app-boot/README.md:54`（规范性说明）、`<PKG>/dsh-package-manifest/lib/types/types.d.ts:57-65`（`DshEnginesManifest.dsh` 官方类型定义） |
+| **官方 API 参考目录本身**（服务/事件/类型的权威描述文本） | `<PKG>/dsh-cordis-host-runner/lib/types/api-catalog.js`（`SERVICE_API` / `EVENT_API` / `TYPE_API`；宿主 `cordis_inspect` 暴露其查询面） |
+| `skills.register` 的契约：borrowed readonly runtime skill；同层同名 **first-wins**，重复只告警并给 no-op disposer | 同上，服务 `skills` 的 `register` 描述；实现 `<PKG>/dsh-skill/lib/index.js:206-228` |
+| `skills.snapshot`：不完整观察**不缓存**，消费者保留 last-good 并在下次请求边界重试 | 同上，服务 `skills` 的 `snapshot` 描述 |
+| `skills/change`：**监听器抛错不影响注册结果**（顶层 failure 隔离/记录） | 同上，事件 `skills/change` 描述 |
+| `tools.restrict` 官方契约：空过滤、未知名、**scope-local 名**、保留名都失败；限制只作用于调用者的 Agent 作用域；多个 restriction **相交** | 同上，服务 `tools` 的 `restrict` 描述；类型 `ToolRestriction`；实现 `<PKG>/dsh-tools/lib/index.js:568-583` |
+| `tools/change` 是**未过滤**的注册表主题通知（scoped 监听器也会收到全局变化） | 同上，事件 `tools/change` 描述 |
+| `agent/created` 是 serial 派发，**监听器抛错会让会话创建失败** | 同上，事件 `agent/created` 描述 |
+| `agent/inbox/claimed`：「一条消息在其打开 turn 内离开 inbox」时发出 | 同上，事件 `agent/inbox/claimed` 描述；派发点 `<PKG>/dsh-agent-loop/lib/index.js:218` |
+| `systemPrompt.refreshContext` **不重跑** sections / tools / variables 的 provider 与 waterfall | 同上，服务 `systemPrompt` 的 `refreshContext` 描述 |
+| `PromptAssembly` 形状：`sections` / `contexts` / `tools` / `variables`（可整体替换） | 同上，类型 `PromptAssembly`；`<PKG>/dsh-system-prompt/lib/types/index.d.ts:151` |
+| `SkillViewOptions` = `SkillLookupOptions` + `scope`；`SkillCatalogSnapshot = { skills, complete }` | 同上，类型 `SkillViewOptions` / `SkillCatalogSnapshot` |
+| `SkillSummary.invocation` 是**必填**的 `SkillInvocationPolicy` | 同上，类型 `SkillSummary` / `SkillInvocationPolicy` |
+| 官方客户端 API 参考的查询面（`clientApi()` / `clientSlots()` / `clientSlot(key)` / `clientEvents()` / `clientTypes()`）与其槽位表 | `<PKG>/dsh-cordis-client-runner/lib/client.js`（**客户端 bundle 已压缩**：`CLIENT_SLOT_API` 只在 `:654` 与 `:3001` 两行出现，按符号名 grep、不要按行号跳；`SERVICE_API`/`EVENT_API`/`TYPE_API` 在 `:1125-2412`） |
+| 槽位注册的官方两段式 `ctx.slots.inject(key, () => ctx.slots.register({...}, Component))` | 首方先例：`<PKG>/dsh-client-ui-chat/lib/client.js`、`<PKG>/dsh-client-ui-layout/lib/client.js`、`<PKG>/dsh-client-ui-session/lib/client.js` |
+| `conversation.input.right` 槽位的标准 props（`sessionId`、`useSession`、`useProjection`）来自 `dsh-client-ui-session` 的声明合并 | `<PKG>/dsh-client-ui-session/lib/types/client/index.d.ts:71-85` |
+| `layout.selectPanel(id)` 在 main key 未注册时抛错 | `<PKG>/dsh-client-ui-layout/lib/client.js`（`selectPanel` 在该文件的第 2 行，整包被压成 2 行（`wc -l`） ⇒ 只能按符号名 grep） |
+| `DshClientManifest`：`platform` 必填；`inject` 是信息性包名；`immediately`；`external` = baseline 之外的精确模块请求（含 `<pkg>/client` 子路径） | `<PKG>/dsh-package-manifest/lib/types/types.d.ts:82-95` |
+| 官方原子写 `writeFileAtomic`（`mode` 必填）与跨进程 `withFileLock`；**fsync 不在承诺内** | `<PKG>/dsh-atomic-write/lib/types/index.d.ts:2-16` |
+| CSS 归属：按 `style[data-plugin=<id>]` 找元素、读其 `data-plugin-css` | **当前装机副本里 grep 不到 `data-plugin-css`**（`dsh-client-*` 的客户端代码被压进 web bundle，`dsh-client-modules/lib/client.js` 只有 2 行、`dsh-client-ui-chat` 20 行（均 `wc -l`））。这条只保留为「本插件按约定写 `data-plugin-css`」，不声称有宿主侧复读点 |
+| `ConnectionFetchMethod = 'GET' | 'HEAD' | 'POST'`；`ConnectionRequestBodyMode = 'buffered' | 'streaming'` | `dsh-cordis-host-runner/lib/types/api-catalog.js`，类型 `ConnectionFetchMethod` / `ConnectionRequestBodyMode` |
+| 连接分发器对未注册路径/方法**先回 404**（不会走到插件 handler） | `<PKG>/dsh-client-connection/lib/index.js`（`:505`（`if (request.method !== "POST" || endpoint === void 0) return new Response("not found", { status: 404 });`）；该文件 754 行，换代的副本按 `404` 与 `not found` 文案 grep 复读） |
+
+本机环境：DSH `0.2.3-alpha.3`；`~/.dsh/profiles/web` 已装 13 个第三方包；`cordis.patch.yml:430-431` 为 `skill-filesystem` 配了 `customSkillDirs`（`~/proj/sand/skills`、`~/node_modules/gbrain/skills`），这是 [design.md](design.md) §4.1 里 `custom` 行的来源。标 `0.2.1-alpha.2` 的行号出自升级前的装机副本，按符号名复读。
+
+> 口径：上文「13 个第三方包」与 [design.md](design.md) §3.5 的「13 个 `.dsh-scope.json`」是两件事——前者是 `~/.dsh/profiles/web` 的已装依赖数，后者是本机工程目录里已存在的策略文件数。

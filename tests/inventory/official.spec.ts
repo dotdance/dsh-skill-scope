@@ -1,10 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { isOfficialResourceBase, isOfficialSkill, isOfficialSkillPath } from '../../src/inventory/official.ts'
 
-/**
- * 官方包在磁盘上的真实路径，取自 web profile 上的实测输出（2026-10-14），
- * **不是**手捏的字面量——含 pnpm 版本目录与哈希。
- */
+/** 官方包在磁盘上的真实路径（含 pnpm 版本目录与哈希），取自实测输出而非手捏字面量。 */
 const REAL_PNPM_PATH =
   '/home/user/Library/pnpm/global/v11/5bd1-18dcdf5fdc96fa80-0/node_modules/.pnpm/' +
   '@deepseek-ai+dsh-agent-preset@0.2.1-alpha.2_@deepseek-ai+cordis-plugin-loader@1.0.6-alp_6be3b213f89423fda16ba09f3790f3ac/' +
@@ -29,10 +26,7 @@ describe('isOfficialSkillPath', () => {
   })
 
   it('recognizes any package under the scope, not only the agent-preset one', () => {
-    /*
-     * 口径（用户 2026-10-14 选择「完全放宽」）：整个 `@deepseek-ai` 作用域都算官方。
-     * 官方将来新增的包无需再改规则——这三条钉住这一点。
-     */
+    /* 口径：整个 `@deepseek-ai` 作用域都算官方，官方新增包无需改规则——这三条钉住这一点。 */
     for (const path of [
       '/g/node_modules/@deepseek-ai/dsh-web-app/skills/y/SKILL.md',
       '/g/node_modules/@deepseek-ai/dsh-skill-scope/skills/foo/SKILL.md',
@@ -50,11 +44,7 @@ describe('isOfficialSkillPath', () => {
   })
 
   it('rejects the user’s own skill roots, which share the same provider and source', () => {
-    /*
-     * **这是本规则存在的理由**：实测这四个 skill 的 (provider, source) 与用户自己的
-     * custom skill 完全相同（都是 filesystem/custom），只有 path 能区分。
-     * 这三条是用户磁盘上的真实根目录，必须全部放行。
-     */
+    /* 本规则存在的理由：这些 skill 的 (provider, source) 与自建 skill 完全相同（filesystem/custom），只有 path 能区分。 */
     for (const path of [
       '/home/user/proj/sand/skills/academic-verify/SKILL.md',
       '/home/user/node_modules/gbrain/skills/academic-verify/SKILL.md',
@@ -71,12 +61,8 @@ describe('isOfficialSkillPath', () => {
 
   describe('已知代价：子串匹配不区分目录层级', () => {
     /*
-     * 这组用例**不是**在断言「正确行为」，而是把用户 2026-10-14 明确接受的
-     * 取舍固化成文档：放宽口径会误伤路径里恰好含 `@deepseek-ai` 的**自建** skill，
-     * 且面板上没有任何提示。
-     *
-     * 若日后决定收窄（例如限定 `node_modules` 内），**这组用例会失败**，
-     * 那时应连同 `src/inventory/official.ts` 的注释一起改——这正是它存在的目的。
+     * 这组不是断言「正确行为」，而是把已接受的取舍固化成文档：放宽口径会误伤路径含 `@deepseek-ai` 的自建 skill。
+     * 日后收窄（如限定 `node_modules` 内）时这组会失败剥出——这正是它存在的目的。
      */
     it('hides a user’s own skill placed under a @deepseek-ai directory', () => {
       expect(isOfficialSkillPath('/home/user/proj/sand/@deepseek-ai/my-own/SKILL.md')).toBe(true)
@@ -89,14 +75,8 @@ describe('isOfficialSkillPath', () => {
 })
 
 describe('isOfficialSkill', () => {
-  it('recognizes the real path-less `dsh-office` row (measured 2026-10-21)', () => {
-    /*
-     * 实测的原始行（`POST /api/skill-scope/global`）：
-     * `{ name:'office-export-pdf', provider:'dsh-office', source:'bundled', path: undefined }`。
-     * 路径规则对它返回 false（没有 path 可判），provider 白名单是唯一能盖住它的信号。
-     * 注意判定**不看 source**：`filesystem` provider 的 `DSH_BUNDLED_SKILL_DIR`
-     * 也会把用户目录标成 `bundled`，按 source 判会误伤。
-     */
+  it('recognizes the real path-less `dsh-office` row', () => {
+    /* 真实行只有 provider 与 `bundled` source、无 path：路径规则判不了，provider 白名单是唯一信号；判定不看 source。 */
     expect(isOfficialSkill({ provider: 'dsh-office' })).toBe(true)
   })
 

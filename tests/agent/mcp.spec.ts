@@ -1,16 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import { applyMcpRestriction, denyFor, type RestrictionState, type ScopedToolsFace } from '../../src/agent/mcp.ts'
 
-/**
- * 搭一套替身：`tools.restrict` 记下每次入参，返回一个计入 `releases` 的 disposer。
- */
+/** 替身：`tools.restrict` 记下每次入参，返回一个计入 `releases` 的 disposer。 */
 function makeDeps() {
   const restrictCalls: Array<{ deny: string[] }> = []
   const releases: string[] = []
-  /**
-   * 每次 `restrict` 交出的句柄。用 spy 包一层：`applyMcpRestriction` 允许把它转手、
-   * 甚至再包一层转发，所以断言只能是「调了它就真解开」而不是对象身份。
-   */
+/**
+ * 每次 `restrict` 交出的句柄用 spy 包一层：被测方允许转手或再包一层转发，所以断言「调了它就真解开」而非对象身份。
+ */
   const handles = [] as ReturnType<typeof vi.fn>[]
   const tools: ScopedToolsFace = {
     restrict(filter) {
@@ -29,22 +26,23 @@ describe('denyFor', () => {
   it('uses the longest configured prefix without widening the deny list', () => {
     const short = 'mcp__foo__lookup'
     const long = 'mcp__foo__bar__lookup'
-    const own = 'mcp__foo__bar__own'
-    const names = [short, long, own]
-    const restrictable = new Set([short, long])
+    const names = [short, long]
     const known = new Set(['foo', 'foo__bar'])
-    expect(denyFor(names, restrictable, ['foo__bar'], known)).toEqual([long])
-    expect(denyFor(names, restrictable, ['foo'], known)).toEqual([short])
+    expect(denyFor(names, ['foo__bar'], known)).toEqual([long])
+    expect(denyFor(names, ['foo'], known)).toEqual([short])
   })
 
-  it('expands server names into tool names and keeps only restrictable ones', () => {
-    expect(
-      denyFor(['mcp__gbrain__search', 'mcp__codegraph__x'], new Set(['mcp__gbrain__search']), ['gbrain', 'codegraph']),
-    ).toEqual(['mcp__gbrain__search'])
+  it('expands server names into the tool names it is given', () => {
+    expect(denyFor(['mcp__gbrain__search', 'mcp__codegraph__x'], ['gbrain', 'codegraph'])).toEqual([
+      'mcp__codegraph__x',
+      'mcp__gbrain__search',
+    ])
   })
 
-  it('never emits a name that is not in restrictableNames', () => {
-    expect(denyFor(['mcp__ghost__x'], new Set(), ['ghost'])).toEqual([])
+  it('keeps a name the host may no longer know, because the caller owns that guarantee', () => {
+    // `deny` 里的未知名字是惰性的：`restrict` 只校验 `allow`，匹配只看 `filter.deny`。
+    // 调用方传进来的就是可收窄集，二次过滤会在读短一轮时丢掉已生效的 deny。
+    expect(denyFor(['mcp__ghost__x'], ['ghost'])).toEqual(['mcp__ghost__x'])
   })
 })
 
@@ -103,13 +101,8 @@ describe('applyMcpRestriction', () => {
     expect(restrictCalls).toEqual([])
   })
 
-  /*
-   * 失败路径（顺序承重的那一条）：`restrict()` 对任何未知名字都抛，而且抛在
-   * `layers.effect()` 之前 —— 连层都不创建。此时旧限制**必须还在**：先把旧的撤了再
-   * 注册，等于一次「被禁工具当场全部重新可见」的泄漏，且 `state` 会留下一个已释放的
-   * 死句柄（下一轮 key 相同就永久复用）。
-   */
-  it('keeps the old restriction alive when restrict throws on an unknown name', async () => {
+  /* `restrict()` 抛错时旧限制必须还在：先撤旧再注册等于被禁工具当场全部重新可见，还会留下已释放的死句柄。 */
+  it('keeps the old restriction alive when the new layer cannot be registered', async () => {
     let oldReleaseCalls = 0
     const errors: unknown[] = []
     const tools: ScopedToolsFace = {
@@ -126,18 +119,11 @@ describe('applyMcpRestriction', () => {
         onReleaseError: (error) => errors.push(error),
       }),
     ).rejects.toThrow('unknown global tool')
-    // 旧句柄**一次都没被碰**：这是本用例唯一的判据。
-    // 原先这里还有一条 `expect(errors).toEqual([])`，它恒真——`restrict` 抛在
-    // `releasePrevious` 之前，代码根本走不到回调，断言发现不了「回调没接线」。
+    // 旧句柄一次都没被碰：这是本用例唯一的判据（`restrict` 抛在 `releasePrevious` 之前）。
     expect(oldReleaseCalls).toBe(0)
   })
 
-  /*
-   * 空 deny 分支是**第二条**释放路径（隐藏集变空 ⇒ 撤掉旧的、不挂新的）。它同样被
-   * `releasePrevious` 包着，但上面两条用例都走不到：一条在 `restrict` 抛错处停下，
-   * 一条走非空分支。释放失败时仍必须返回 `null`（`mcpRestrictionOf` 靠它丢句柄），
-   * 且**不得**调 `restrict({deny: []})`（宿主会抛 `is a no-op`）。
-   */
+  /* 空 deny 是第二条释放路径；释放失败仍须返回 `null`，且不得调 `restrict({deny: []})`（宿主抛 `is a no-op`）。 */
   it('returns null when the list empties and the old disposer throws', async () => {
     const { tools, restrictCalls } = makeDeps()
     const errors: unknown[] = []
@@ -153,11 +139,8 @@ describe('applyMcpRestriction', () => {
     expect(errors).toHaveLength(1)
   })
 
-  /*
-   * 释放本身抛错（`release()` 会同步 emit `tools/change`，第三方监听器可能炸）时，
-   * 新层已经挂上，必须照常返回新句柄让 `applyRound` 更新 state；抛出去的话 state
-   * 会留着旧 key + 已死的旧句柄，等于把刚修好的缺陷从释放这一侧放回来。
-   */
+  /* 释放抛错（`release()` 同步 emit `tools/change`，第三方监听器可能炸）时新层已挂上：必须照常返回新句柄，
+   * 抛出去会让 state 留着旧 key + 死句柄。 */
   it('still returns the new handle when the old disposer throws', async () => {
     const { tools, handles } = makeDeps()
     const errors: unknown[] = []
@@ -169,9 +152,8 @@ describe('applyMcpRestriction', () => {
       onReleaseError: (error) => errors.push(error),
     })
     expect(out?.key).toBe('skills=|mcps=gbrain')
-    // **行为**断言，不是对象身份：声称守护的缺陷是「返回死句柄」（state 指向已释放层，
-    // 下一轮 key 相同就直接复用它）。所以调一次新句柄，看底层是否真被解开 ——
-    // 死句柄（`() => {}`）不会留下记录，包一层转发则照常通过（身份断言会误杀后者）。
+    // 行为断言而非对象身份：调一次新句柄看底层是否真被解开。死句柄不留记录，
+    // 包一层转发则照常通过（身份断言会误杀后者）。
     expect(out?.release).toBeTypeOf('function')
     out?.release?.()
     expect(handles[0]).toHaveBeenCalledTimes(1)

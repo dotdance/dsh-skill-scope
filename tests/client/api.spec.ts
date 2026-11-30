@@ -2,12 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError, post, ROUTES } from '../../src/client/api.ts'
 
 /**
- * Review Focus 6 的钉子。
+ * client api 的契约：根绝对路径 + 信封解包、错误码透传、超时中止。
  *
- * 三条用例分别钉住设计 6.2 的三件事：根绝对路径 + 信封解包、错误码透传、超时中止。
- * 第三条是 Review Focus 6 的核心：GUI 可能部署在 `<base href="./">` 的子路径下，
- * root-absolute 的 `/api/...` 可能永远打不到路由。此时的正确表现是**可重试的错误态**，
- * 而不是永不 settle 的挂起（那会让面板白屏）。
+ * 超时用例守的是：GUI 可能部署在 `<base href="./">` 的子路径下，root-absolute 的 `/api/...`
+ * 可能永远打不到路由。此时必须给**可重试的错误态**，而不是永不 settle 的挂起（那会让面板白屏）。
  */
 
 /** 造一个 `Response` 形替身：只实现 `post` 真正读的两件事（`json()` 与 `ok`）。 */
