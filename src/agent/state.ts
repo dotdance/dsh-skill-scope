@@ -59,7 +59,7 @@ export interface AgentState {
    * `dsh-tools/lib/index.js:464-466` 的 `[...allow ?? [], ...deny ?? []].filter(...)`）。
    *
    * 这条分支落在**声明范围之外**：`package.json` 的 `engines.dsh` 是
-   * `>=0.2.3-alpha.1 <0.4.0-0`，而 `engines.dsh` 一旦声明就单独决定、`peerDependencies`
+   * `>=0.2.3-alpha.1 <0.6.0-0`，而 `engines.dsh` 一旦声明就单独决定、`peerDependencies`
    * 的 dsh 项被忽略（见 `docs/design.md` §12 与 `docs/dsh-runtime-facts.md`），所以 `0.2.2` 线不在支持范围内。
    * 保留它的理由是防御：用户若自行放宽区间，整轮 `restrict` 会一直抛错，结果是「新禁的
    * server 根本没被挡住」——比丢掉陈旧名字糟得多。
