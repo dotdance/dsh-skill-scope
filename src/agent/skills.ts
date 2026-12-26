@@ -1,8 +1,8 @@
-import type { SkillsServiceLike } from '../inventory/skills.ts'
+import type { SkillLookup, SkillsServiceLike } from '../inventory/skills.ts'
 
 /** 把完整定义复制进 Agent 作用域所需的 skill 查询面。 */
 export interface ShadowSkillsFace extends SkillsServiceLike {
-  get(name: string, options: { scope: unknown; cwd?: string }): Promise<Record<string, unknown> | undefined>
+  get(name: string, options: Partial<SkillLookup>): Promise<Record<string, unknown> | undefined>
 }
 
 /** 在宿主 Agent 自己选定的作用域里注册 runtime skill。 */
@@ -10,10 +10,19 @@ export interface ScopedSkillsFace {
   register(skill: Record<string, unknown>, agent?: unknown): () => void
 }
 
+export interface ShadowVerification {
+  /** 已有封条未变时，重试取得的完整快照也能验证隐藏效果。 */
+  visibleOnRetry?: readonly string[]
+  verifyPrevious?: boolean
+  deferVerification?: (verify: () => Promise<void>) => void
+  onVerify?: (snapshot: ReturnType<SkillsServiceLike['snapshot']>) => void
+}
+
 export interface ApplySkillShadowInput {
   skills: ShadowSkillsFace
   scoped: ScopedSkillsFace
-  cwd: string | null
+  /** 本轮 `lookupOf` 的结果：三层 skill 查找共用同一份口径（scope/cwd/host/hostIsOnlyMachine/signal）。 */
+  lookup: SkillLookup
   agent: unknown
   /** 策略要求关闭的名字（稳定侧）。**只有它决定释放**。 */
   denied: readonly string[]
@@ -25,8 +34,10 @@ export interface ApplySkillShadowInput {
   logger: { warn(message: string): void }
   /** 落地后回读复验（只警告，不回滚）。 */
   verifyStillVisible?: boolean
-  /** 宿主 Agent 身份：所有作用域敏感的调用都靠它定位到层。 */
-  scopeOf?: unknown
+  verification?: ShadowVerification
+  summaries?: ReadonlyMap<string, Record<string, unknown>>
+  /** 异步读取定义后，原查找位置可能已经失效。 */
+  canRegister?: () => boolean
 }
 
 export interface ApplySkillShadowResult {
@@ -38,45 +49,56 @@ export interface ApplySkillShadowResult {
 
 type ShadowDefinition = { name: string; definition: Record<string, unknown> }
 
+/** 旧注册表和当前注册表共用重试语义。只有成功释放才可从记录中移除。 */
+export function releaseShadow(
+  applied: Map<string, () => void>, name: string, logger: ApplySkillShadowInput['logger'],
+): boolean {
+  const dispose = applied.get(name)
+  if (!dispose) return false
+  try {
+    // releaseOnce 在调用前去重，抛错后不能重试，因此此处直接调用。
+    dispose()
+    return applied.delete(name)
+  } catch (error) {
+    logger.warn(`dsh-skill-scope: 释放 skill「${name}」的遮蔽失败，下轮重试：${String(error)}`)
+    return false
+  }
+}
+
 /**
  * 逐名维护 model-hidden 副本（封条）。
  *
  * 1. **释放的唯一理由是策略解除**：名字离开 `denied` 才撕封条。
  * 2. **清单变短不减封条**：`present` 只判断「现在能不能注册」，变短不能让已有封条失效。
- * 3. **不按「快照里没有」释放**：封条本身就是 agent 层的一条 runtime skill，宿主 `snapshot()`
+ * 3. **不按「快照里没有」释放**：封条本身就会在 agent 层提供同名 skill，宿主 `snapshot()`
  *    按名字去重、最近层胜出，留下的正是封条行，判据永不成立。后果：原件被删而策略仍禁用时封条
- *    一直留着，用户仍可 `/name` 点名调用那份副本，改策略即释放。
+ *    一直留着。仅支持 register 的旧服务仍可手动调用副本，provider 路径则禁用手动调用。
  *
  * 代价不对称是支点：多贴一张≈0，少贴一张等于该 skill 重新可被模型自动调用，拿不准时必须继续贴着。
  */
 export async function applySkillShadow(input: ApplySkillShadowInput): Promise<ApplySkillShadowResult> {
   return await input.serial(async () => {
-    const scope = input.scopeOf ?? input.agent
+    const scope = input.lookup.scope
     const denied = new Set(input.denied)
     const present = new Set(input.present)
     const applied = new Map(input.applied)
+    const reportVisible = (visible: readonly string[]): void => {
+      const exposed = visible.filter(name => applied.has(name))
+      if (exposed.length > 0) {
+        input.logger.warn(
+          `dsh-skill-scope: 以下 skill 遮蔽未生效（疑似被同层先到先得顶掉，已保留其余 ${applied.size - exposed.length} 项）：${exposed.join(', ')}`,
+        )
+      }
+    }
+    // 上一次写入欠下的复验必须先核对旧封条，本轮可能还会增删其他名字。
+    const previous = input.verification?.verifyPrevious ? input.verification.visibleOnRetry : undefined
+    if (previous) reportVisible(previous)
     const registered: string[] = []
     const released: string[] = []
 
-    const release = (name: string): void => {
-      const dispose = applied.get(name)
-      if (dispose === undefined) return
-      try {
-        // 这里**不**走 `releaseOnce`：那条路先登记后调用，抛错后下次会被去重跳过，于是「这次没
-        // 放掉」被记成放掉了，留在 `applied` 里重试的语义就作废。逐名释放自己记账。
-        dispose()
-      } catch (error) {
-        // 释放失败 = 封条还在：既不从 `applied` 删（删了会重复注册、被宿主静默吞掉），也不记成已释放。
-        input.logger.warn(`dsh-skill-scope: 释放 skill「${name}」的遮蔽失败，下轮重试：${String(error)}`)
-        return
-      }
-      applied.delete(name)
-      released.push(name)
-    }
-
     // ── 1. 策略解除：唯一确定的释放理由。
     for (const name of [...applied.keys()]) {
-      if (!denied.has(name)) release(name)
+      if (!denied.has(name) && releaseShadow(applied, name, input.logger)) released.push(name)
     }
 
     // ── 2. 补注册：策略要求 + 清单里有 + 还没遮蔽。
@@ -89,8 +111,8 @@ export async function applySkillShadow(input: ApplySkillShadowInput): Promise<Ap
       if (applied.has(name) || !present.has(name)) continue
       let definition: Record<string, unknown> | undefined
       try {
-        // 空 cwd 时省略字段：空串会被解析成进程当前目录。
-        definition = await input.skills.get(name, { scope, ...(input.cwd === null ? {} : { cwd: input.cwd }) })
+        // 查找参数整份来自 `lookupOf`：空 cwd 已被省略，不会解析成进程当前目录。
+        definition = input.summaries?.get(name) ?? await input.skills.get(name, input.lookup)
       } catch (error) {
         input.logger.warn(`dsh-skill-scope: 读取 skill「${name}」的定义失败，本轮跳过它：${String(error)}`)
         continue
@@ -102,6 +124,7 @@ export async function applySkillShadow(input: ApplySkillShadowInput): Promise<Ap
       }
       pending.push({ name, definition })
     }
+    if (pending.length > 0 && input.canRegister?.() === false) return { applied, registered, released }
     for (const item of pending) {
       try {
         applied.set(item.name, registerShadow(input.scoped, item, scope))
@@ -114,19 +137,32 @@ export async function applySkillShadow(input: ApplySkillShadowInput): Promise<Ap
     }
 
     if (input.verifyStillVisible === true && applied.size > 0) {
-      try {
-        const snapshot = await input.skills.snapshot({ scope, ...(input.cwd === null ? {} : { cwd: input.cwd }) })
-        const hidden = new Set(applied.keys())
-        const exposed = snapshot.skills
-          .filter((row) => hidden.has(row.name) && row.invocation?.['modelInvocable'] !== false)
-          .map((row) => row.name)
-        if (exposed.length > 0) {
-          input.logger.warn(
-            `dsh-skill-scope: 以下 skill 遮蔽未生效（疑似被同层先到先得顶掉，已保留其余 ${applied.size - exposed.length} 项）：${exposed.join(', ')}`,
-          )
+      const unchanged = registered.length === 0 && released.length === 0
+      const verify = async (): Promise<void> => {
+        try {
+          // 只要写过宿主，就必须另取注册后的新快照，不能复用写入前的清单。
+          let visible = unchanged ? input.verification?.visibleOnRetry : undefined
+          if (visible === undefined) {
+            const snapshot = input.skills.snapshot(input.lookup)
+            input.verification?.onVerify?.(snapshot)
+            const result = await snapshot
+            if (result.complete !== true) {
+              input.logger.warn('dsh-skill-scope: skill shadow 复验失败：清单不完整，保留已有遮蔽')
+              return
+            }
+            visible = result.skills
+              .filter((row) => row.invocation?.['modelInvocable'] !== false)
+              .map((row) => row.name)
+          }
+          reportVisible(visible)
+        } catch (error) {
+          input.logger.warn(`dsh-skill-scope: skill shadow 复验失败：${String(error)}`)
         }
-      } catch (error) {
-        input.logger.warn(`dsh-skill-scope: skill shadow 复验失败：${String(error)}`)
+      }
+      if (!unchanged || !previous) {
+        const defer = input.verification?.deferVerification
+        if (defer && (!unchanged || !input.verification?.visibleOnRetry)) defer(verify)
+        else await verify()
       }
     }
 
@@ -136,22 +172,11 @@ export async function applySkillShadow(input: ApplySkillShadowInput): Promise<Ap
 
 /** 忠实复制原定义，只改 `invocation`：模型不可调用，用户仍可 `/name` 点名。 */
 function registerShadow(scoped: ScopedSkillsFace, item: ShadowDefinition, scope: unknown): () => void {
-  const invocation = readInvocation(item.definition)
-  return scoped.register(
-    {
-      ...item.definition,
-      invocation: {
-        ...invocation,
-        modelInvocable: false,
-        userInvocable: invocation?.['userInvocable'] !== false,
-      },
-    },
-    scope,
-  )
+  return scoped.register({ ...item.definition, invocation: shadowInvocation(item.definition['invocation']) }, scope)
 }
 
-function readInvocation(definition: Record<string, unknown>): Record<string, unknown> | undefined {
-  const raw = definition['invocation']
-  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
-  return raw as Record<string, unknown>
+export function shadowInvocation(raw: unknown) {
+  const invocation = raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? raw as Record<string, unknown> : {}
+  return { ...invocation, modelInvocable: false, userInvocable: invocation['userInvocable'] !== false }
 }

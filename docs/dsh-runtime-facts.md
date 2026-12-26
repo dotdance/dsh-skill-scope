@@ -4,7 +4,7 @@
 实测过并给出可复读的源码位置。它们解释了插件为什么写成现在的样子；改动本插件前先读本文件，
 可以少踩一遍这些坑。
 
-基准：DSH `0.2.3-alpha.3`；标 `0.2.1-alpha.2` 的行号出自升级前的装机副本，可能位移。
+基准：DSH `0.4.0-alpha.1`；标其他版本号的行号出自当时的装机副本，可能位移。
 引用格式 `<包>/lib/<文件>:<行号>`。
 
 ---
@@ -51,7 +51,7 @@ file access denied under workspace-write mode
 
 **结论：`restrictableNames` 只含继承来的工具名；注册在该 Agent 自己层上的工具进 `visible`，但不进 `restrictableNames`，因此永远遮不住。**
 
-以下引用的是 **`0.2.1-alpha.2` 那一代**的实现与行号（`view(scope)` 在 `0.2.3-alpha.3` 已被删除，现行方法是 `visible()` 与 `names(scope)`，见本节末「`0.2.3-alpha.3`：`schemas` / `view` 已被删除」）：
+以下引用的是 **`0.2.1-alpha.2` 那一代**的实现与行号（`view(scope)` 在 `0.2.3-alpha.3` 已被删除，现行方法是 `visible()` 与 `names(scope)`，见本节末「取面的方法名：`schemas` / `view` 已不存在」）：
 
 `dsh-tools/lib/index.js` 的 `view(scope)`（`0.2.1-alpha.2`：`:2957-2985`）逐行：
 
@@ -83,52 +83,43 @@ MCP **可** `restrict`；只有**该 Agent 自己那一层**不可。
 
 **判据是「该名字注册在哪一层」，不是「它是不是 MCP」，也不是「哪个插件装的」。**
 
-### `0.2.3-alpha.3`：`schemas` / `view` 已被删除，语义同样被保留
+### 取面的方法名：`schemas` / `view` 已不存在
 
-**结论：上面的分层语义没变，变的是取它的方法名。** 升级到 `0.2.3-alpha.3` 后，插件面板报
-`路由处理失败：TypeError: deps.tools.schemas is not a function` —— 宿主 `tools` 面的公开方法里
-`schemas` 与 `view` 都已不存在。
-
-实测（`ToolsService.prototype` 的属性表，`@deepseek-ai/dsh-tools/lib/index.js`）：
+**结论：分层语义不变，变的是取它的方法名。** `ToolsService.prototype` 的属性表（`@deepseek-ai/dsh-tools/lib/index.js`）里
 `callRoot checkGuards constructor execute get getAll guard guidanceText include names ownLayer read
 register registered restrict selectRoot setRoot visible` —— **没有** `schemas`，**没有** `view`。
 
-| 旧（≤`0.2.3-alpha.2`） | 新（≥`0.2.3-alpha.3`） | 语义 |
+| 用途 | 当前方法（`0.4.0-alpha.1`） | 语义 |
 |---|---|---|
-| `schemas(scope?).map(s => s.name)` | `visible(scope?)`（`Map` 的键） | 当前**可见**工具名：纯层视图，restriction 已应用，**不经 root** |
-| —（无等价物，见下条） | `getAll(scope?)` | 经 `selectRoot` 解析的可见定义：**PTC root 下只剩程序入口** |
-| `view(scope).restrictableNames` | `names(scope).restrictable` | **只含继承面**（own 层除外），`restrict` 用它校验 |
-| `view(scope).knownNames` | `names(scope).known` | 继承面 + own 层，即「注册过的全部名字」 |
+| 当前**可见**工具名 | `visible(scope?)`（`Map` 的键） | 纯层视图，restriction 已应用，**不经 root** |
+| 可见定义 | `getAll(scope?)` | 经 `selectRoot` 解析的可见定义：**PTC root 下只剩程序入口** |
+| 可收窄名 | `names(scope).restrictable` | **只含继承面**（own 层除外）；本插件展开只收窄集的来源。`restrict` 只校验 `allow`，不校验这组名字 |
+| 全部注册名 | `names(scope).known` | 继承面 + own 层，即「注册过的全部名字」 |
 
-- **`getAll` 不是 `schemas` 的等价物**：`dsh-tools/lib/index.js:663` 的文档写
+- **`getAll` 不是可见面的等价物**：`dsh-tools/lib/index.js:663` 的文档写
   「a PTC root only its program entry」，`:670-672` 走 `callRoot(() => selectRoot(scope).getAll(scope))`。
   所以 PTC profile 下 `getAll` 只回程序入口（如 `run_code`），MCP 工具一个都看不见。
-  `visible(scope)`（`:591-605`）是 `this.read(...)` 的纯层视图，不选 root，是旧 `schemas` 的语义对应物；
-  它在 TS 上是 `private`，运行时存在——与本插件此前依赖 `private view` 是同一类依赖。
-- **顶层 `visible` 不是「两代都有」的**（逐包 `npm pack` 复核）：`0.2.2-rc.5`、
-  `0.2.3-alpha.1`、`0.2.3-alpha.2` 的 `dsh-tools/lib/types/index.d.ts` 里**都没有** `visible`，
-  只有公开的 `schemas()` 加 TS `private view()`（运行时在 prototype，`0.2.2-rc.5/lib/index.js:477`
-  `view(scope) { … }`、`:464` 读 `restrictableNames`）。顶层 `visible` / `names` / `getAll`
-  是 `0.2.3-alpha.3` 才出现的。所以 `schemas` / `view` 两档在 `0.2.2-rc.5`（npm `latest`）上
-  是**唯一**可用路径，删掉即等于放弃对最新发布版的支持。
+  `visible(scope)`（`:591-605`）是 `this.read(...)` 的纯层视图，不选 root。
+  它在 TS 上是 `private`，运行时存在。
 - `names(scope).known` 含「restriction 之前」的全集（`:606-608` 原文：「before restrictions,
   including every entry its inclusions offer to any Agent」），**不能当可见面**：被挡掉的工具、
   只有别的 Agent 的 inclusion 才可见的工具都在里面。只能做可见面的最后一档兜底。
 - `names(scope)`：`dsh-tools/lib/index.js:612-623`，`restrictable` 由
   `inheritedLayers.flatMap(layer => layer.names())` 构成，`own` 层只进 `known`（`:620`）——
   与本文件 §2 的 `0.2.1-alpha.2` 结论逐条一致。
-- `restrict(filter)`：`:579` `const known = this.names(scope).restrictable;`，未知名字抛
-  `tools.restrict() names unknown inherited tool …; known inherited tools: …`（措辞从 `global tool` 改成
-  `inherited tool`）。
+- `restrict(filter)`：`:583-584` 只校验 `allow`：
+  `const unknown = (allow ?? []).filter((name) => !known.has(name))`；`deny` 里的名字不校验，
+  可以含尚未出现的名字（按名字惰性匹配）。未知 `allow` 抛
+  `tools.restrict() names unknown inherited tool …; known inherited tools: …`。
 - `getAll(scope)`：`:670-672`，走 `callRoot(() => selectRoot(scope).getAll(scope))`。
   **没有挂 root registry 时会抛 `TOOL_REGISTRY_UNAVAILABLE`**（实测：裸 Cordis `Context` 里
   `ctx.plugin(ToolsService)` 后直接 `getAll()` 即抛）。所以「读可见面」这一步必须容错，
   面板不能因为它整片变成 `internal`；`names()` 只读层，不受此影响。
 
 本插件的对策（`src/inventory/mcp.ts`）：`McpToolFace` 的成员全部**可选**，取面一律走
-`toolNamesOf` / `restrictableNamesOf` 两个探测函数，可见面按
-`visible` → `view().visible` → `schemas` → `names().known` → `getAll` 逐档尝试，
-可收窄集按 `names().restrictable` → `view().restrictableNames` 尝试；
+`toolNamesOf` / `restrictableNamesOf`：
+可见面按 `visible` → `names().known` → `getAll` 逐档尝试，
+可收窄集只读 `names(scope).restrictable`；
 每档各自兜错，全部读不到才返回 `null`，由调用方 warn 后**放弃本轮**（不是当成空清单）。
 
 `getAll` 排在 `names().known` **之后**：它返回非 `null` 数组但会**静默少报**
@@ -277,9 +268,9 @@ step2 scope 视图（覆盖前）：    同 step1（作用域内可见全局注�
 step3 scope 视图（覆盖后）：    mcp:probe = ""                    ← 本插件的写法：空串，一个字都不留
 step3 全局视图（同刻）：        仍是 "PROBE GLOBAL BODY: …"      ← 覆盖不越出该作用域
 step4 释放覆盖后：              mcp:probe = "PROBE GLOBAL BODY: …"  ← 回落原文，无需重注册
-step5 目录段原文：              mcp:probe2:tools = "PROBE2 CATALOG: Search(probe2)"
-step6 目录段覆盖成空串：        assemble 的 sections 里仍有 mcp:probe2:tools，text = ""
-step7 渲染后：                  renderPrompt() 不含 "PROBE2 CATALOG"，但含 mcp:probe2 的正文
+step5 目录段（on-demand 的 mcp:<server>:tools）：
+       宿主用无参闭包注册，渲染时经 guidanceText 查 getRegistration；
+       工具被 restrict 掉（不可见）时该段输出空串，由宿主自愈
 ```
 
 两条结论：
@@ -289,9 +280,10 @@ step7 渲染后：                  renderPrompt() 不含 "PROBE2 CATALOG"，但
    `layers.effect` 里每个 registration 各自 `splice`，数组空了才删名字）。⇒ 不需要改动宿主那份注册，
    也不需要重跑装配。
 2. **空文本的过滤发生在渲染阶段，不在装配阶段**：`assemble()` 里那条 `text: ""` 的段落还在
-   `sections` 数组里，`renderPrompt()` 才把它丢掉。因此「目录段覆盖成空串」是安全的，
-   但**不要指望 `assemble()` 的输出里它已消失**（写断言时要看渲染结果或看 `text` 为空，
-   不能断言该 name 不在 `sections` 里）。
+   `sections` 数组里，`renderPrompt()` 才把它丢掉。因此本插件只把 `mcp:<server>` 正文段覆盖成
+   空串（`replacement: ''`），**不注册也不覆盖** on-demand 的 `mcp:<server>:tools` 目录段（宿主
+   `guidanceText` 按可见性自愈）；写断言时要看渲染结果或看 `text` 为空，不能断言该 name
+   不在 `sections` 里。
 
 另一条与判定相关的实测差异，`assemble()` 时**不传 `session`** 就走不到 `admission.stateOf`，
 `systemUpdates` 也退化为空 —— 探针因此可以只 mock 一个 `sessionProjections.register()` 的空实现。
@@ -331,6 +323,8 @@ step7 渲染后：                  renderPrompt() 不含 "PROBE2 CATALOG"，但
 
 - `collectFresh`（`:311-312`）的层序是 `[layers.global, ...chainLayers(options.scope)]`，**agent 层压 global 层**，
   所以 shadow 能覆盖上游那一条。
+
+以下实测只适用于旧的 `register` 路径。当前 `registerProvider` 路径以最小有限 rank 优先于同层 runtime。
 
 ⇒ **若别的插件在本插件之前把同名 Skill 注册进同一个 Agent 层，本插件的遮蔽副本会被丢弃，该 Skill 关不掉。**
 实测案例：`browser-skill` 由本机一个第三方插件在自身的 `agent/created` 里**同步**注册进 Agent 层；本插件
@@ -398,6 +392,11 @@ MCP 工具名形如 `mcp__<server>__<raw>`。解析**优先**用已知 server �
 `list()` 与 `watch()` 的元素是 `McpManagedServerView`（`dsh-mcp-manager/lib/types/index.d.ts:27` 附近）：
 `{ name, configured, status }`。`list()` 的顺序是「配置项 → 注册项 → **已移除但残留清理失败**的记录」，
 最后一类 `configured: false`，必须排除——否则画面上会出现用户早就删掉的 server。
+`McpManagedServerView` **不含 `toolLoading`**：manager 把 `Config.servers` 条目的 `toolLoading` 直接传给
+client 配置，不在 `list()` 的视图里暴露。`toolLoading` 有两个读取点：loader 行
+`options.name === '@deepseek-ai/dsh-mcp-client'` 的 `options.config.toolLoading`（缺省 `eager`），
+以及 manager 的 `config.servers.get()` 快照里的同名条目。两处都有时以 loader 行为准；都读不到时按
+`null`（不知道）显示，不推断。
 
 `watch(signal)` 的推送语义（实测 + 类型注释一致）：订阅时先给当前列表，之后**每次状态或条目变化给全量**。
 两条判据因此是硬要求：
@@ -435,7 +434,7 @@ ctx.inject(['mcpManager'], () => {
 判断「订阅建没建起来」这类装配事实必须靠外部可观测落点，本仓库用环境变量门控的
 `DSH_SKILL_SCOPE_TRACE=<文件路径>`（`src/assembly.ts` 的 `traceWatch`）。
 
-## 10. 客户端运行时（`0.2.3-alpha.3`）
+## 10. 客户端运行时（`0.4.0-alpha.1`）
 
 三条与「打包后能不能跑」直接相关的事实：
 
@@ -481,6 +480,40 @@ bundle 静默缺席，插件像没装。
 4. **客户端产物在 `/plugins/`**：`__DSH_BOOT__` 里条目的 `url` 形如
    `plugins/??<包名>/client.js&rev=<rev>`，按 `/plugins/??…&rev=…` 取回的就是打进 `lib/client.js` 的那份代码；
    同一份 boot 数据里 `entry.inject` 直接来自 `package.json` 的 `dsh.client.inject`，是「声明生效了没有」的直接证据。
+
+---
+
+## 12. `0.4.0-alpha.1` 的适配面（本插件依赖的接口）
+
+**工作目录**：`@deepseek-ai/dsh-working-directory` 的 `WorkingDirectoryService`：
+
+- `get(session)` 返回当前投影值，缺省回退到 `defaultDirectory`；读投影要传真实 `Session`（`stateOf` 内部走 `session.readonlyView()`）。
+- `host(session)` 返回 `{ id, cwd } | undefined`——远程执行宿主；没有就是 `undefined`。
+- `ensure(agent, signal?)` 走 waterfall `working-directory/access`，目录缺失时恢复 `header.cwd ?? defaultDirectory` 并 commit。
+- `set` / `setHost` 都会 `agent.session.append('workspace-root/change', ...)`；插件用 `ctx.on('session/event', (session, event) => { if (event.type === 'workspace-root/change') ... })` 观察目录变化。
+
+**Skill 查找**：`SkillLookupOptions` 为 `{ cwd?, host?, hostIsOnlyMachine?, signal? }`，
+`SkillViewOptions` 在此之上加 `scope?`。`host` 存在时 `snapshot` 不走缓存。
+`hostIsOnlyMachine` 来自 `execHostPolicy.canSwitchHosts(session) === false`（`dsh-exec-host-policy/lib/types/service.d.ts:54`）。
+
+**按 agent 解析隔离服务**：preset 可在 isolate realm 里提供 `skills` / `tools`，根 `ctx.get` 读不到。
+`agentPresets.serviceFor(agent, name)` 返回 raw 实现；返回的 `Service` 不自动绑定访问者 ctx，
+写路径要用 `getTraceable(agent.ctx, raw)` 绑回 agent 作用域，`scopeOf(this.ctx)` 才落到 agent 层。
+读取顺序：`serviceFor` → `agent.ctx.get` → 根 `ctx.get`（仅降级）。从根服务降级取得的代理也要经 `getTraceable(agent.ctx, service)` 重新绑定。
+
+**`agent/created`**：载荷为 `{ agent, source, signal? }`；`signal` 只在工厂带取消信号时出现，
+创建期查找 skill 时原样透传给 `workingDirectory.ensure` / `skills.snapshot`。
+
+**on-demand MCP**：`dsh-mcp-client` 的 `toolLoading: 'on-demand'` 只注册 loader 工具
+`publicToolName(serverName, 'load_tools')`（即 `mcp__<server>__load_tools`）；
+加载出来的工具注册进 Agent 的 own 层，own 层豁免 `restrict`，所以**已加载的工具收不回来**。
+要挡住一个 on-demand server，deny 里必须含它的 loader 工具名（随 `mcp__<server>__` 前缀展开即可覆盖）。
+宿主自己的目录段落用 `mcp:<server>:tools`，本插件不注册这一段。
+
+**工具面**：`dsh-tools` 的公开方法只有 `register`、`include`、`restrict`、`getRegistration`、`get`、`getAll`、
+`setRoot`、`setHosts`、`execute`、`guard`、`checkGuards`；`visible` 与 `names` 仍是 TS private。
+`names(scope)` 返回 `{ restrictable, known }`（`restrictable` 不含 own 层）；
+`restrict(filter)` 只校验 `allow` 里的未知名字（`lib/index.js:583-584`），`deny` 按名字惰性匹配。
 
 ---
 
@@ -577,6 +610,6 @@ dsh --profile headless --patch <绝对路径>/probe.patch.yml "…"
 | `ConnectionFetchMethod = 'GET' | 'HEAD' | 'POST'`；`ConnectionRequestBodyMode = 'buffered' | 'streaming'` | `dsh-cordis-host-runner/lib/types/api-catalog.js`，类型 `ConnectionFetchMethod` / `ConnectionRequestBodyMode` |
 | 连接分发器对未注册路径/方法**先回 404**（不会走到插件 handler） | `<PKG>/dsh-client-connection/lib/index.js`（`:505`（`if (request.method !== "POST" || endpoint === void 0) return new Response("not found", { status: 404 });`）；该文件 754 行，换代的副本按 `404` 与 `not found` 文案 grep 复读） |
 
-本机环境：DSH `0.2.3-alpha.3`；`~/.dsh/profiles/web` 已装 13 个第三方包；`cordis.patch.yml:430-431` 为 `skill-filesystem` 配了 `customSkillDirs`（`~/proj/sand/skills`、`~/node_modules/gbrain/skills`），这是 [design.md](design.md) §4.1 里 `custom` 行的来源。标 `0.2.1-alpha.2` 的行号出自升级前的装机副本，按符号名复读。
+本机环境：DSH `0.4.0-alpha.1`；`~/.dsh/profiles/web` 已装 13 个第三方包；`cordis.patch.yml:430-431` 为 `skill-filesystem` 配了 `customSkillDirs`（`~/proj/sand/skills`、`~/node_modules/gbrain/skills`），这是 [design.md](design.md) §4.1 里 `custom` 行的来源。标其他版本号的行号出自当时的装机副本，按符号名复读。
 
 > 口径：上文「13 个第三方包」与 [design.md](design.md) §3.5 的「13 个 `.dsh-scope.json`」是两件事——前者是 `~/.dsh/profiles/web` 的已装依赖数，后者是本机工程目录里已存在的策略文件数。

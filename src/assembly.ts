@@ -1,15 +1,17 @@
 import { PolicyStore as Store, type LockLike, type PolicyStore } from './policy/store.ts'
 import { AgentStates } from './agent/state.ts'
 import { installAgentHooks, type HookContextLike, type HookDeps } from './agent/hooks.ts'
+import { agentService, readAgentRef, type AgentServiceName, type ServiceGetter } from './agent/lookup.ts'
 import type { SkillsServiceLike } from './inventory/skills.ts'
 import type { ScopedSkillsFace } from './agent/skills.ts'
 import type { ScopedToolsFace } from './agent/mcp.ts'
 import type { ScopedPromptFace } from './agent/prompt.ts'
-import type { McpToolFace } from './inventory/mcp.ts'
+import type { ConfiguredServer, McpToolFace } from './inventory/mcp.ts'
 import { registerRoutes, type FetchRegisterFace } from './routes/register.ts'
 import type { RouteDeps } from './routes/handlers.ts'
 import { asRecord, readFunction } from './shared/unknown.ts'
 import { appendFileSync } from 'node:fs'
+import { Context } from '@deepseek-ai/cordis'
 
 /**
  * 可选追踪：设了 `DSH_SKILL_SCOPE_TRACE=<路径>` 才写文件，否则完全静默。
@@ -41,7 +43,7 @@ function traceWatch(line: string): void {
  * 取服务」，其余模块只依赖结构性最小面，可被纯对象替身直接驱动。
  *
  * 装配顺序有依赖：先建 `PolicyStore` 与 `AgentStates`（纯内存），再装 Agent 钩子（订 `agent/created`、
- * `agent/disposed`、`skills/change`、`tools/change`（后两个是斜杠）），最后用
+ * `agent/disposed`、`skills/change`、`tools/change`（后两个是斜杠）与 `session/event`），最后用
  * `ctx.inject(['connection'], …)` 注册
  * 路由，headless profile 没有 `connection` 时只跳过路由。
  *
@@ -49,13 +51,9 @@ function traceWatch(line: string): void {
  * 可选，缺了只降级对应功能。
  */
 
-/** 取服务的函数面（cordis `ctx.get`）。 */
-export interface ServiceGetter {
-  get(name: string): unknown
-}
-
 /** 装配所需的宿主 ctx 最小面。**只声明本模块真正调用的成员。** */
 export interface AssemblyContext extends ServiceGetter {
+  readonly [Context.root]?: object
   on(event: string, listener: (...args: never[]) => unknown): () => void
   effect(callback: () => unknown): unknown
   /**
@@ -69,31 +67,37 @@ export interface AssemblyContext extends ServiceGetter {
 }
 
 /**
- * 读**已配置**的 MCP server 名（只读）。两个来源合并、按首次出现去重：`loader` 行里
- * `@deepseek-ai/dsh-mcp-client` 的 `options.config.serverName`，以及 `mcpManager.list()`。
- * 后者不可省：Settings 暴露的 `Config.servers` 挂在 manager 自己 fiber 下、不产生 loader 行，
- * 只读 loader 会把这类 server 当成不存在（不收窄工具、也不撤 prompt 段落）；`list()` 里
- * `configured: false` 是「已移除但清理失败」的残留记录，必须排除。
+ * 读**已配置**的 MCP server（只读）。以 `mcpManager.list()` 为主，loader 行兜底：
+ *
+ * - manager 给出主要名册（Settings 暴露的 `Config.servers` 挂在 manager 自己 fiber 下、不产生
+ *   loader 行，只读 loader 会把它们当成不存在）；`configured: false` 是已移除但清理失败的残留，
+ *   必须排除。
+ * - loader 行的 `@deepseek-ai/dsh-mcp-client` 只补 manager 没给出的名字（manager 未挂载，或
+ *   该行不在 `list()` 里），并给同名条目补上 `toolLoading` 元数据。
  *
  * 任一来源读不到就少几行只读项，**绝不抛错**：异常冒到路由层会让整条接口变成「路由处理失败」。
  */
-export function readConfiguredServers(getter: ServiceGetter): () => Promise<string[]> {
-  return async (): Promise<string[]> => {
-    const names: string[] = []
-    const seen = new Set<string>()
-    const push = (name: unknown): void => {
-      if (typeof name !== 'string' || name === '' || seen.has(name)) return
-      seen.add(name)
-      names.push(name)
+export function readConfiguredServers(getter: ServiceGetter): () => Promise<ConfiguredServer[]> {
+  return async (): Promise<ConfiguredServer[]> => {
+    const loaderServers = readLoaderServers(getter)
+    const loaderByName = new Map(loaderServers.map((server) => [server.name, server]))
+    const managerLoading = readManagerToolLoadings(getter)
+    const ordered = new Map<string, ConfiguredServer>()
+    for (const name of readManagerServerNames(getter)) {
+      if (ordered.has(name)) continue
+      const toolLoading = loaderByName.get(name)?.toolLoading ?? managerLoading.get(name) ?? null
+      ordered.set(name, { name, toolLoading })
     }
-    for (const name of readLoaderServerNames(getter)) push(name)
-    for (const name of readManagerServerNames(getter)) push(name)
-    return names
+    for (const server of loaderServers) {
+      if (ordered.has(server.name)) continue
+      ordered.set(server.name, server)
+    }
+    return [...ordered.values()]
   }
 }
 
-/** loader 行里的 server 名；`loader` 缺失或形状不符时返回空数组。 */
-function readLoaderServerNames(getter: ServiceGetter): string[] {
+/** loader 行里的 MCP client server；`loader` 缺失或形状不符时返回空数组。 */
+function readLoaderServers(getter: ServiceGetter): ConfiguredServer[] {
   try {
     const loader = getter.get('loader')
     const entries = readFunction(loader, 'entries')
@@ -102,16 +106,18 @@ function readLoaderServerNames(getter: ServiceGetter): string[] {
     if (rows === null || typeof rows !== 'object' || typeof (rows as Iterable<unknown>)[Symbol.iterator] !== 'function') {
       return []
     }
-    const names: string[] = []
+    const servers: ConfiguredServer[] = []
     for (const entry of rows as Iterable<unknown>) {
       const options = asRecord(asRecord(entry)?.['options'])
       if (options === null) continue
       if (options['name'] !== '@deepseek-ai/dsh-mcp-client') continue
       const config = asRecord(options['config'])
       const serverName = config?.['serverName']
-      if (typeof serverName === 'string') names.push(serverName)
+      if (typeof serverName !== 'string' || serverName === '') continue
+      const toolLoading = config?.['toolLoading'] === 'on-demand' ? 'on-demand' : 'eager'
+      servers.push({ name: serverName, toolLoading })
     }
-    return names
+    return servers
   } catch {
     // loader 不可读只少几行只读项，不影响可关闭项的正确性；绝不抛错。
     return []
@@ -129,6 +135,30 @@ function readManagerServerNames(getter: ServiceGetter): string[] {
     // manager 不可读同上：少几行只读项，绝不抛错。
     return []
   }
+}
+
+/**
+ * manager 自己管的 server 的 `toolLoading`：Settings 写的 `Config.servers` 挂在 manager 下，
+ * 只有 `config.servers.get()` 能读到；`list()` 视图不含这个字段。读不到返回空表。
+ */
+function readManagerToolLoadings(getter: ServiceGetter): Map<string, ConfiguredServer['toolLoading']> {
+  const loadings = new Map<string, ConfiguredServer['toolLoading']>()
+  try {
+    const manager = asRecord(getter.get('mcpManager'))
+    const config = asRecord(manager?.['config'])
+    const servers = asRecord(config?.['servers'])
+    const get = readFunction(servers, 'get')
+    if (get === null) return loadings
+    const entries = asRecord(get.call(servers))
+    if (entries === null) return loadings
+    for (const [name, entry] of Object.entries(entries)) {
+      const toolLoading = asRecord(entry)?.['toolLoading']
+      if (toolLoading === 'eager' || toolLoading === 'on-demand') loadings.set(name, toolLoading)
+    }
+  } catch {
+    // manager 配置不可读只少几行提示，绝不抛错。
+  }
+  return loadings
 }
 
 /** 从 `list()` / `watch()` 的视图数组里取 server 名，跳过 `configured === false` 的残留记录。 */
@@ -158,7 +188,7 @@ function serverNamesOfViews(views: unknown): string[] {
  * `watch` 时返回 no-op；`onChange` 异常只 warn，不能反过来影响 manager 生命周期。
  */
 export function watchManagerServers(ctx: AssemblyContext, onChange: () => Promise<void>): () => void {
-  // 每代订阅一个自己的 controller：两代共用 signal 时，旧的一 abort 新的也跟着哑掉。
+  // 每次订阅都有自己的 controller：共用 signal 时，旧的一 abort 新的也跟着哑掉。
   const controllers = new Set<AbortController>()
   ctx.inject(['mcpManager'], () => {
     const manager = asRecord(ctx.get('mcpManager'))
@@ -229,43 +259,33 @@ export function readFetchRegister(ctx: AssemblyContext): FetchRegisterFace | nul
  *
  * 必须推迟到每次调用：`dsh-skill` 的 `register()` 用 `scopeOf(this.ctx)` 决定落到哪一层，作用域由
  * **被调用的服务实例**决定，注册期还不知道是哪个 agent；三个面除服务名与方法名外逐段相同，用一份
- * 实现参数化。取不到服务时返回 no-op 并 warn：**绝不能**让 `agent/created` 的监听器抛错（抛错会让
+ * 实现参数化。取不到服务时抛给 swap 保留旧句柄，外层记录警告。**绝不能**让 `agent/created` 的监听器抛错（抛错会让
  * 会话创建失败），降级的是功能。
  */
 function makeScopedService(
-  logger: { warn(message: string): void },
-  serviceName: string,
-  methodName: string,
-): (argument: unknown, agent?: unknown) => () => void {
-  return (argument, agent) => {
-    const target = readScopedService(agent, serviceName)
-    if (target === null) {
-      logger.warn(
-        `dsh-skill-scope: 取不到 agent 作用域的 ${serviceName} 服务，本轮 ${serviceName} 变更未落地（fail-open）`,
-      )
-      return () => {}
-    }
+  getter: ServiceGetter,
+  serviceName: AgentServiceName,
+  methodName: 'register' | 'restrict' | 'section',
+): (argument: unknown, agent?: unknown, resolved?: unknown) => () => void {
+  return (argument, agent, resolved) => {
+    const target = resolved ?? readScopedService(getter, agent, serviceName)
     const method = readFunction(target, methodName)
-    if (method === null) {
-      logger.warn(
-        `dsh-skill-scope: agent 作用域的 ${serviceName} 服务没有 ${methodName}，本轮变更未落地（fail-open）`,
-      )
-      return () => {}
-    }
-    const dispose = method.call(target, argument) as unknown
-    return typeof dispose === 'function' ? (dispose as () => void) : () => {}
+    if (!method) throw new Error(`Agent 作用域的 ${serviceName} 服务缺少 ${methodName}`)
+    const dispose = method.call(target, argument)
+    if (typeof dispose !== 'function') throw new Error(`${serviceName}.${methodName} 未返回释放函数`)
+    return dispose as () => void
   }
 }
 
 /** skill 注册面（`register(skill, agent)`）。 */
-function makeScopedSkills(logger: { warn(message: string): void }): ScopedSkillsFace {
-  const register = makeScopedService(logger, 'skills', 'register')
+function makeScopedSkills(getter: ServiceGetter): ScopedSkillsFace {
+  const register = makeScopedService(getter, 'skills', 'register')
   return { register }
 }
 
 /** MCP 收窄面（`restrict({ deny }, agent)`），与 skill 侧同形。 */
-function makeScopedTools(logger: { warn(message: string): void }): ScopedToolsFace {
-  const restrict = makeScopedService(logger, 'tools', 'restrict')
+function makeScopedTools(getter: ServiceGetter): ScopedToolsFace {
+  const restrict = makeScopedService(getter, 'tools', 'restrict')
   return { restrict }
 }
 
@@ -275,11 +295,12 @@ function makeScopedTools(logger: { warn(message: string): void }): ScopedToolsFa
  * `sectionOrder` 是本插件唯一从宿主**读值**的方法：`order` 必须取自 `getSectionOrder`，硬编码宿主
  * 常量会在 `SECTION_ORDERS` 调整后静默错位。读不到返回 `null`，调用方退化为 `0`。
  */
-function makeScopedPrompt(logger: { warn(message: string): void }): ScopedPromptFace {
+function makeScopedPrompt(getter: ServiceGetter): ScopedPromptFace {
   return {
-    section: makeScopedService(logger, 'systemPrompt', 'section'),
-    sectionOrder: (name, agent) => {
-      const target = readScopedService(agent, 'systemPrompt')
+    resolve: agent => readScopedService(getter, agent, 'systemPrompt'),
+    section: makeScopedService(getter, 'systemPrompt', 'section'),
+    sectionOrder: (name, agent, resolved) => {
+      const target = resolved ?? readScopedService(getter, agent, 'systemPrompt')
       const read = readFunction(target, 'getSectionOrder')
       if (read === null) return null
       try {
@@ -292,14 +313,19 @@ function makeScopedPrompt(logger: { warn(message: string): void }): ScopedPrompt
   }
 }
 
-/** 从 agent 的 ctx 取一个服务实例；`agent` 形状不符时返回 `null`，由调用方降级。 */
-function readScopedService(agent: unknown, serviceName: string): unknown {
-  const agentCtx = asRecord(agent)?.['ctx']
-  const get = readFunction(agentCtx, 'get')
-  if (get === null) return null
+/**
+ * 按 Agent 取一个服务实例：preset 隔离实现优先，再试 agent 自己的 ctx，最后根 ctx。
+ *
+ * preset 可以把 `skills`/`tools`/`systemPrompt` isolate 进自己的 realm，根 `ctx.get` 读不到；
+ * `agentService` 用 `agentPresets.serviceFor` 找到隔离实现并用 `getTraceable` 绑回 agent.ctx，
+ * 这样 `register`/`restrict`/`section` 的 `scopeOf(this.ctx)` 才落在 agent 层。
+ * `agent` 形状不符时返回 `null`，由调用方降级。
+ */
+function readScopedService(getter: ServiceGetter, agent: unknown, serviceName: AgentServiceName): unknown {
+  const ref = readAgentRef(agent)
+  if (ref === null) return null
   try {
-    // `ctx.get` 必须绑定接收者：cordis 的实现走 `this.registry`，丢 `this` 会抛错。
-    return get.call(agentCtx, serviceName)
+    return agentService(getter, ref, serviceName) ?? null
   } catch {
     return null
   }
@@ -316,6 +342,8 @@ export interface Assembly {
    * 所以**必须**由保存成功的一方显式调用。实现方吞掉异常只 warn，不能把「策略已写入磁盘」回报成保存失败。
    */
   reapplyAfterSave: () => Promise<void>
+  /** 插件装配后重新覆盖所有当前 live Agent，恢复热重载前释放的状态。 */
+  reapplyLiveAgents: () => Promise<void>
 }
 
 /** `assemble` 的可注入依赖；缺省时用真实实现。生产只传 `ctx`。 */
@@ -332,7 +360,7 @@ export interface AssembleDeps {
  */
 export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembly {
   const store = deps.store ?? new Store({ logger: ctx.logger, ...(deps.lock === undefined ? {} : { lock: deps.lock }) })
-  const states = new AgentStates()
+  const states = new AgentStates(ctx[Context.root])
 
   const skills = ctx.get('skills') as SkillsServiceLike | undefined
   const tools = ctx.get('tools') as McpToolFace | undefined
@@ -343,25 +371,35 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
   const safeTools: McpToolFace = tools ?? {}
 
   const configuredServers = readConfiguredServers(ctx)
+  const isHmrReloading = (): boolean => {
+    try {
+      // 可选服务可能在插件装配后才启用，卸载时读取当前事务。
+      const executing = asRecord(ctx.get('hmr'))?.['executing']
+      return readFunction(executing, 'getStore')?.call(executing) === true
+    } catch {
+      return false
+    }
+  }
 
-  // --- Agent 钩子：只在 agent/created 与清单变化时落地 ---
+  // --- Agent 钩子：创建、清单变化与插件装配后的存量恢复都会落地 ---
   const hookCtx: HookContextLike = {
     on: (event, listener) => ctx.on(event, listener as (...args: never[]) => unknown),
     effect: (callback) => ctx.effect(callback),
-    get: (name) => ctx.get(name),
     logger: ctx.logger,
   }
   const hookDeps: HookDeps = {
     store,
     states,
+    getService: ctx,
     skills: safeSkills,
     tools: safeTools,
     configuredServers,
-    // 两个 scoped 面都按 agent 惰性解析：注册期还不知道 agent（见 makeScopedService）。
-    scoped: makeScopedSkills(ctx.logger),
-    scopedTools: makeScopedTools(ctx.logger),
-    prompt: makeScopedPrompt(ctx.logger),
+    // 三个 scoped 面都按 agent 惰性解析：注册期还不知道 agent（见 makeScopedService）。
+    scoped: makeScopedSkills(ctx),
+    scopedTools: makeScopedTools(ctx),
+    prompt: makeScopedPrompt(ctx),
     logger: ctx.logger,
+    isHmrReloading,
   }
   const disposeHooks = installAgentHooks(hookCtx, hookDeps)
 
@@ -432,5 +470,6 @@ export function assemble(ctx: AssemblyContext, deps: AssembleDeps = {}): Assembl
     disposeHooks: disposeHooks.stopAll,
     disposeRoutes: () => disposeRoutes(),
     reapplyAfterSave,
+    reapplyLiveAgents: disposeHooks.reapplyLiveAgents,
   }
 }

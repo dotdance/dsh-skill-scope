@@ -5,11 +5,13 @@ import { EMPTY_WORKSPACE_POLICY } from '../policy/workspace-schema.ts'
 import { validateWorkspaceInput } from '../policy/workspace-schema.ts'
 import type { PolicyStore, SaveOutcome } from '../policy/store.ts'
 import type { AgentStates } from '../agent/state.ts'
-import type { McpRow, McpToolFace } from '../inventory/mcp.ts'
+import { nonBlankString } from '../agent/lookup.ts'
+import type { ConfiguredServer, McpRow, McpToolFace } from '../inventory/mcp.ts'
 import {
   groupKeyOf,
   groupLabelOf,
   readGlobalSkills,
+  sameSkillPlace,
   sourceLabelOf,
   type SkillInventory,
   type SkillRow,
@@ -44,7 +46,7 @@ export interface RouteDeps {
   states: AgentStates
   skills: SkillsServiceLike
   tools: McpToolFace
-  configuredServers: () => Promise<string[]>
+  configuredServers: () => Promise<readonly ConfiguredServer[]>
   logger: { warn(message: string): void }
   /** 会话解析所需的 ctx（sessionQuery / agents / agentPresets）。 */
   ctx: PluginContextLike
@@ -193,7 +195,7 @@ async function readGlobalValue(deps: RouteDeps): Promise<GlobalValue> {
   const skills = await readGlobalSkills(deps.skills, {
     showOfficialSkills: loaded.policy.showOfficialSkills,
   })
-  const mcps = await readMcpRows(deps)
+  const mcps = await readMcpRows(deps, null, { global: loaded.policy, workspace: null })
   return {
     policy: loaded.policy,
     revision: loaded.revision,
@@ -270,7 +272,7 @@ export async function handleWorkspace(body: unknown, deps: RouteDeps): Promise<E
 async function buildWorkspaceView(deps: RouteDeps, view: SessionView): Promise<WorkspaceValue> {
   // 空 cwd 必须当「没有工作区」，不能当路径下传：`workspacePolicyPath('')` 得到相对路径，
   // 会读写进程当前目录的 `.dsh-scope.json`。与执行层 `cwdOf` 同一判据。
-  const cwd = view.cwd.trim() === '' ? null : view.cwd
+  const cwd = nonBlankString(view.cwd)
   const loaded =
     cwd === null
       ? { policy: EMPTY_WORKSPACE_POLICY, revision: null, exists: false, path: '' }
@@ -281,7 +283,7 @@ async function buildWorkspaceView(deps: RouteDeps, view: SessionView): Promise<W
   // 读取也重试：一次残缺就渲染会出现「面板凭空少行、保存仍按它剔键」的不对称；
   // 两次都读不清时照样按残缺清单渲染（比空白页有用），代价写进日志。
   const readInventory = (): Promise<SkillInventory & { fromGlobal: ReadonlySet<string> }> =>
-    readWorkspaceSkills(deps, view, cwd, global.policy.showOfficialSkills)
+    readWorkspaceSkills(deps, view, global.policy.showOfficialSkills)
   const skills =
     (await readCompleteInventory(deps, readInventory, '本次面板按残缺清单渲染，可能缺少条目')) ??
     (await readInventory())
@@ -297,7 +299,7 @@ async function buildWorkspaceView(deps: RouteDeps, view: SessionView): Promise<W
     live: view.live,
     inventory: {
       skills: withGroups(skills.rows, (row) => upstreamModelInvocableOf(row, skills.fromGlobal, masked)),
-      mcps: await readMcpRows(deps),
+      mcps: await readMcpRows(deps, view.agent, { global: global.policy, workspace: loaded.policy }),
     },
   }
 }
@@ -315,18 +317,23 @@ export async function handleWorkspaceSave(body: unknown, deps: RouteDeps): Promi
     const payload = asRecord(body)
     const resolved = await resolveWorkspaceSession(deps, payload)
     if (!resolved.ok) return { ok: false, error: resolved.error }
-    if (resolved.view.cwd.trim() === '') {
+    const cwd = nonBlankString(resolved.view.cwd)
+    if (cwd === null) {
       // 没有工作目录就没有可写的策略文件：空串会被当成相对路径写进进程当前目录。
       return { ok: false, error: { code: 'bad-request', message: '该会话没有工作目录，无法保存工作区策略' } }
     }
+    // revision 只标识内容，两个空工程的 revision 都是 null。旧 API 调用方可省略目录。
+    const expectedCwd = payload?.['expectedCwd']
+    const stale = { ok: false, error: { code: 'stale-revision', message: '会话工作区已变更，请重新加载面板' } } as const
+    if (expectedCwd !== undefined && expectedCwd !== cwd) return stale
     const validated = validateWorkspaceInput(payload?.['workspace'])
     if (!validated.ok) {
       return { ok: false, error: { code: 'bad-request', message: validated.message } }
     }
     // 同上：上游禁用的名字不落新键（历史键保留在磁盘上，读取侧已忽略）。
     const previousGlobal = await deps.store.loadGlobal()
-    const previousWorkspace = await deps.store.loadWorkspace(resolved.view.cwd)
-    const disabled = await upstreamDisabledSkillNames(deps, resolved.view, resolved.view.cwd, {
+    const previousWorkspace = await deps.store.loadWorkspace(cwd)
+    const disabled = await upstreamDisabledSkillNames(deps, resolved.view, {
       global: previousGlobal.policy,
       workspace: previousWorkspace.policy,
     })
@@ -338,6 +345,10 @@ export async function handleWorkspaceSave(body: unknown, deps: RouteDeps): Promi
     if (display !== undefined && typeof display !== 'boolean') {
       return { ok: false, error: { code: 'bad-request', message: 'showOfficialSkills 必须是 true 或 false' } }
     }
+    // 清单读取可能跨过切目录或 Agent 交接。首次写盘前再次确认，之后两次写入都绑定原目录。
+    const current = await resolveSession(deps.ctx, resolved.sessionId)
+    if (!current || current.cwd !== cwd || current.agent !== resolved.view.agent
+      || !sameSkillPlace(current.lookup ?? {}, resolved.view.lookup ?? {})) return stale
     if (display !== undefined) {
       // 复用上面那次 `loadGlobal`（此前没有再写过全局文件）；值没变就不写，避免白改 revision。
       if (previousGlobal.policy.showOfficialSkills !== display) {
@@ -345,7 +356,7 @@ export async function handleWorkspaceSave(body: unknown, deps: RouteDeps): Promi
         if (!written.ok) return saveFailure(written)
       }
     }
-    const saved = await deps.store.saveWorkspace(resolved.view.cwd, workspacePolicy, readRevision(payload))
+    const saved = await deps.store.saveWorkspace(cwd, workspacePolicy, readRevision(payload))
     if (!saved.ok) return saveFailure(saved)
     // 策略文件不触发 `skills/change` / `tools/change`，这条显式调用是「同会话内立即生效」
     // 的唯一来源；放在回读之前无副作用（回读读磁盘），但让「写入 → 落地 → 回读」同处一条 try。

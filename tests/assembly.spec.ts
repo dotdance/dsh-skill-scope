@@ -2,7 +2,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import { assemble, readConfiguredServers, watchManagerServers, type AssemblyContext } from '../src/assembly.ts'
 import { apply, inject, name } from '../src/index.ts'
-import { makeFakeCtx } from './support/fake-ctx.ts'
+import { EMPTY_POLICY } from '../src/policy/schema.ts'
+import type { PolicyStore } from '../src/policy/store.ts'
+import { emit, makeFakeCtx } from './support/fake-ctx.ts'
 
 /** 装配层单测：断言 `apply()` 真的接线了路由、事件与 mcpManager 订阅——没接线时面板看到的是宿主 404。 */
 
@@ -11,8 +13,7 @@ function hostServices(extra: Record<string, unknown> = {}): Record<string, unkno
   return {
     skills: { snapshot: async () => ({ skills: [], complete: true }) },
     tools: {
-      schemas: () => [],
-      view: () => ({ restrictableNames: new Set<string>() }),
+      names: () => ({ restrictable: new Set<string>() }),
       restrict: () => () => {},
     },
     agents: { get: () => undefined },
@@ -45,6 +46,81 @@ function perRouteConnection(registered: string[], handled: string[]): Record<str
     },
   }
 }
+
+it('uses the resolved tools service and preserves the last restriction when writes become unavailable', async () => {
+  const names = new Set(['mcp__demo__a'])
+  let released = 0
+  const tools: { names(): unknown; restrict?: () => () => void } = {
+    names: () => ({ restrictable: names }),
+    restrict: () => () => { released++ },
+  }
+  const ctx = makeFakeCtx(hostServices({
+    agentPresets: { serviceFor: (_: unknown, name: string) => name === 'tools' ? {} : undefined },
+    systemPrompt: { section: () => () => {} },
+  }))
+  const store = { loadGlobal: async () => ({ policy: { ...EMPTY_POLICY, mcps: ['demo'] } }) }
+  const assembly = assemble(ctx as unknown as AssemblyContext, { store: store as unknown as PolicyStore })
+  const agent = { id: 'a', session: { id: 'a' }, ctx: { get: (name: string) => name === 'tools' ? tools : undefined } }
+  await Promise.all(emit(ctx, 'agent/created', { agent }))
+  expect(assembly.states.inspect('a')?.deniedTools).toEqual([...names])
+  const restrict = tools.restrict!
+  delete tools.restrict
+  names.add('mcp__demo__b')
+  await Promise.all(emit(ctx, 'tools/change'))
+  expect(released).toBe(0)
+  expect(assembly.states.inspect('a')?.deniedTools).toEqual(['mcp__demo__a'])
+  tools.restrict = restrict
+  await Promise.all(emit(ctx, 'tools/change'))
+  expect(released).toBe(1)
+  expect(assembly.states.inspect('a')?.deniedTools).toEqual([...names])
+  assembly.disposeHooks()
+})
+
+it('moves prompt suppression to replacement preset layers before releasing the old section', async () => {
+  const events: string[] = []
+  const prompt = (id: string) => ({
+    layers: {},
+    section() {
+      events.push(id)
+      return () => events.push('-' + id)
+    },
+  })
+  let current = prompt('a')
+  const ctx = makeFakeCtx(hostServices({
+    tools: { names: () => ({ restrictable: new Set(['mcp__demo__a']) }), restrict: () => () => {} },
+    agentPresets: { serviceFor: (_: unknown, name: string) => name === 'systemPrompt' ? current : undefined },
+  }))
+  const store = { loadGlobal: async () => ({ policy: { ...EMPTY_POLICY, mcps: ['demo'] } }) }
+  const assembly = assemble(ctx as unknown as AssemblyContext, { store: store as unknown as PolicyStore })
+  const agent = { id: 'a', session: { id: 'a' }, ctx: { get: () => undefined } }
+  await Promise.all(emit(ctx, 'agent/created', { agent }))
+  current = prompt('b')
+  await assembly.reapplyAfterSave()
+  await assembly.reapplyAfterSave()
+  expect(events).toEqual(['a', 'b', '-a'])
+  assembly.disposeHooks()
+  expect(events.at(-1)).toBe('-b')
+})
+
+it('checks the active HMR transaction even when the service is provided after assembly', async () => {
+  let released = 0
+  const ctx = makeFakeCtx(hostServices({
+    tools: { names: () => ({ restrictable: new Set(['mcp__demo__a']) }), restrict: () => () => { released++ } },
+    systemPrompt: { section: () => () => {} },
+  }))
+  const store = { loadGlobal: async () => ({ policy: { ...EMPTY_POLICY, mcps: ['demo'] } }) }
+  const assembly = assemble(ctx as unknown as AssemblyContext, { store: store as unknown as PolicyStore })
+  const agent = { id: 'late', session: { id: 'late' }, ctx: { get: () => undefined } }
+  await Promise.all(emit(ctx, 'agent/created', { agent }))
+  ctx.provide('hmr', { executing: { getStore: () => true } })
+  assembly.disposeHooks()
+  expect(released).toBe(0)
+  const next = makeFakeCtx(hostServices())
+  const replacement = assemble(next as unknown as AssemblyContext, { store: store as unknown as PolicyStore })
+  await Promise.all(emit(next, 'agent/disposed', { agent }))
+  expect(released).toBe(1)
+  replacement.disposeHooks()
+})
 
 describe('assemble：路由接线', () => {
   it('registers exactly the four API routes, all with the /api prefix', () => {
@@ -169,13 +245,19 @@ describe('assemble：路由接线', () => {
 })
 
 describe('assemble：事件接线', () => {
-  it('subscribes the four events the execution layer depends on', () => {
+  it('subscribes the five events the execution layer depends on', () => {
     const ctx = makeFakeCtx(hostServices())
     assemble(ctx as unknown as AssemblyContext)
 
-    // `agent/created` 是串行派发，收窄必须挂在最早的订阅点；后两个事件名带斜杠，
-    // 必须与宿主 emit 逐字一致，写成点号会静默收不到。
-    expect([...ctx.listeners.keys()].sort()).toEqual(['agent/created', 'agent/disposed', 'skills/change', 'tools/change'])
+    // `agent/created` 是串行派发，收窄必须挂在最早的订阅点；skills/tools 事件名带斜杠，
+    // 必须与宿主 emit 逐字一致，写成点号会静默收不到；`session/event` 用来接住工作目录变化。
+    expect([...ctx.listeners.keys()].sort()).toEqual([
+      'agent/created',
+      'agent/disposed',
+      'session/event',
+      'skills/change',
+      'tools/change',
+    ])
   })
 
   it('releases every listener through disposeHooks', () => {
@@ -185,7 +267,7 @@ describe('assemble：事件接线', () => {
 
     expect(() => assembly.disposeHooks()).not.toThrow()
 
-    // 断言每条事件都退光而非 `listeners.size === 0`：替身退订后仍留着空数组键，`size` 恒为 4。
+    // 断言每条事件都退光而非 `listeners.size === 0`：替身退订后仍留着空数组键。
     expect([...ctx.listeners.values()].every((entries) => entries.length === 0)).toBe(true)
   })
 
@@ -222,7 +304,11 @@ describe('readConfiguredServers', () => {
     )
 
     const rows = await readConfiguredServers(ctx as unknown as AssemblyContext)()
-    expect([...rows].sort()).toEqual(['context7', 'gbrain'])
+    // loader 行没写 `toolLoading` ⇒ 宿主按缺省 `eager` 处理。
+    expect([...rows].sort((a, b) => a.name.localeCompare(b.name))).toEqual([
+      { name: 'context7', toolLoading: 'eager' },
+      { name: 'gbrain', toolLoading: 'eager' },
+    ])
   })
 
   it('returns an empty list when the loader is absent', async () => {
@@ -245,13 +331,63 @@ describe('readConfiguredServers', () => {
             { name: 'from-settings', configured: true, status: { state: 'connected' } },
             { name: 'gone', configured: false, status: { state: 'failed', reason: 'cleanup' } },
           ],
+          config: {
+            servers: {
+              get: () => ({
+                gbrain: { toolLoading: 'on-demand' },
+                'from-settings': { toolLoading: 'on-demand' },
+              }),
+            },
+          },
         },
       }),
     )
 
     const rows = await readConfiguredServers(ctx as unknown as AssemblyContext)()
-    // 去重：`gbrain` 同时来自 loader 行与 manager，只出现一次。
-    expect(rows).toEqual(['gbrain', 'from-settings'])
+    // 去重：`gbrain` 同时来自 loader 行与 manager，只出现一次，toolLoading 由 loader 行补；
+    // `from-settings` 只在 manager 里，从 manager 配置条目读 toolLoading。
+    expect(rows).toEqual([
+      { name: 'gbrain', toolLoading: 'eager' },
+      { name: 'from-settings', toolLoading: 'on-demand' },
+    ])
+  })
+
+  it('reads toolLoading from the manager config entries for Settings-managed servers', async () => {
+    const ctx = makeFakeCtx(
+      hostServices({
+        mcpManager: {
+          list: () => [{ name: 'settings-only', configured: true, status: { state: 'connected' } }],
+          config: {
+            servers: {
+              get: () => ({ 'settings-only': { toolLoading: 'on-demand' } }),
+            },
+          },
+        },
+      }),
+    )
+
+    await expect(readConfiguredServers(ctx as unknown as AssemblyContext)()).resolves.toEqual([
+      { name: 'settings-only', toolLoading: 'on-demand' },
+    ])
+  })
+
+  it('ignores a mcpManager config that is unreadable or carries an unknown toolLoading', async () => {
+    const ctx = makeFakeCtx(
+      hostServices({
+        mcpManager: {
+          list: () => [{ name: 'settings-only', configured: true, status: { state: 'connected' } }],
+          config: {
+            servers: {
+              get: () => ({ 'settings-only': { toolLoading: 'sometimes' } }),
+            },
+          },
+        },
+      }),
+    )
+
+    await expect(readConfiguredServers(ctx as unknown as AssemblyContext)()).resolves.toEqual([
+      { name: 'settings-only', toolLoading: null },
+    ])
   })
 
   it('ignores a mcpManager whose list() throws', async () => {
@@ -268,7 +404,9 @@ describe('readConfiguredServers', () => {
       }),
     )
 
-    await expect(readConfiguredServers(ctx as unknown as AssemblyContext)()).resolves.toEqual(['gbrain'])
+    await expect(readConfiguredServers(ctx as unknown as AssemblyContext)()).resolves.toEqual([
+      { name: 'gbrain', toolLoading: 'eager' },
+    ])
   })
 
   it('returns an empty list when the loader throws, instead of failing the route', async () => {
@@ -294,12 +432,12 @@ describe('plugin entry：apply 接线', () => {
     expect(inject).toEqual(['skills', 'tools', 'agents'])
   })
 
-  it('registers routes and hooks from apply(), not just a log line', () => {
+  it('registers routes and hooks from apply(), not just a log line', async () => {
     // 回归守卫：把 apply() 退回「只打日志的骨架」会让这条立刻失败。
     const registered: string[] = []
     const ctx = makeFakeCtx(hostServices({ connection: recordingConnection(registered) }))
 
-    apply(ctx as unknown as Context)
+    await apply(ctx as unknown as Context)
 
     expect(registered.length).toBe(4)
     expect(ctx.listeners.has('agent/created')).toBe(true)
@@ -308,10 +446,10 @@ describe('plugin entry：apply 接线', () => {
     expect(ctx.effects.length).toBe(4)
   })
 
-  it('applies without any optional service present', () => {
+  it('applies without any optional service present', async () => {
     const ctx = makeFakeCtx()
 
-    expect(() => apply(ctx as unknown as Context)).not.toThrow()
+    await expect(apply(ctx as unknown as Context)).resolves.toBeUndefined()
     // 硬依赖缺失是宿主 inject 的责任；这里只验证可选缺失不炸。
     expect(ctx.listeners.has('agent/created')).toBe(true)
   })
@@ -583,5 +721,60 @@ describe('watchManagerServers：配置变化驱动', () => {
 
     dispose()
     second.end()
+  })
+})
+
+describe('assemble：按 agent 解析隔离服务', () => {
+  it('writes the skill shadow through the skills service on the agent ctx', async () => {
+    const shadowed = new Set<string>()
+    const registered: unknown[] = []
+    const isolatedSkills = {
+      snapshot: async (options: { scope?: unknown }) => ({
+        skills:
+          options.scope === hostAgent
+            ? [{ name: 'demo', description: 'd', source: 'bundled', invocation: { modelInvocable: !shadowed.has('demo') } }]
+            : [],
+        complete: true,
+      }),
+      get: async () => ({
+        name: 'demo',
+        description: 'd',
+        content: 'body',
+        invocation: { modelInvocable: true, userInvocable: true },
+      }),
+      register: (definition: unknown) => {
+        registered.push(definition)
+        shadowed.add('demo')
+        return () => {
+          shadowed.delete('demo')
+        }
+      },
+    }
+    const hostAgent = {
+      id: 'a1',
+      ctx: { get: (name: string) => (name === 'skills' ? isolatedSkills : undefined) },
+      session: { id: 'a1', header: { cwd: '/proj' } },
+    }
+    const rootSkills = { snapshot: async () => ({ skills: [], complete: true }) }
+    const ctx = makeFakeCtx(hostServices({ skills: rootSkills }))
+    const store = {
+      loadGlobal: async () => ({ policy: EMPTY_POLICY, revision: 'g', exists: true }),
+      loadWorkspace: async () => ({
+        policy: { skills: { demo: false }, mcps: {} },
+        revision: 'w',
+        exists: true,
+        path: '/proj/.dsh-scope.json',
+      }),
+      saveGlobal: async () => ({ ok: true, revision: 'g' }),
+      saveWorkspace: async () => ({ ok: true, revision: 'w' }),
+    }
+    const assembly = assemble(ctx as unknown as AssemblyContext, {
+      store: store as unknown as PolicyStore,
+    })
+    await Promise.all(emit(ctx, 'agent/created', { agent: hostAgent, source: 'session' }))
+
+    expect(registered.length).toBeGreaterThan(0)
+    expect(shadowed.has('demo')).toBe(true)
+    assembly.disposeHooks()
   })
 })

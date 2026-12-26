@@ -88,6 +88,7 @@ export function toMcpRows(
       enabled: isOpen(server.serverName),
       ...(isOverridden(server.serverName) ? { overridden: true } : {}),
       ...(readonly ? { readonly: true } : {}),
+      ...(server.toolLoading === 'on-demand' ? { notice: t('mcps.onDemandNotice') } : {}),
     }
   })
 }

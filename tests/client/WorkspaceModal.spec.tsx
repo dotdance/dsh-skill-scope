@@ -343,6 +343,7 @@ describe('WorkspaceModal', () => {
     // 保存请求体里的 revision 是读取那一刻的 'r1'，不是响应回吐的 'r2'。
     const saveBody = JSON.parse(String((saves[0]?.[1] as RequestInit | undefined)?.body ?? '{}')) as Record<string, unknown>
     expect(saveBody['revision']).toBe('r1')
+    expect(saveBody['expectedCwd']).toBe(workspaceValue.cwd)
     // 工程名仍来自读取时的 cwd（demo），不是响应回吐的 elsewhere。
     expect(await screen.findByText('本工程能力 · 只影响 demo')).toBeTruthy()
   })

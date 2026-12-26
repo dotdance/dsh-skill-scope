@@ -7,6 +7,9 @@
 /** 词条取值器。缺省实现见 `CapabilityPanel.tsx` 的 `createDefaultTranslate`。 */
 export type Translate = (key: string, params?: Record<string, string>) => string
 
+/** 工具加载方式（服务端 `inventory/mcp.ts` 同名字段的客户端副本；跨端不 import 服务端模块）。 */
+export type ToolLoading = 'eager' | 'on-demand' | null
+
 /** 会话订阅钩子（槽位标准 props 的 `useSession`）：注册方与消费方共用，否则两侧无法互相校验。 */
 export type UseSessionLike = (selector: (state: { blank: boolean }) => boolean) => boolean
 
@@ -36,6 +39,8 @@ export interface McpRowValue {
   source: 'global' | 'scope'
   restrictable: boolean
   loaded: boolean
+  /** 工具加载方式；`'on-demand'` 时已加载工具无法通过关闭开关撤销，面板给出提示。 */
+  toolLoading: ToolLoading
 }
 
 /** 一个视图里带的完整清单。 */

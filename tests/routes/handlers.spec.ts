@@ -142,8 +142,10 @@ function makeDeps(options: {
       },
     },
     tools: {
-      schemas: () => tools,
-      view: () => ({ restrictableNames: new Set(tools.map((tool) => tool.name)) }),
+      names: () => ({
+        restrictable: new Set(tools.map((tool) => tool.name)),
+        known: new Set(tools.map((tool) => tool.name)),
+      }),
     },
     configuredServers: async () => [],
     logger: { warn: (message) => warnings.push(message) },
@@ -394,6 +396,53 @@ describe('handleWorkspace', () => {
     if (out.ok) expect(out.value.inventory.skills.map((row) => row.name)).toEqual(['agent-only'])
   })
 
+  it('reads the agent-scoped skills from the isolated service in agent.ctx, not the plugin root', async () => {
+    const cwd = await makeRealCwd()
+    const base = makeAgent('s1', cwd)
+    const agent: AgentLike = {
+      ...base,
+      ctx: {
+        get: (name: string) =>
+          name === 'skills'
+            ? {
+                snapshot: async (lookup: { scope?: unknown } = {}) => ({
+                  skills:
+                    lookup.scope === agent
+                      ? [{ name: 'isolated-only', description: '', source: 'runtime' }]
+                      : [{ name: 'isolated-global', description: '', source: 'filesystem' }],
+                  complete: true,
+                }),
+              }
+            : undefined,
+      },
+    }
+    const { deps, states } = makeDeps({ agent, skills: [{ name: 'root-global' }] })
+    states.ensure(agent)
+    try {
+      const out = await handleWorkspace({ sessionId: 's1' }, deps)
+      expect(out.ok).toBe(true)
+      if (!out.ok) return
+      const names = out.value.inventory.skills.map((row) => row.name)
+      expect(names).toContain('isolated-only')
+      expect(names).toContain('isolated-global')
+      expect(names).not.toContain('root-global')
+    } finally {
+      await rm(cwd, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps only our still-restrictable hidden tools switchable in the workspace', async () => {
+    const agent = makeAgent('s1', '/proj')
+    const { deps, states } = makeDeps({ agent, tools: ['mcp__foo__bar__search', 'mcp__other__unrelated'] })
+    deps.tools.visible = () => new Map()
+    const state = states.ensure(agent)
+    state.mcpHidden = ['foo__bar']
+    state.mcpDeny = new Map([['mcp__foo__bar__search', 'foo__bar'], ['mcp__gone__stale', 'gone']])
+    expect(await handleWorkspace({ sessionId: 's1' }, deps)).toMatchObject({
+      ok: true, value: { inventory: { mcps: [{ serverName: 'foo__bar', loaded: true, restrictable: true }] } },
+    })
+  })
+
   it('sends the real source label for each skill, not the opaque `source` bucket', async () => {
     /*
      * 服务端在 `withGroups` 里算好 `sourceLabel`：插件 skill → 插件名，磁盘 skill → 注册根绝对路径，
@@ -434,6 +483,40 @@ describe('handleWorkspaceSave', () => {
   })
   afterEach(async () => {
     await rm(cwd, { recursive: true, force: true })
+  })
+
+  it('rejects a stale panel before writing either policy even when both directories have null revisions', async () => {
+    const { deps, files } = makeDeps({ agent: makeAgent('s1', cwd) })
+    const before = new Map(files)
+    const out = await handleWorkspaceSave({
+      sessionId: 's1', expectedCwd: '/previous', workspace: {}, revision: null, showOfficialSkills: true,
+    }, deps)
+    expect(out).toMatchObject({ ok: false, error: { code: 'stale-revision' } })
+    expect(files).toEqual(before)
+  })
+
+  it('pins inventory and rejects a directory change during discovery before writing either file', async () => {
+    let current = cwd
+    const seen: unknown[] = []
+    const agent = makeAgent('s1', cwd)
+    const { deps, files } = makeDeps({ agent: {
+      ...agent,
+      ctx: { get: name => name === 'workingDirectory' ? { get: () => current } : undefined },
+    } })
+    const before = new Map(files)
+    const out = await handleWorkspaceSave({
+      sessionId: 's1', expectedCwd: cwd, workspace: { skills: { demo: false } }, revision: null, showOfficialSkills: true,
+    }, {
+      ...deps,
+      skills: { snapshot: async (lookup = {}) => {
+        current = '/different'
+        if ('cwd' in lookup) seen.push(lookup.cwd)
+        return { skills: [], complete: true }
+      } },
+    })
+    expect(seen).toEqual([cwd])
+    expect(out).toMatchObject({ ok: false, error: { code: 'stale-revision' } })
+    expect(files).toEqual(before)
   })
 
   it('writes the workspace file', async () => {
@@ -1378,6 +1461,20 @@ describe('upstreamModelInvocable（上游禁用模型调用）', () => {
       deps,
     )
     expect(save).toMatchObject({ ok: false, error: { code: 'bad-request' } })
+  })
+
+  it('rejects a stale observed directory when the live agent has no workspace', async () => {
+    const agent = makeAgent('s1', '')
+    const { deps, files } = makeDeps({ agent })
+    const ctx = makeFakeCtx({
+      agents: { get: () => agent },
+      sessionQuery: { observeSession: () => ({ header: { cwd: '/old' } }) },
+    })
+    const live = { ...deps, ctx }
+    expect(await handleWorkspace({ sessionId: 's1' }, live)).toMatchObject({ ok: true, value: { cwd: '' } })
+    expect(await handleWorkspaceSave({ sessionId: 's1', workspace: {} }, live))
+      .toMatchObject({ ok: false, error: { code: 'bad-request' } })
+    expect(files.size).toBe(0)
   })
 
   it('refuses to save a workspace policy for a session without a working directory', async () => {

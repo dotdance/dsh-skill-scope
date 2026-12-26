@@ -11,6 +11,7 @@ import { releaseOnce } from './dispose.ts'
  * 同一个东西」变成两份事实。
  */
 export interface Seal {
+  owner?: object
   key: string
   /**
    * 本轮真正装上的东西的宿主 disposer；`null` 表示这一轮**没有要装的东西**
@@ -29,7 +30,7 @@ export interface Seal {
  * 判据因通道而异（MCP 看 `deny` 长度、prompt 看 server 数量），所以留在各通道里；
  * 「没有要装的东西时仍交回带 key 的句柄」这一步由 {@link swap} 统一处理。
  *
- * 装到一半需要自回滚的通道（prompt 每个 server 两个段落）在这里自己撤干净再抛错。
+ * 装到一半需要自回滚的通道（prompt 一次覆盖多个 server）在这里自己撤干净再抛错。
  */
 export type InstallSeal = () => (() => void) | null
 
@@ -50,14 +51,24 @@ export function swap(input: {
   previous: Seal | null
   /** 本轮的安装指纹。 */
   key: string
+  owner?: object
+  canCommit?: () => boolean
   install: InstallSeal
   /** 旧句柄释放失败的上报口。省略时静默吞掉。 */
   onReleaseError?: (error: unknown) => void
 }): Seal {
-  if (input.previous !== null && input.previous.key === input.key) return input.previous
+  if (input.previous !== null && input.previous.key === input.key && input.previous.owner === input.owner) return input.previous
   const release = input.install()
+  const next = { key: input.key, release, ...(input.owner && { owner: input.owner }) }
+  // install 可同步触发宿主切回旧表。旧表仍有效时只撤回这次安装。
+  try {
+    if (input.canCommit?.() === false) throw new Error('注册表已切换，取消本次交接')
+  } catch (error) {
+    releasePrevious({ previous: next, onReleaseError: input.onReleaseError })
+    throw error
+  }
   releasePrevious(input)
-  return { key: input.key, release }
+  return next
 }
 
 /**

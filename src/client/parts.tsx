@@ -37,6 +37,8 @@ export interface CapabilityRow {
   lockedLabel?: string
   /** `locked` 的完整说明（已翻译，进 `title` 与展开区）。 */
   lockedHint?: string
+  /** 需要用户知道、但不改变开关可点性的补充说明（已翻译，展开区渲染）。如 on-demand MCP 的撤销边界。 */
+  notice?: string
   /** 来源分组的稳定 key（注册根路径或 runtime skill 的哨兵值）；`undefined` 表示不参与分组。
    * 只有全部可见行都有 `group` 时才启用分组，因此 MCP 段在两个面板里都自动保持扁平。 */
   group?: string
@@ -263,6 +265,12 @@ function CapabilityCard(props: {
               <span className={styles.detailValue}>{row.lockedHint}</span>
             </div>
           ) : null}
+          {row.notice === undefined ? null : (
+            <div className={styles.detailRow}>
+              <span className={styles.detailKey}>{copy.detailNotice}</span>
+              <span className={styles.detailValue}>{row.notice}</span>
+            </div>
+          )}
           {/*
             工具名单只在有内容时渲染。用 `<ul>`/`<li>` 而非一串 `<span>`：屏幕阅读器应报出
             「N 项」，用户也能按列表逐条跳转。

@@ -71,6 +71,7 @@ export function WorkspaceModal(props: WorkspaceModalProps): ReactNode {
     async (current: WorkspaceValue, next: WorkspaceValue): Promise<WorkspaceValue> => {
       const body: Record<string, unknown> = {
         sessionId,
+        expectedCwd: current.cwd,
         workspace: next.workspace,
         revision: current.revision,
       }

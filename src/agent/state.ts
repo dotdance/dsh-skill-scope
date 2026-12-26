@@ -1,5 +1,9 @@
+import type { SkillLookup, SkillsServiceLike } from '../inventory/skills.ts'
 import type { EffectivePolicy } from '../policy/evaluate.ts'
 import type { Seal } from './seal.ts'
+import { scopeOf, type LookupPlace } from './lookup.ts'
+import { ShadowProviders } from './shadow-provider.ts'
+import { handoffsFor } from './handoff.ts'
 
 /**
  * 执行层看到的 Agent 最小面（设计 5.1）。
@@ -43,6 +47,12 @@ export interface AgentState {
    * （见 `src/agent/skills.ts`）。
    */
   skillShadows: Map<string, () => void>
+  shadowProviders: ShadowProviders
+  skillLayers?: object
+  /** 注册表切换后，待新层成功接管再释放的旧句柄。 */
+  priorShadows?: Map<object, { applied: Map<string, () => void>; providers: ShadowProviders }>
+  /** 稳态重试写入后，由下一份完整清单复验。 */
+  verifyOnRead?: boolean
   /**
    * 上一轮 MCP 限制的句柄（`key` 为 `hidden|deny=…`）；`null` 表示尚未装配或已释放。
    *
@@ -50,41 +60,37 @@ export interface AgentState {
    * 「这一轮装了什么」与「怎么撤掉它」同生共死，分成两个字段时这个不变量只能靠注释维持。
    */
   mcpSeal: Seal | null
-  /**
-   * 宿主是否**校验 `deny` 里的名字**（0.2.2 线为真）。
-   *
-   * `0.2.3-alpha.3` 只校验 `allow`（`dsh-tools/lib/index.js:580`），`deny` 里的未知名字
-   * 是惰性的；更早的一代（`0.2.2` 线）连 `deny` 一起校验，未知名字直接抛
-   * `tools.restrict() names unknown global tool(s)`（项目依赖里装的就是这个版本：
-   * `dsh-tools/lib/index.js:464-466` 的 `[...allow ?? [], ...deny ?? []].filter(...)`）。
-   *
-   * 这条分支落在**声明范围之外**：`package.json` 的 `engines.dsh` 是
-   * `>=0.2.3-alpha.1 <0.6.0-0`，而 `engines.dsh` 一旦声明就单独决定、`peerDependencies`
-   * 的 dsh 项被忽略（见 `docs/design.md` §12 与 `docs/dsh-runtime-facts.md`），所以 `0.2.2` 线不在支持范围内。
-   * 保留它的理由是防御：用户若自行放宽区间，整轮 `restrict` 会一直抛错，结果是「新禁的
-   * server 根本没被挡住」——比丢掉陈旧名字糟得多。
-   *
-   * 该标志**一次性置位、不回收**（随 `AgentState` 生命周期）：本插件只写 `deny`、从不写
-   * `allow`，所以 `restrict` 因未知名抛错只可能来自 `deny` 校验；误判的代价是该会话此后
-   * 每轮多一次求交（更保守），不会多关或少关策略以外的名字。
-   */
-  denyStrict: boolean
   /** 上一轮 prompt 段落撤销的句柄（`key` 为隐藏 server 名列表）；`null` 表示尚未装配或已释放。 */
   promptSeal: Seal | null
   /**
-   * 上一轮真正下发的 `deny` 工具名。
+   * 上一轮下发的 `deny` 工具名 → 限制它的 server。
    *
    * 与当轮展开结果取并集后才下发：可收窄集读短了不能自动缩小 `deny`，
    * 否则「读短 → deny 变少 → 建新层撤旧层 → 那批工具短暂重开」。
    */
-  mcpDeny: Set<string>
+  mcpDeny: Map<string, string>
   /**
-   * 上一轮真正**下发 deny** 的隐藏 server 名（`heldBack` 那轮不更新）。
+   * 上一轮真正**下发 deny** 的隐藏 server 名。
    *
    * 两个用途：① `planRound` 的 roster 在配置名读空时据此保持不缩；② 与说明段落的
    * 撤销集合（`promptSeal.key`）是**两件事**，不要拿它当「已撤说明段落」的记录。
    */
   mcpHidden: string[]
+  /**
+   * 最近一轮 `lookupOf` 解析出的工作目录位置（没有工作目录时 `cwd: null`；远程 host 时记录
+   * host id 与 host.cwd）。
+   *
+   * 用来区分「已经按这个位置求过值」与「真的换了目录」：`workingDirectory.ensure` 在初始化时
+   * 会自己提交 `workspace-root/change`，事件位置与这里相同就不重跑整轮（快照预算）。
+   */
+  lastLookup: LookupPlace | null
+  /** 远端位置不变时，会话策略目录仍可能单独变化。 */
+  lastPolicyCwd: string | null
+  /**
+   * 历轮从 loader 工具反查到的 on-demand server 名。隐藏后 loader 会从可见面与
+   * `getRegistration` 消失，面板无法再反查，只在可收窄面仍有该 loader 时保留。
+   */
+  onDemandServers: Set<string>
 }
 
 /**
@@ -99,12 +105,24 @@ export type Chain = <T>(operation: () => Promise<T>) => Promise<T>
 export interface ApplySchedule {
   applying: boolean
   pending: boolean
+  policyPending?: boolean
+  toolsPending?: boolean
   disposed: boolean
   /**
    * 本轮 drain 的完成信号；`null` 表示没有 drain 在跑。并发调用方必须共享它，否则「已有
    * 过滤在跑」时会拿到已结算的 Promise 直接返回，自己请求的那次过滤还没发生。
    */
   inFlight: Promise<void> | null
+}
+
+/** 同一批并发请求共享扫描次数、一次复验结果与有限重读机会。 */
+export interface ScanBudget {
+  snapshots: number
+  lastComplete?: boolean
+  skillsChanged?: boolean
+  scheduleVerification?: () => void
+  verified?: { layers?: object; lookup: SkillLookup; snapshot: ReturnType<SkillsServiceLike['snapshot']> }
+  retriedUnreadable: boolean
 }
 
 /**
@@ -115,6 +133,8 @@ export interface ApplySchedule {
  * 漏一张的行为是「下轮为已释放的 Agent 重装封条」，只在时序上偶发。
  */
 export interface AgentRecord {
+  /** 创建监听器跨 HMR 等待同一条记录，直到最后一个并发创建请求返回。 */
+  creation?: ScanBudget & { waiters: number; signal?: AbortSignal }
   state: AgentState
   /** 该 Agent 的串行链：保证「创建」与「清单变化」不交叉（见 {@link Chain}）。 */
   chain: Chain
@@ -142,12 +162,12 @@ export interface AgentInspection {
   mcpKey: string | null
   /** 真正下发给 `restrict` 的工具名（升序）。 */
   deniedTools: string[]
+  mcpDeny: ReadonlyMap<string, string>
   /** 上一轮下发 deny 的隐藏 server 名。 */
   hiddenMcps: string[]
+  onDemandServers: string[]
   /** 段落覆盖的安装指纹（隐藏 server 名的规范化字符串）；`null` 表示没有覆盖。 */
   promptKey: string | null
-  /** 宿主是否校验 `deny` 里的名字（见 {@link AgentState.denyStrict}）。 */
-  denyStrict: boolean
 }
 
 /** 把一条记录投影成可读结论。纯函数：不复制可变容器，只复制对外可见的那几项。 */
@@ -157,10 +177,11 @@ export function inspectAgent(state: AgentState): AgentInspection {
     policy: state.policy,
     sealedSkills: [...state.skillShadows.keys()].sort(),
     mcpKey: state.mcpSeal === null ? null : state.mcpSeal.key,
-    deniedTools: [...state.mcpDeny].sort(),
+    mcpDeny: new Map(state.mcpDeny),
+    deniedTools: [...state.mcpDeny.keys()].sort(),
     hiddenMcps: [...state.mcpHidden],
+    onDemandServers: [...state.onDemandServers].sort(),
     promptKey: state.promptSeal === null ? null : state.promptSeal.key,
-    denyStrict: state.denyStrict,
   }
 }
 
@@ -172,27 +193,57 @@ export function inspectAgent(state: AgentState): AgentInspection {
  * 到哪去」各只有一个答案。
  */
 export class AgentStates {
-  private readonly byId = new Map<string, AgentRecord>()
+  // 同 id 的新对象可能早于旧对象的 disposed 事件到达。各自持有句柄直到自身销毁。
+  private readonly byId = new Map<string, Map<unknown, AgentRecord>>()
 
-  /** 幂等：同一个 Agent（同对象或同 id）永远拿到同一条记录。 */
+  private find(id: string, agent?: AgentLike): AgentRecord | undefined {
+    const scopes = this.byId.get(id)
+    if (!scopes) return undefined
+    return agent ? scopes.get(scopeOf(agent)) : [...scopes.values()].at(-1)
+  }
+
+  readonly handoffs: ReturnType<typeof handoffsFor>
+
+  constructor(root: object = globalThis) {
+    this.handoffs = handoffsFor(root)
+  }
+
+  /** 幂等：同一个 Agent 本体永远拿到同一条记录。 */
   record(agent: AgentLike): AgentRecord {
-    const existing = this.byId.get(agent.id)
+    const scopes = this.byId.get(agent.id) ?? new Map<unknown, AgentRecord>()
+    const scope = scopeOf(agent)
+    const existing = scopes.get(scope)
     if (existing !== undefined) return existing
+    this.byId.set(agent.id, scopes)
+    const schedule: ApplySchedule = {
+      applying: false, pending: false, disposed: false, inFlight: null,
+    }
+    const adopted = this.handoffs.take(scope)
+    if (adopted !== undefined) {
+      // 旧 drain 持有自己的 schedule；复用同一记录和串行链，旧轮提交完才可启动新轮。
+      adopted.state.agent = agent
+      adopted.schedule = schedule
+      scopes.set(scope, adopted)
+      return adopted
+    }
     const created: AgentRecord = {
       state: {
         agent,
         policy: null,
         skillShadows: new Map(),
+        shadowProviders: new ShadowProviders(),
         mcpSeal: null,
-        denyStrict: false,
         promptSeal: null,
-        mcpDeny: new Set(),
+        mcpDeny: new Map(),
         mcpHidden: [],
+        lastLookup: null,
+        lastPolicyCwd: null,
+        onDemandServers: new Set(),
       },
       chain: serial(),
-      schedule: { applying: false, pending: false, disposed: false, inFlight: null },
+      schedule,
     }
-    this.byId.set(agent.id, created)
+    scopes.set(scope, created)
     return created
   }
 
@@ -201,32 +252,43 @@ export class AgentStates {
     return this.record(agent).state
   }
 
-  get(agentId: string): AgentState | undefined {
-    return this.byId.get(agentId)?.state
+  get(agentId: string, agent?: AgentLike): AgentState | undefined {
+    return this.find(agentId, agent)?.state
   }
 
   /** 该 Agent 的只读投影；`null` 表示没有这条记录（尚未创建或已摘除）。 */
-  inspect(agentId: string): AgentInspection | null {
-    const record = this.byId.get(agentId)
+  inspect(agentId: string, agent?: AgentLike): AgentInspection | null {
+    const record = this.find(agentId, agent)
     return record === undefined ? null : inspectAgent(record.state)
   }
 
   /** 全部记录（遍历重落地用）。摘除请走 {@link take} / {@link takeAll}。 */
   records(): AgentRecord[] {
-    return [...this.byId.values()]
+    return [...this.byId.values()].flatMap(scopes => [...scopes.values()])
   }
 
   /** 取出并摘除：调用方拿到记录后负责释放句柄，不需要（也不能）再删表。 */
-  take(agentId: string): AgentRecord | undefined {
-    const record = this.byId.get(agentId)
-    if (record === undefined) return undefined
-    this.byId.delete(agentId)
+  take(agentId: string, agent?: AgentLike): AgentRecord | undefined {
+    const scopes = this.byId.get(agentId)
+    const record = this.find(agentId, agent)
+    if (!record || !scopes) return undefined
+    scopes.delete(scopeOf(record.state.agent))
+    if (scopes.size === 0) this.byId.delete(agentId)
     return record
+  }
+
+  /** 销毁载荷可能已无法读取 session 或 id，按宿主对象本体匹配。 */
+  takeDisposed(scope: object): AgentRecord | undefined {
+    for (const [id, scopes] of this.byId) {
+      const record = scopes.get(scope)
+      if (record) return this.take(id, record.state.agent)
+    }
+    return this.handoffs.take(scope)
   }
 
   /** 同上，一次取走全部（插件卸载）。 */
   takeAll(): AgentRecord[] {
-    const all = [...this.byId.values()]
+    const all = this.records()
     this.byId.clear()
     return all
   }

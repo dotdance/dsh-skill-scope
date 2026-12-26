@@ -19,7 +19,53 @@
  * 两份实现会让面板与执行层对同一个工具名给出不同 server。
  */
 
-import { serverNameOf } from './mcp.ts'
+import { MCP_NAME_RE, MCP_SERVER_NAME_MAX } from '../policy/schema.ts'
+
+export const LOADER_TOOL_SUFFIX = '__load_tools'
+
+/**
+ * 从工具名反解 server 名，解析不出时返回 `null`。不能取「第一个 `__` 之前」：工具名自身
+ * 合法包含 `__`（`mcp__codegraph__codegraph_explore` 属于 `codegraph`），server 名也允许
+ * 下划线——给了 `knownServers` 就按 `__` 边界做最长前缀匹配，否则退化为有损的非贪婪启发式。
+ * `dsh-tools` 的 `publicToolName` 可能加哈希截断，但始终保留 `mcp__` 前缀。
+ */
+export function serverNameOf(
+  toolName: string,
+  knownServers?: ReadonlySet<string>,
+  confirmedLoader = false,
+): string | null {
+  if (!toolName.startsWith(MCP_PREFIX)) return null
+  if (knownServers !== undefined) {
+    for (
+      let boundary = toolName.lastIndexOf('__');
+      boundary >= MCP_PREFIX.length;
+      boundary = toolName.lastIndexOf('__', boundary - 1)
+    ) {
+      // 逐字符后退以保留重叠的 `__`；从长到短检查完整的 server 边界。
+      const server = toolName.slice(MCP_PREFIX.length, boundary)
+      if (knownServers.has(server)) return server
+    }
+  }
+  if (confirmedLoader && toolName.endsWith(LOADER_TOOL_SUFFIX)) {
+    const loaderServer = toolName.slice(MCP_PREFIX.length, -LOADER_TOOL_SUFFIX.length)
+    if (MCP_NAME_RE.test(loaderServer)) {
+      return loaderServer
+    }
+    return null
+  }
+  const matched = HEURISTIC_SERVER.exec(toolName)
+  const server = matched?.[1]
+  if (server === undefined || server.length > MCP_SERVER_NAME_MAX) return null
+  return server
+}
+
+export const MCP_PREFIX = 'mcp__'
+/**
+ * 退化用的启发式：非贪婪取最短 server 段。字符集与长度上限经 `MCP_SERVER_NAME_MAX` 从
+ * `MCP_NAME_RE` 派生，server 名的合法形状只留一个定义处。
+ */
+const SERVER_SHAPE = `[A-Za-z0-9_-]{1,${MCP_SERVER_NAME_MAX}}`
+const HEURISTIC_SERVER = new RegExp(`^${MCP_PREFIX}(${SERVER_SHAPE}?)__(.+)$`)
 
 export interface ServerRoster {
   /** 名册里的 server 名（只增不减）。 */
@@ -42,7 +88,7 @@ export interface ServerRoster {
 /**
  * 建一本名册。
  *
- * `toolNames` 必须是**可收窄集**（`names().restrictable` / `view().restrictableNames`）：直接注册
+ * 执行层的 `toolNames` 必须是**可收窄集**（`names().restrictable`）：直接注册
  * 在 Agent 自己层上的工具天生不可收窄。`policyNames` 是本轮策略要求关闭的 server 名，`lastHidden`
  * 是上轮实际挡住的 server 名。
  */
@@ -51,12 +97,23 @@ export function rosterOf(input: {
   lastHidden: readonly string[]
   policyNames: readonly string[]
   toolNames: readonly string[]
+  previousOwners?: ReadonlyMap<string, string>
 }): ServerRoster {
   const byPrefix = input.policyNames.filter((name) =>
     input.toolNames.some((toolName) => toolName.startsWith(`mcp__${name}__`)),
   )
   const names = new Set<string>([...input.configuredServers, ...input.lastHidden, ...byPrefix])
-  const serverOf = (toolName: string): string | null => serverNameOf(toolName, names)
+  // 只有原策略解除后才按最新名册重新分配。面板也要把已屏蔽工具放在原开关下。
+  const hidden = new Set(input.policyNames)
+  // 历史名用于防止短读。策略解除后，只有当下仍有来源的长前缀才能参与重新分配。
+  const owners = new Set([...input.configuredServers, ...input.policyNames])
+  const serverOf = (toolName: string): string | null => {
+    const previous = input.previousOwners?.get(toolName)
+    if (previous !== undefined && hidden.has(previous)) return previous
+    const resolved = serverNameOf(toolName, owners)
+    // 没有当前来源时，面板仍可用上次实际下发的归属，避免退化为启发式短名。
+    return resolved !== null && owners.has(resolved) ? resolved : previous ?? resolved
+  }
 
   return {
     names,

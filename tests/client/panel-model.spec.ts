@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { toSkillRows } from '../../src/client/panel-model.ts'
-import type { SkillRowValue } from '../../src/client/types.ts'
+import { toMcpRows, toSkillRows } from '../../src/client/panel-model.ts'
+import type { McpRowValue, SkillRowValue } from '../../src/client/types.ts'
 
 /**
  * `toSkillRows` 的「上游禁用模型调用」分支（纯函数，不起 DOM）：把 `upstreamModelInvocable`
@@ -104,5 +104,30 @@ describe('toSkillRows — upstreamModelInvocable', () => {
     expect(rows[0]!.group).toBe('/opt/skills')
     expect(rows[0]!.groupLabel).toBe('gbrain')
     expect(rows[0]!.origin).toBe('/opt/skills')
+  })
+})
+
+describe('toMcpRows — on-demand notice', () => {
+  const base: McpRowValue = {
+    serverName: 'lazy',
+    toolCount: 1,
+    toolNames: ['mcp__lazy__load_tools'],
+    source: 'scope',
+    restrictable: true,
+    loaded: true,
+    toolLoading: null,
+  }
+
+  it('shows the notice only for on-demand servers', () => {
+    const rows = toMcpRows(
+      [
+        { ...base, toolLoading: 'on-demand' },
+        { ...base, serverName: 'eager', toolLoading: 'eager' },
+        { ...base, serverName: 'unknown', toolLoading: null },
+      ],
+      () => true,
+      t,
+    )
+    expect(rows.map((row) => row.notice)).toEqual(['mcps.onDemandNotice', undefined, undefined])
   })
 })

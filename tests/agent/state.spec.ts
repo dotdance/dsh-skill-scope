@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { AgentStates, reground, serial, type AgentLike } from '../../src/agent/state.ts'
 import type { EffectivePolicy } from '../../src/policy/evaluate.ts'
 import { EMPTY_POLICY, type LayerPolicy } from '../../src/policy/schema.ts'
@@ -15,6 +15,49 @@ const effectiveOf = (global: LayerPolicy): EffectivePolicy => ({ global, workspa
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
 
 describe('AgentStates', () => {
+  it('isolates MCP inspection by scope and copies tool ownership', () => {
+    const states = new AgentStates()
+    const first = agent('s1')
+    const second = agent('s1')
+    const owners = states.ensure(first).mcpDeny
+    owners.set('tool', 'a')
+    states.ensure(second).mcpDeny.set('tool', 'b')
+    const view = states.inspect('s1', first)
+    owners.clear()
+    expect(view?.mcpDeny.get('tool')).toBe('a')
+    expect(states.inspect('s1', second)?.mcpDeny.get('tool')).toBe('b')
+  })
+
+  it('keeps group membership retryable when provider invalidation throws', () => {
+    const scope = agent('s1')
+    const shadows = new AgentStates().ensure(scope).shadowProviders
+    const invalidate = vi.fn()
+    const dispose = vi.fn()
+    const registry: Parameters<typeof shadows.register>[0] = {
+      registerProvider(create) {
+        create({ invalidate, signal: new AbortController().signal })
+        return dispose
+      },
+      get: vi.fn(),
+      snapshot: vi.fn(),
+    }
+    const register = (name: string) => shadows.register(registry, scope, {
+      name, provider: 'demo', description: name, source: 'runtime',
+      invocation: { userInvocable: true, modelInvocable: true },
+    })
+    const removeA = register('a')
+    const removeB = register('b')
+    const fail = () => { throw new Error('invalidate failed') }
+    invalidate.mockImplementationOnce(fail)
+    expect(removeA).toThrow('invalidate failed')
+    removeA()
+    expect(invalidate).toHaveBeenCalledTimes(3)
+    invalidate.mockImplementationOnce(fail)
+    expect(() => register('c')).toThrow('invalidate failed')
+    removeB()
+    expect(dispose).toHaveBeenCalledTimes(1)
+  })
+
   it('re-grounds to the newest policy on every call', () => {
     const states = new AgentStates()
     const state = states.ensure(agent('s1'))
@@ -32,9 +75,10 @@ describe('AgentStates', () => {
    * 「释放时删哪几张」要在每个出口各写一遍，漏一张的行为是「下轮为已释放的 Agent 重装封条」。 */
   it('hands out one record per agent, with the chain and schedule attached', () => {
     const states = new AgentStates()
-    const first = states.record(agent('s1'))
-    expect(states.record(agent('s1'))).toBe(first)
-    expect(states.ensure(agent('s1'))).toBe(first.state)
+    const instance = agent('s1')
+    const first = states.record(instance)
+    expect(states.record(instance)).toBe(first)
+    expect(states.ensure(instance)).toBe(first.state)
     expect(first.schedule).toEqual({ applying: false, pending: false, disposed: false, inFlight: null })
     expect(first.chain).toBeTypeOf('function')
     expect(states.records()).toEqual([first])
@@ -107,7 +151,7 @@ describe('AgentStates.inspect', () => {
     const states = new AgentStates()
     const record = states.record(agent('s1'))
     record.state.skillShadows.set('demo', () => {})
-    record.state.mcpDeny.add('mcp__gbrain__search')
+    record.state.mcpDeny.set('mcp__gbrain__search', 'gbrain')
     record.state.mcpHidden = ['gbrain']
     const seen = states.inspect('s1')
     seen?.sealedSkills.push('ghost')

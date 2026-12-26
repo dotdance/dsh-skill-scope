@@ -6,10 +6,10 @@
 [![npm package](https://img.shields.io/npm/v/%40dotdance%2Fdsh-skill-scope.svg?label=npm%20package)](https://www.npmjs.com/package/@dotdance/dsh-skill-scope)
 [![npm 下载量](https://img.shields.io/npm/dt/%40dotdance%2Fdsh-skill-scope.svg?label=npm%20%E4%B8%8B%E8%BD%BD%E9%87%8F)](https://www.npmjs.com/package/@dotdance/dsh-skill-scope)
 [![DSH Web Plugin](https://img.shields.io/badge/DSH%20Web-Plugin-0f766e.svg)](https://github.com/dotdance/dsh-skill-scope)
-[![DSH >=0.2.3-alpha.1 <0.6.0-0](https://img.shields.io/badge/DSH-%3E%3D0.2.3--alpha.1%20%3C0.6.0--0-2563eb.svg)](#安装)
+[![DSH >=0.4.0-alpha.1 <0.6.0-0](https://img.shields.io/badge/DSH-%3E%3D0.4.0--alpha.1%20%3C0.6.0--0-2563eb.svg)](#安装)
 ![node](https://img.shields.io/badge/node-%5E22.19.0%20%7C%7C%20%3E%3D24-3c873a.svg)
 
-**给你的 Agent 减负：Skill 与 MCP 一键启停，让上下文只装这一轮真正要用的能力。关掉的 skill / MCP 不再进入模型上下文，更干净，更省 token。**
+**按工作区启停 Skill 和 MCP，减少模型每轮需要读取的能力说明。按需加载到当前会话的工具无法在本会话中撤回。**
 
 [English](README.en.md) · **简体中文**
 </div>
@@ -29,7 +29,7 @@ dsh plugin --profile web add @dotdance/dsh-skill-scope
 你在 DSH 里装得越多，Agent 每一轮要读的清单就越长。
 
 - 用户级 Skill 目录里堆了 **N+ Skill**，其中能帮到当前这个任务的只有几个。
-- 每个 MCP server 都会把它的**全部工具**塞进模型的工具表，哪怕这一轮一个都用不上。
+- 立即加载的 MCP server 会列出所有工具，按需加载的 server 会先提供加载入口。
 - 写代码的工程和写文章的工作区，需要的 Skill 和 MCP **根本不是同一套**。
 - 你想「这个项目就用这几个能力」，但官方没有给任何开关——Skill 装上就是全局可见。
 

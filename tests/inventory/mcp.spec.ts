@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { classifyMcp, serverNameOf } from '../../src/inventory/mcp.ts'
+import { classifyMcp, onDemandServersOf, serverNameOf } from '../../src/inventory/mcp.ts'
 
 describe('serverNameOf', () => {
   it.each([
@@ -73,10 +73,21 @@ describe('serverNameOf', () => {
 })
 
 describe('classifyMcp', () => {
+  it('keeps a denied tool under its original switch until that policy is lifted', () => {
+    const name = 'mcp__foo__bar__lookup'
+    const input = {
+      scopeToolNames: [name], restrictableNames: new Set([name]),
+      configuredServers: [{ name: 'foo', toolLoading: null }, { name: 'foo__bar', toolLoading: null }],
+      previousOwners: new Map([[name, 'foo']]),
+    }
+    expect(classifyMcp({ ...input, policyNames: ['foo'] }).map(row => row.toolNames)).toEqual([[name], []])
+    expect(classifyMcp({ ...input, policyNames: [] }).map(row => row.toolNames)).toEqual([[], [name]])
+  })
+
   it('keeps overlapping trailing underscores under their configured server', () => {
     const name = 'mcp__a____lookup'
     expect(classifyMcp({
-      scopeToolNames: [name], restrictableNames: new Set([name]), configuredServers: ['a_', 'a__'],
+      scopeToolNames: [name], restrictableNames: new Set([name]), configuredServers: [{ name: 'a_', toolLoading: null }, { name: 'a__', toolLoading: null }],
     }).map(row => [row.serverName, row.toolNames, row.restrictable])).toEqual([
       ['a_', [], false], ['a__', [name], true],
     ])
@@ -85,17 +96,17 @@ describe('classifyMcp', () => {
     const name = 'mcp__foo__bar__lookup'
     expect(classifyMcp({
       scopeToolNames: [name], ownToolNames: [name],
-      restrictableNames: new Set([name]), configuredServers: ['foo', 'foo__bar'],
+      restrictableNames: new Set([name]), configuredServers: [{ name: 'foo', toolLoading: null }, { name: 'foo__bar', toolLoading: null }],
     })).toEqual([
-      { serverName: 'foo', toolCount: 0, toolNames: [], source: 'global', restrictable: false, loaded: false },
-      { serverName: 'foo__bar', toolCount: 1, toolNames: [name], source: 'scope', restrictable: true, loaded: true },
+      { serverName: 'foo', toolCount: 0, toolNames: [], source: 'global', restrictable: false, loaded: false, toolLoading: null },
+      { serverName: 'foo__bar', toolCount: 1, toolNames: [name], source: 'scope', restrictable: true, loaded: true, toolLoading: null },
     ])
   })
 
   it('requires an exact separator boundary and falls back for unknown servers', () => {
     const rows = classifyMcp({
       scopeToolNames: ['mcp__foobar__lookup', 'mcp__unknown__nested__lookup'],
-      restrictableNames: new Set(), configuredServers: ['foo'],
+      restrictableNames: new Set(), configuredServers: [{ name: 'foo', toolLoading: null }],
     })
     expect(rows.map(row => [row.serverName, row.toolCount])).toEqual([
       ['foo', 0], ['foobar', 1], ['unknown', 1],
@@ -115,6 +126,7 @@ describe('classifyMcp', () => {
         source: 'scope',
         restrictable: false,
         loaded: true,
+        toolLoading: null,
       },
       {
         serverName: 'gbrain',
@@ -123,6 +135,7 @@ describe('classifyMcp', () => {
         source: 'scope',
         restrictable: true,
         loaded: true,
+        toolLoading: null,
       },
     ])
   })
@@ -131,7 +144,7 @@ describe('classifyMcp', () => {
     const rows = classifyMcp({
       scopeToolNames: [],
       restrictableNames: new Set(),
-      configuredServers: ['ghost'],
+      configuredServers: [{ name: 'ghost', toolLoading: null }],
     })
     expect(rows).toEqual([
       {
@@ -142,6 +155,7 @@ describe('classifyMcp', () => {
         source: 'global',
         restrictable: false,
         loaded: false,
+        toolLoading: null,
       },
     ])
   })
@@ -161,6 +175,7 @@ describe('classifyMcp', () => {
         source: 'scope',
         restrictable: false,
         loaded: true,
+        toolLoading: null,
       },
     ])
   })
@@ -169,7 +184,7 @@ describe('classifyMcp', () => {
     const rows = classifyMcp({
       scopeToolNames: ['mcp__gbrain__search'],
       restrictableNames: new Set(['mcp__gbrain__search']),
-      configuredServers: ['gbrain'],
+      configuredServers: [{ name: 'gbrain', toolLoading: null }],
       ownToolNames: ['mcp__gbrain__search'],
     })
     expect(rows).toEqual([
@@ -181,6 +196,7 @@ describe('classifyMcp', () => {
         source: 'scope',
         restrictable: true,
         loaded: true,
+        toolLoading: null,
       },
     ])
   })
@@ -189,7 +205,7 @@ describe('classifyMcp', () => {
     const rows = classifyMcp({
       scopeToolNames: ['read_file', 'mcp__ghost__'],
       restrictableNames: new Set(),
-      configuredServers: ['solo'],
+      configuredServers: [{ name: 'solo', toolLoading: null }],
     })
     expect(rows).toEqual([
       {
@@ -199,6 +215,7 @@ describe('classifyMcp', () => {
         source: 'global',
         restrictable: false,
         loaded: false,
+        toolLoading: null,
       },
     ])
   })
@@ -218,7 +235,25 @@ describe('classifyMcp', () => {
         source: 'scope',
         restrictable: false,
         loaded: true,
+        toolLoading: null,
       },
+    ])
+  })
+
+  it('carries toolLoading from the configuration row on both loaded and unloaded servers', () => {
+    const rows = classifyMcp({
+      scopeToolNames: ['mcp__lazy__search'],
+      restrictableNames: new Set(['mcp__lazy__search']),
+      configuredServers: [
+        { name: 'lazy', toolLoading: 'on-demand' },
+        { name: 'idle', toolLoading: 'on-demand' },
+        { name: 'plain', toolLoading: null },
+      ],
+    })
+    expect(rows.map((row) => [row.serverName, row.loaded, row.toolLoading])).toEqual([
+      ['idle', false, 'on-demand'],
+      ['lazy', true, 'on-demand'],
+      ['plain', false, null],
     ])
   })
 
@@ -226,8 +261,73 @@ describe('classifyMcp', () => {
     const rows = classifyMcp({
       scopeToolNames: ['mcp__zeta__a', 'mcp__alpha__b'],
       restrictableNames: new Set(['mcp__alpha__b']),
-      configuredServers: ['mid'],
+      configuredServers: [{ name: 'mid', toolLoading: null }],
     })
     expect(rows.map((row) => row.serverName)).toEqual(['alpha', 'mid', 'zeta'])
+  })
+
+  it('marks an unconfigured server on-demand from the loader tool it exposes', () => {
+    const rows = classifyMcp({
+      scopeToolNames: ['mcp__scoped__load_tools', 'mcp__scoped__search'],
+      restrictableNames: new Set(['mcp__scoped__load_tools', 'mcp__scoped__search']),
+      configuredServers: [],
+      onDemandServers: new Set(['scoped']),
+    })
+    expect(rows.map((row) => [row.serverName, row.toolLoading])).toEqual([['scoped', 'on-demand']])
+  })
+})
+
+describe('onDemandServersOf', () => {
+  it('uses the long name only for a confirmed loader', () => {
+    const name = 'mcp__foo__admin__load_tools'
+    expect(serverNameOf(name)).toBe('foo')
+    const rows = classifyMcp({
+      scopeToolNames: [name], configuredServers: [], restrictableNames: new Set([name]),
+      onDemandServers: new Set(['foo__admin']),
+    })
+    expect(rows[0]?.serverName).toBe('foo__admin')
+  })
+
+  const names = ['mcp__lazy__load_tools', 'mcp__eager__load_tools', 'mcp__lazy__search', 'read_file']
+  const definitions: Record<string, { description: string }> = {
+    'mcp__lazy__load_tools': { description: 'Add tools from MCP server lazy to your tool list.' },
+    'mcp__eager__load_tools': { description: 'An ordinary tool that happens to be named load_tools.' },
+  }
+
+  it('reads the loader tool definition and accepts only the loader description', () => {
+    const getRegistration = vi.fn((name: string, _scope?: unknown) => definitions[name])
+    const tools = {
+      names: () => ({ restrictable: new Set(names), known: new Set(names) }),
+      getRegistration,
+    }
+    const scope = { id: 'agent' }
+    expect([...onDemandServersOf(tools, scope)]).toEqual(['lazy'])
+    expect(getRegistration).toHaveBeenCalledWith('mcp__lazy__load_tools', scope)
+    expect(getRegistration).not.toHaveBeenCalledWith('read_file', scope)
+  })
+
+  it('returns an empty set when the face cannot read registrations or the names', () => {
+    expect(onDemandServersOf({ names: () => ({ restrictable: new Set(names) }) }).size).toBe(0)
+    expect(onDemandServersOf({ getRegistration: () => definitions['mcp__lazy__load_tools'] }).size).toBe(0)
+  })
+
+  it('recovers a server name containing double underscores from the fixed loader suffix', () => {
+    const loader = 'mcp__foo__bar__load_tools'
+    const tools = {
+      names: () => ({ restrictable: new Set([loader]), known: new Set([loader]) }),
+      getRegistration: () => ({ description: 'Add tools from MCP server foo__bar to your list.' }),
+    }
+    expect([...onDemandServersOf(tools)]).toEqual(['foo__bar'])
+  })
+
+  it('skips a registration that throws instead of failing the whole inventory', () => {
+    const tools = {
+      names: () => ({ restrictable: new Set(names), known: new Set(names) }),
+      getRegistration: (name: string) => {
+        if (name === 'mcp__lazy__load_tools') throw new Error('gone')
+        return definitions[name]
+      },
+    }
+    expect(onDemandServersOf(tools).size).toBe(0)
   })
 })

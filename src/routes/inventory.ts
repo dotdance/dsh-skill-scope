@@ -8,10 +8,18 @@
  * 上游真相本身不在这里，在 `src/policy/upstream.ts`——那一层是纯函数，不需要 `RouteDeps`。
  */
 
+import { scopeOf, skillsOf, toolsOf } from '../agent/lookup.ts'
+import type { AgentLike } from '../agent/state.ts'
 import type { EffectivePolicy } from '../policy/evaluate.ts'
-import { hiddenNames } from '../policy/evaluate.ts'
+import { deniedNames, hiddenNames } from '../policy/evaluate.ts'
 import { upstreamDisabledInScope, upstreamDisabledOf } from '../policy/upstream.ts'
-import { classifyMcp, restrictableNamesOf, toolNamesOf, type McpRow } from '../inventory/mcp.ts'
+import {
+  classifyMcp,
+  knownLoaders,
+  restrictableNamesOf,
+  toolNamesOf,
+  type McpRow,
+} from '../inventory/mcp.ts'
 import {
   readAgentSkills,
   readGlobalSkills,
@@ -47,11 +55,20 @@ export function maskedSetOf(
 /**
  * 读 MCP 清单。`configuredServers()` 可能 reject，宿主 `tools` 面也可能缺方法（跨代漂移）：
  * 这类失败只记 warning 并按空清单/只读继续，否则「读一次面板」会整片变成 `internal`。
+ *
+ * `agent` 非空时按该 Agent 解析 `tools` 服务（preset 可能 isolate），并把它的本体当
+ * `scope` 传给 `toolNamesOf`/`restrictableNamesOf`：on-demand 已加载工具在 agent own 层，
+ * 不传 scope 会漏掉它们。`toolLoading` 由 `classifyMcp` 从 `configuredServers` 一次填入；
+ * 配置里没有的 server 再由当前可见面上的 loader 工具（`onDemandServersOf`）反查补 `on-demand`；
+ * 执行层历轮记在 `state.onDemandServers` 的名字也合并进来（隐藏后 loader 会从可见面消失，
+ * 只靠当前可见面反查会把已是 `on-demand` 的行变回 `null`、提示消失）。
  */
 export async function readMcpRows(
-  deps: Pick<RouteDeps, 'configuredServers' | 'tools' | 'logger'>,
+  deps: Pick<RouteDeps, 'configuredServers' | 'tools' | 'logger' | 'ctx' | 'states'>,
+  agent: AgentLike | null,
+  policy: EffectivePolicy,
 ): Promise<McpRow[]> {
-  let configuredServers: string[] = []
+  let configuredServers: Awaited<ReturnType<RouteDeps['configuredServers']>> = []
   try {
     configuredServers = await deps.configuredServers()
   } catch (error) {
@@ -59,22 +76,32 @@ export async function readMcpRows(
       `dsh-skill-scope: 读取已配置 MCP server 列表失败（loader 行 + mcpManager，按空列表处理）：${String(error)}`,
     )
   }
-  const scopeToolNames = toolNamesOf(deps.tools)
+  const tools = toolsOf(deps.ctx, deps.tools, agent)
+  const scope = agent === null ? undefined : scopeOf(agent)
+  const scopeToolNames = toolNamesOf(tools, scope)
   if (scopeToolNames === null) {
     deps.logger.warn(
-      'dsh-skill-scope: 宿主 tools 服务既无 getAll/schemas，读不到可见工具清单（MCP 面板按空清单展示）',
+      'dsh-skill-scope: 宿主 tools 服务读不到可见工具清单（MCP 面板按空清单展示）',
     )
   }
-  const restrictableNames = restrictableNamesOf(deps.tools)
+  const restrictableNames = restrictableNamesOf(tools, scope)
   if (scopeToolNames !== null && restrictableNames === null) {
     deps.logger.warn(
-      'dsh-skill-scope: 宿主 tools 服务既无 names/view，读不到可收窄工具集（MCP 开关退化为只读）',
+      'dsh-skill-scope: 宿主 tools 服务读不到可收窄工具集（MCP 开关退化为只读）',
     )
   }
+  const state = agent === null ? undefined : deps.states.inspect(agent.id, agent) ?? undefined
+  // visible 已扣除本插件自己的 deny。只补回仍在继承面的名字，避免把失效工具或其他层的限制当成可编辑项。
+  const restored = [...(state?.mcpDeny.keys() ?? [])].filter((name) => restrictableNames?.has(name))
+  const onDemandServers = knownLoaders(tools, scope, scopeToolNames ?? undefined, state, restrictableNames)
   return classifyMcp({
-    scopeToolNames: scopeToolNames ?? [],
+    scopeToolNames: [...(scopeToolNames ?? []), ...restored],
+    hiddenServers: state?.hiddenMcps ?? [],
+    policyNames: deniedNames(policy, 'mcps'),
+    previousOwners: state?.mcpDeny,
     restrictableNames: restrictableNames ?? new Set<string>(),
     configuredServers,
+    onDemandServers,
   })
 }
 
@@ -85,17 +112,21 @@ export async function readMcpRows(
  * 保存路径用它判断能否下「上游禁用」结论（`upstreamDisabledSkillNames`）。
  * `fromGlobal` 是并集副产物，供 `upstreamModelInvocableOf` 区分上游真相。
  * `showOfficialSkills` 同一入参喂两份清单，避免同一条事实两种呈现。
+ *
+ * 有 live Agent 时两份清单都读该 Agent 的服务实例（preset 可能 isolate 自己的 skills），
+ * 只有根 `deps.skills` 在服务缺失时作降级；scoped 清单的查找参数由 `lookupOf` 按宿主
+ * 口径生成（`host`/`hostIsOnlyMachine`/`signal`/`cwd` 与执行层同一份）。
  */
 export async function readWorkspaceSkills(
-  deps: Pick<RouteDeps, 'skills'>,
+  deps: Pick<RouteDeps, 'skills' | 'ctx'>,
   view: SessionView,
-  cwd: string | null,
   showOfficialSkills: boolean,
 ): Promise<SkillInventory & { fromGlobal: ReadonlySet<string> }> {
-  const global = await readGlobalSkills(deps.skills, { showOfficialSkills })
+  const skills = skillsOf(deps.ctx, deps.skills, view.agent)
+  const global = await readGlobalSkills(skills, { showOfficialSkills })
   const fromGlobal = new Set(global.rows.map((row) => row.name))
-  if (view.agent === null) return { ...global, fromGlobal }
-  const scoped = await readAgentSkills(deps.skills, view.agent, cwd, { showOfficialSkills })
+  if (!view.lookup) return { ...global, fromGlobal }
+  const scoped = await readAgentSkills(skills, view.lookup, { showOfficialSkills })
   const extra = scoped.rows.filter((row) => !fromGlobal.has(row.name))
   return { rows: [...global.rows, ...extra], complete: global.complete && scoped.complete, fromGlobal }
 }
@@ -150,11 +181,10 @@ export async function upstreamDisabledNames(
 export async function upstreamDisabledSkillNames(
   deps: RouteDeps,
   view: SessionView,
-  cwd: string | null,
   previous: EffectivePolicy,
 ): Promise<ReadonlySet<string> | null> {
   // 清单读取是保存时顺带做的卫生工作：`skills.snapshot` 抖一下不能让用户存不下任何开关。
-  const skills = await readCompleteInventory(deps, () => readWorkspaceSkills(deps, view, cwd, true))
+  const skills = await readCompleteInventory(deps, () => readWorkspaceSkills(deps, view, true))
   if (skills === null) return null
   const masked = maskedSetOf(skills.rows, view, previous)
   return upstreamDisabledInScope(skills.rows, skills.fromGlobal, masked)

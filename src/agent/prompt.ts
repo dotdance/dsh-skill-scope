@@ -10,7 +10,11 @@
  * `The earlier instructions from mcp:<server> no longer apply.`，把内部段落名留在 prompt 里。
  *
  * 同名可见注册一个不剩时宿主改用 `retirement`，它**必须是非空字面量**，空串直接抛
- * `TypeError: retirement for prompt section "…" requires nonempty literal text`。目录段同样处理。
+ * `TypeError: retirement for prompt section "…" requires nonempty literal text`。
+ *
+ * 只覆盖 `mcp:<server>` 正文段。on-demand loader 另注册 `mcp:<server>:tools` 目录段
+ * （`guidance.section`），它的正文由 loader 自己的发布状态决定；本插件不再为它叠一段
+ * 空正文注册，少一份句柄。
  */
 
 import { releaseOnce } from './dispose.ts'
@@ -38,17 +42,19 @@ const RETIREMENT_NOTICE = 'This MCP server is no longer available.'
 
 /**
  * 逐 Agent 惰性解析的 systemPrompt 注册面。作用域由**被调用的服务实例**决定：第二个 `agent` 由
- * `src/assembly.ts` 的代理消费，`agent.ctx.get('systemPrompt')` 取到的实例才落在该 Agent 层。
+ * `src/assembly.ts` 的 `makeScopedService` 消费，经 `agentService` 解析到（preset 隔离优先）并
+ * 绑定到 agent.ctx 的实例才落在该 Agent 层。
  */
 export interface ScopedPromptFace {
+  resolve?(agent: unknown): unknown
   /** 在该 Agent 作用域注册一个段落，返回精确的释放函数。 */
-  section(definition: PromptSectionDefinition, agent?: unknown): () => void
+  section(definition: PromptSectionDefinition, agent?: unknown, resolved?: unknown): () => void
   /**
    * 读该作用域可见的段落排序值；取不到时返回 `null`（调用方退化为 `0`）。
    *
    * **不能**硬编码宿主常量（`MCP_SERVERS: 3100`），宿主调整 `SECTION_ORDERS` 后会静默错位。
    */
-  sectionOrder(name: string, agent?: unknown): number | null
+  sectionOrder(name: string, agent?: unknown, resolved?: unknown): number | null
 }
 
 /**
@@ -57,22 +63,25 @@ export interface ScopedPromptFace {
  */
 export type SuppressionState = Seal
 
-/** 一个 server 在 prompt 里占两个段落名（正文与 on-demand 目录）。 */
-export function sectionNamesOf(server: string): { instructions: string; catalog: string } {
-  return { instructions: `mcp:${server}`, catalog: `mcp:${server}:tools` }
+/** 一个 server 在 prompt 里的正文段落名。 */
+export function sectionNameOf(server: string): string {
+  return `mcp:${server}`
 }
 
 /**
  * 应用一轮段落撤销。
  *
  * 交接协议（同 key 复用 / 空集即释放 / 先装新后放旧 / 装失败不动旧的）全在 `swap` 里；
- * 本函数只负责这个通道的私有事实：隐藏集为空时不装任何东西，以及「每个 server 两个段落、
+ * 本函数只负责这个通道的私有事实：隐藏集为空时不装任何东西，以及「每个 server 一段、
  * 装到一半自己撤干净」。
  */
 export async function applyPromptSuppression(input: {
   prompt: ScopedPromptFace
   servers: readonly string[]
   key: string
+  owner?: object
+  canCommit?: () => boolean
+  resolved?: unknown
   previous: SuppressionState | null
   /** 决定生效作用域的 Agent；生产调用点必传，测试替身可省略。 */
   agent?: unknown
@@ -82,13 +91,15 @@ export async function applyPromptSuppression(input: {
   return swap({
     previous: input.previous,
     key: input.key,
+    owner: input.owner,
+    canCommit: input.canCommit,
     install: () => (input.servers.length === 0 ? null : installSections(input)),
     onReleaseError: input.onReleaseError,
   })
 }
 
 /**
- * 为每个被隐藏的 server 注册正文与目录两段空正文段落，返回一个复合释放函数。
+ * 为每个被隐藏的 server 注册一段空正文段落，返回一个复合释放函数。
  *
  * 装到一半抛错时必须自己撤干净：异常抛出去后调用方拿不到句柄（`swap` 的第 4 步只保证
  * 旧句柄不动）。此处释放失败不能再抛，会盖掉首个错误。
@@ -96,18 +107,18 @@ export async function applyPromptSuppression(input: {
 function installSections(input: {
   prompt: ScopedPromptFace
   servers: readonly string[]
+  resolved?: unknown
   agent?: unknown
   onReleaseError?: (error: unknown) => void
 }): () => void {
-  const order = input.prompt.sectionOrder('MCP_SERVERS', input.agent) ?? 0
+  const order = input.prompt.sectionOrder('MCP_SERVERS', input.agent, input.resolved) ?? 0
   const releases: Array<() => void> = []
   try {
     for (const server of input.servers) {
-      const names = sectionNamesOf(server)
       releases.push(
         input.prompt.section(
           {
-            name: names.instructions,
+            name: sectionNameOf(server),
             order,
             interpolate: false,
             text: () => '',
@@ -117,19 +128,7 @@ function installSections(input: {
             retirement: RETIREMENT_NOTICE,
           },
           input.agent,
-        ),
-      )
-      releases.push(
-        input.prompt.section(
-          {
-            name: names.catalog,
-            order,
-            interpolate: false,
-            text: () => '',
-            replacement: '',
-            retirement: RETIREMENT_NOTICE,
-          },
-          input.agent,
+          input.resolved,
         ),
       )
     }

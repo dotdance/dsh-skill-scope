@@ -1,6 +1,6 @@
 # dsh-skill-scope 设计文档
 
-- 基准：DSH `0.2.3-alpha.3`（`@deepseek-ai/cordis` `4.2.0-alpha.2`）；声明兼容范围以 `package.json` 的 `engines.dsh` 为准。
+- 基准：DSH `0.4.0-alpha.1`（`@deepseek-ai/cordis` `4.2.2-alpha.3`）；声明兼容范围以 `package.json` 的 `engines.dsh` 为准。
 - 状态：实现完成，本文件的机制与不变量是当前口径。
 - 引用格式：`<包>/lib/<文件>:<行号>`，包根与复核方式见 §12。正文结论只引用已装官方包。
 
@@ -63,9 +63,9 @@
 | 生效集 | 逐名字求值的结果：`工程层表里有这项 ? 表里的值 : 全局是否启用`。表里没有 = 跟随全局（见 3.1）。 |
 | shadow | 在 Agent 作用域注册一个同名 Skill，`modelInvocable: false`，压住更外层同名 Skill。 |
 | restriction | 通过 `tools.restrict({deny})` 在 Agent 作用域上屏蔽一组工具名。 |
-| restrictableNames | 该作用域**继承面**上可被 `restrict` 合法屏蔽的工具名集合；`restrict` 用它做校验，不在其中的名字会抛错（见 5.2）。取值位置**随宿主版本换代**：≤`0.2.3-alpha.2` 是非 public 的 `tools.view(scope).restrictableNames`（项目依赖的 `dsh-tools@0.2.2-rc.5`：`lib/index.js:464` 用 `this.view(scope).restrictableNames`，`lib/types/index.d.ts:67` 声明 `private view;`），≥`0.2.3-alpha.3` 是 `tools.names(scope).restrictable`；两代成员全部可选，取面走 `src/inventory/mcp.ts` 的 `toolNamesOf` / `restrictableNamesOf` 探测（事实与行号见 `docs/dsh-runtime-facts.md` §2）。 |
+| restrictableNames | 该作用域**继承面**上可被 `restrict` 合法屏蔽的工具名集合；`restrict` 只用它校验 `allow`，`deny` 接受任意名字（见 5.2）。取值走非 public 的 `tools.names(scope).restrictable`（0.4.0-alpha.1：`dsh-tools/lib/types/index.d.ts:138` 仍声明 `private names`）；公开的 `getRegistration` / `get` / `getAll` 只给可见面，不能替代它。本插件在自有的窄接口里把候选成员都声明为可选，由 `src/inventory/mcp.ts` 的 `restrictableNamesOf` 探测（事实与行号见 `docs/dsh-runtime-facts.md` §2）。 |
 | loader-only server | 在 loader 行里配置了 `@deepseek-ai/dsh-mcp-client`、但没有产出任何 `mcp__` 工具（通常启动失败）的 MCP server。只能只读展示，不可用 `restrict` 关闭。 |
-| 非实时视图 | 没有 live Agent 时（`agents.get(sessionId)` 取不到），用全局 registry + preset 作用域拼出的**预演**视图；不等于该会话的实际生效集（见 6.3、7.2）。空白会话**不属于**这一情形，它已有 live Agent。 |
+| 非实时视图 | 没有 live Agent 时（`agents.get(sessionId)` 取不到），用全局 registry 和可用的工作区策略拼出的**预演**视图；不等于该会话的实际生效集（见 6.3、7.2）。空白会话**不属于**这一情形，它已有 live Agent。 |
 | fail-closed | 收窄动作失败时选择「保持关闭」并显式抛错，而不是静默放行。 |
 
 ---
@@ -196,7 +196,7 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 
 **为什么不用「会话内锁定」**：锁定规则的前提是「空白会话没有 live Agent」，而实测证伪了它 —— `session.create` 时就已建 Agent，`agents.list()` 又能枚举活跃 Agent。前提一坏，锁定就产生自相矛盾的后果：**§7.2 的主用法（在空白会话的 chip 里改本工程策略）反而对它自己那个会话不生效**，因为该会话的 Agent 早在用户编辑之前就创建并冻结了。因此改为「回合边界生效」。**保留下来的实质是「回合内稳定」**：正在生成的这一回合不受影响，避免模型看到的工具列表在本回合中途改变。
 
-**为什么挂在 `agent/created`**：不挂在 `system-prompt/assemble` 上，因为「只有装配上下文才拿得到 `cwd`」这个理由不成立 —— `cwd` 早已由 `agent.session.header.cwd` 在事件派发前快照（`dsh-agent/lib/types/index.d.ts:44-60`），另有 `ctx.workingDirectory.ensure(agent, signal)` 可用。选 `agent/created` 的决定性原因是**它能保证注册面早于该 Agent 的第一次装配**：该事件是 serial 派发、监听器被逐个 `await`（`dsh-agent/lib/index.js:734`），因此 5.1/5.2/5.4 的 shadow、restriction 与 prompt 段落覆盖都能在首次装配之前落地，不需要装配瀑布、不需要重跑。**包括 system prompt 那一段也一样**：段落是在装配时按「可见层后写的赢」取的，本插件在 `agent/created` 注册的覆盖层因此对该 Agent 的首次装配即生效（5.4）。这个保证**有前提**：监听器必须 `await` 落地本身，不能在启动 drain 之后提前返回（见 5.3 的「创建期屏障」）。代价是这里的监听器**绝不许抛错**（`api-catalog.js` 事件描述：会让会话创建失败），所以一律 fail-open。
+**为什么挂在 `agent/created`**：不挂在 `system-prompt/assemble` 上，因为「只有装配上下文才拿得到 `cwd`」这个理由不成立 —— `cwd` 由 `workingDirectory.get(session)` 同步给出（取不到服务或为空时退回 `agent.session.header.cwd`），skill 查找的完整 `lookup` 由 `lookupOf(get, agent, signal?)` 经 `workingDirectory.host(session)` 与 `workingDirectory.ensure(agent, signal)` 构造（见 4.2）。选 `agent/created` 的决定性原因是**它能保证注册面早于该 Agent 的第一次装配**：该事件是 serial 派发、监听器被逐个 `await`（`dsh-agent/lib/index.js:734`），因此 5.1/5.2/5.4 的 shadow、restriction 与 prompt 段落覆盖都能在首次装配之前落地，不需要装配瀑布、不需要重跑。**包括 system prompt 那一段也一样**：段落是在装配时按「可见层后写的赢」取的，本插件在 `agent/created` 注册的覆盖层因此对该 Agent 的首次装配即生效（5.4）。这个保证**有前提**：监听器必须 `await` 落地本身，不能在启动 drain 之后提前返回（见 5.3 的「创建期屏障」）。代价是这里的监听器**绝不许抛错**（`api-catalog.js` 事件描述：会让会话创建失败），所以一律 fail-open。
 
 | 场景 | 结果 |
 | --- | --- |
@@ -248,9 +248,9 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 通过会话解析出 live Agent，再读它的作用域视图：
 
 - `ctx.agents.get(sessionId)` 得到 Agent（`agent.id === agent.session.id`，见 `dsh-agent/lib/index.js:510-512`）。
-- `agent.ctx.get('skills').snapshot({ cwd, scope: agent })` 得到该 Agent 在 `cwd` 下的合并视图（global 层 + preset 层 + agent 层的最近层胜出结果）。
+- `skillsOf(get, fallback, agent).snapshot(lookup)` 得到该 Agent 在当前工作目录下的合并视图（global 层 + preset 层 + agent 层的最近层胜出结果）。`lookup` 由 `src/agent/lookup.ts` 的 `lookupOf(get, agent, signal?)` 构造：含 `scope`（Agent 本体 `raw ?? agent`）与 `cwd`；有远程执行主机时带 `host`（`host(session).id`）与 `hostIsOnlyMachine`（`execHostPolicy.canSwitchHosts(session) === false`），否则 `cwd` 来自 `workingDirectory.ensure(agent, signal)`；创建期透传 `signal`。`readAgentSkills`、`applySkillShadow` 的 `get` / `snapshot` 与 hooks 的 `planRound` 三处共用同一份 `lookup`。
 - **`scope: agent` 不可省略**：`snapshot()` 的可见层**只由显式的 `options.scope` 决定**——`collectFresh` 用 `[global, ...chainLayers(options.scope)]` 拼层（`dsh-skill/lib/index.js:311-312`），而 `chainLayers(undefined)` 是空链，只剩 global 层（`dsh-scope/lib/index.js:162-169`，`:173` 的注释写作「undefined for the global view」）。`SkillRegistry` 只在**注册**时用 `scopeOf(this.ctx)` 落层（`dsh-skill/lib/index.js:206-228`，全文件仅此一处 `scopeOf` **调用**），**读取不会从 `this.ctx` 兜底**。因此「从 `agent.ctx` 上取到服务」这件事本身不构成读取作用域，必须显式传 `scope`。
-- **必须经 `agent.ctx.get(...)` 取服务，不能用插件自己的 `ctx.get(...)`**：`ctx.get()` 返回**绑定到调用方 Context** 的服务面（`dsh-agent/lib/types/index.d.ts:313-315`：「calling through `agent.ctx` scopes EFFECTS」），而 `register()` / `restrict()` 都要检查自身调用上下文（`restrict` 对非作用域上下文直接抛 `tools.restrict() requires a scoped context (agent.ctx)`，`dsh-tools/lib/index.js:570`），所以在 Host 上下文里调用的 restriction 会变成「屏蔽所有 Agent」而被拒绝。
+- **服务按 Agent 解析，不能用插件自己的 `ctx.get(...)` 顶替**：preset 可以把 `skills`、`tools` 这样的服务 isolate 进自己的 realm，此时根部 `ctx.get(...)` 读不到。`src/agent/lookup.ts` 的 `agentService` 依次试 `agentPresets.serviceFor(agent, name)`（preset isolate 的实现，经 `getTraceable(agent.ctx, …)` 把访问者绑回 Agent ctx）→ `agent.ctx.get(name)` → 根 `ctx.get(name)`；`skillsOf` / `toolsOf` 用它取读写服务。`register()` / `restrict()` 还要检查自身调用上下文（非作用域上下文会抛 `tools.restrict() requires a scoped context (agent.ctx)`），因此写路径经 `makeScopedService` 用同一个 `agentService` 解析后再调用，根服务只作降级。
 - **清单不按 `modelInvocable` 过滤**：面板呈现三态全量（开 / 关 / 上游禁用），因为「关掉一个 Skill」的手段就是把它遮蔽成 `modelInvocable: false`，用这个字段筛清单等于拿「关闭的结果」当「关闭的依据」（按该字段筛清单曾使可见项从 16 条掉到 2 条）。`SkillSummary.invocation` 是必填字段（见 12 节），官方谓词 `isModelInvocable`（`dsh-skill/lib/index.js:50` 定义、`:579` 导出）只用于判断「模型此刻能不能调用它」，不用于筛清单。
 - **区分「当前值」与「上游真相」**：`modelInvocable: false` 有两种来源 —— 上游 frontmatter 自己写了 `disable-model-invocation: true`，或本插件遮蔽。前者无法被打开（本插件只做减法），所以这类行在面板上**只读 + 标注**，不提供开关。判定不能只看 `modelInvocable`，否则会把用户自己关掉的行误判成上游禁用而锁死；工作区路由因此额外返回 `upstreamModelInvocable`，算法见不变量 28。
 - **读取清单前先检查完整性**：`snapshot().complete !== true` 时不改变当前生效状态、记录警告，并按「未知」而不是按「空清单」处理。官方 doc 明确这不完整观察**不会被缓存**，消费者应「保留 last-good 状态并在下一个请求边界重试」（`api-catalog.js` 服务 `skills.snapshot` 的描述）。
@@ -262,17 +262,15 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 
 清单由两个来源并集得到，**两个来源的可写权限不同**：
 
-1. **工具名来源（可关闭）**：可见工具面（`0.2.3-alpha.3` 起是 `visible(scope)`；`0.2.2-rc.5` … `0.2.3-alpha.2` 是公开的 `schemas(scope)` + TS `private` 的 `view(scope)`；`getAll(scope)` **不是**等价物，它经 `selectRoot`，PTC root 下只剩程序入口，只当最后一档。统一走 `toolNamesOf`）里以 `mcp__` 开头的工具名，按 `mcp__<serverName>__<rawName>` 分组。
+1. **工具名来源（可关闭）**：可见工具面（0.4.0-alpha.1 是非 public 的 `visible(scope)`；`tools.getAll(scope)` **不是**等价物，它经 `selectRoot`，PTC root 下只剩程序入口，只当最后一档。统一走 `toolNamesOf`）里以 `mcp__` 开头的工具名，按 `mcp__<serverName>__<rawName>` 分组。
+   - 工作区面板额外补回本插件的 `mcpDeny.keys() ∩ names(scope).restrictable`，使已隐藏的继承工具仍能重新开启。面板和执行层共用 `rosterOf`。已下发的工具沿用原 server 归属，解除该策略后按当前名册做最长前缀匹配，已移除且已解禁的历史名不参与重新分配。分组时把 `mcpHidden` 和由注册描述确认的 on-demand server 纳入已知名集合。普通工具仅凭 `__load_tools` 后缀不能判为 loader。历史记录只保留仍在可收窄面且被本插件隐藏的 loader，防止已移除的长名称抢占当前工具前缀。
    - **解析优先用「已知 server 名集合」做最长前缀匹配**：官方构造是 `` `mcp__${serverName}__${rawName}` ``，再按 DeepSeek 函数名契约（64 字符、`[A-Za-z0-9_-]`）做字符替换，改动过就截断并追加 12 位 SHA-256 前缀（`dsh-mcp-client/lib/index.js:621-628`，`HASH_LENGTH` 在 `:597`）。而 server 名的合法集合是 `/^[A-Za-z0-9_-]{1,32}$/`（`:1748`）——**允许下划线**，所以 `mcp__` 之后「第一个 `__`」并不必然是边界，纯正则解析在构造上就不唯一。已知 server 名有权威来源（第 2 类的配置来源：loader 行 + `mcpManager.list()`），用**最长前缀匹配**即确定；只有遇到未知 server 时才退化为「去掉前导 `mcp__` 后取到下一个 `__` 之前」的启发式（非贪婪取**最短**段）。这条启发式不额外记日志：它每轮 `tools/change` 都会走一遍，日志会淹没真正的失败；名册并集（见下）已经把它收窄到「配置名与上轮隐藏名都拼不出来」的场合。
    - 不要假设工具名里只有一个 `__`，也不要用「取第一个 `__` 之前」——那会得到 `mcp`。
-2. **配置来源（只读）**：两条配置路径的并集，按首次出现去重 ——
-   - loader 行里 `name === '@deepseek-ai/dsh-mcp-client'` 的 `options.config.serverName`（或 `fiber.config.serverName`）；
-   - `ctx.mcpManager.list()` 里的 `name`（**Settings 里配的 server 只走这条**，不产生 loader 行；跳过 `configured: false` 的残留清理记录）。
-   这能覆盖「已配置但没有产出任何工具」的 server（典型是启动失败）。两条路径都读不到时按空列表处理（fail-open）。
+2. **配置来源（只读）**：以 `ctx.mcpManager.list()` 为主（**Settings 里配的 server 只走这条**，不产生 loader 行；跳过 `configured: false` 的残留清理记录），loader 行兜底补充 manager 没列出的名字（`name === '@deepseek-ai/dsh-mcp-client'` 的 `options.config.serverName`）。同名时 `toolLoading` 优先从 loader 行的 `options.config.toolLoading` 读：`'on-demand'` 记为 `'on-demand'`，其余（含缺省）记为 `'eager'`；仅在没有 loader 行时用 `mcpManager.config.servers.get()[name].toolLoading` 兜底；两处都读不到的记为 `null`。这能覆盖「已配置但没有产出任何工具」的 server（典型是启动失败）。两条路径都读不到时按空列表处理（fail-open）。
 
-**「策略里的这个名字现在存不存在」由三路并集判定**（`src/inventory/roster.ts` 的 `rosterOf`，`planRound` 每轮建一本，之后三处调用点只问它）：配置名（上面两条路径）∪ 上轮已隐藏的名字 ∪ **策略名与工具前缀直接匹配**（`mcp__<name>__`）。最后一路覆盖 preset 挂载等「读得到工具、读不到配置名」的 server（它们根本不出现在配置名里），并专治含 `__` 的 server：配置名读不到时启发式会把它切成更短的名字（`foo__bar` → `foo`），拿策略名本身当前缀去验存在性就绕开了这次猜测，因为策略名来自用户配置。上轮隐藏名这一路保证任何一轮读空都不许悄悄放开。并集只增不减，因为每一路都会单独失手，而任何一路的缺口都会把已关的 server 判成「不存在」⇒ 隐藏集缩 ⇒ restriction 重建、说明段落重贴（即 §5.3 的「清单缩径」失效）。
+**「策略里的这个名字现在存不存在」由三路并集判定**（`src/inventory/roster.ts` 的 `rosterOf`，`planRound` 每轮建一本，之后三处调用点只问它）：配置名（含经注册描述确认的 loader 所属 server）∪ 上轮已隐藏的名字 ∪ **策略名与工具前缀直接匹配**（`mcp__<name>__`）。最后一路覆盖 preset 挂载等「读得到工具、读不到配置名」的 server（它们根本不出现在配置名里），并专治含 `__` 的 server：配置名读不到时启发式会把它切成更短的名字（`foo__bar` → `foo`），拿策略名本身当前缀去验存在性就绕开了这次猜测，因为策略名来自用户配置。上轮隐藏名这一路保证任何一轮读空都不许悄悄放开。并集只增不减，因为每一路都会单独失手，而任何一路的缺口都会把已关的 server 判成「不存在」⇒ 隐藏集缩 ⇒ restriction 重建、说明段落重贴（即 §5.3 的「清单缩径」失效）。
 
-不采用第四路「用启发式把工具名反推成 server 名（`serverNameOf(tool, knownServers)`）」：能反推出名字 `s` 就意味着某个工具以 `mcp__s__` 开头，只要 `s` 在策略里第三路也会收它；不在策略里，收进名册也没有用处——它加不进任何新名字，只让人以为它在承重。`serverNameOf` 仍是唯一的解析实现（`src/inventory/mcp.ts`），面板分组与名册（`src/inventory/roster.ts` 的 `serverOf`）共用它；执行层不再自己拼解析入参，改问 `plan.roster`。
+不采用第四路「用启发式把工具名反推成 server 名（`serverNameOf(tool, knownServers)`）」：能反推出名字 `s` 就意味着某个工具以 `mcp__s__` 开头，只要 `s` 在策略里第三路也会收它；不在策略里，收进名册也没有用处——它加不进任何新名字，只让人以为它在承重。`serverNameOf` 仍是唯一的解析实现（`src/inventory/roster.ts`），面板分组与名册（`src/inventory/roster.ts` 的 `serverOf`）共用它；执行层不再自己拼解析入参，改问 `plan.roster`。
 
 **`deny` 的解析口径也用这份并集，不用会读短的配置名册**：工具名折回 server 名靠最长前缀匹配，而匹配依赖名册。配置名册缺项时，含 `__` 的 server 会被启发式切成更短的名字（`foo__bar` → `foo`），于是「本轮展开」与「上轮保留」双路同时认不出该工具，`deny` 变空，旧 restriction 被释放、工具重新可见。
    同时订阅 `ctx.mcpManager.watch(signal)`：`list()` 只保证「读的时候最新」，没人通知插件重读；新增/删除 server 既不产生 loader 行、也不发 `tools/change`。订阅必须走 `ctx.inject(['mcpManager'], …)` —— 本插件排在 `mcp-manager` 之前装配，同步 `ctx.get` 拿到 `undefined`（实测），订阅会静默不建立。
@@ -281,7 +279,7 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 
 因此 deny 的构成是两条，且**都不过 `restrictable` 门槛**：
 
-- **本轮展开**：可收窄集（旧代 `view(scope).restrictableNames`，新代 `names(scope).restrictable`）里属于隐藏 server 的工具名；
+- **本轮展开**：可收窄集（`names(scope).restrictable`）里属于隐藏 server 的工具名；
 - **上轮保留**：`state.mcpDeny` 里仍属隐藏 server 的名字（`ServerRoster.keptOf`：归一成 server 名，仍命中隐藏集才留）。
 
 两路取并集是必须的：覆盖式重算会在「工具面读短」时算出更小的 deny，而 `applyMcpRestriction` 是「先挂新层、后撤旧层」⇒ 被漏掉的那批工具在窗口内重新可见。并集让 deny 只随「策略解除」变小。
@@ -289,6 +287,8 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 **deny 的成员不要求此刻存在**：第 1 类里只有「这一刻在可收窄集里」的工具名会被展开进来，第 2 类则会带上上一轮下发过、此刻可能已经消失的名字（惰性，见本节开头）。所以 deny 的语义是「**曾经**属于某个可关 server 的工具名」，不是「当前工具面」。这条与「本轮展开只以可收窄集为准」并不冲突：展开只看当前，保留只看隐藏集。
 
 一个 server 若只有 loader 行、没有任何工具，它无法展开成工具名（因此也不该进 deny），却仍要出现在面板里：第 2 类来源负责「让用户看见」，第 1 类来源负责「真的挡得住」。
+
+**on-demand server**：`toolLoading: 'on-demand'` 的 server 只先注册 loader 工具 `mcp__<server>__load_tools`，它也在可收窄工具面里，随隐藏 server 的前缀展开进 deny（不变量 11），因此 loader 工具本身被挡住。但 loader 之后加载出来的工具注册在 **Agent 自己的层**（own 层豁免 `restrict`），一旦加载就无法由本插件撤销。清单行带 `toolLoading` 字段（值来自 loader 行或 manager `config.servers.get()`，见第 2 类来源；作用域里没有配置来源的 server 由可见的 loader 工具反查），面板对 `on-demand` 行显示提示（`mcps.onDemandNotice`）。
 
 - loader-only server 只能**只读展示**，不提供开关。**不渲染原因文案**：`toMcpRows` 只设 `readonly: true`，`readonlyReason` 从未实现（与 7.1 同口径）。
 
@@ -310,10 +310,10 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 | 名字既是全局 Skill 又是工程 Skill | 全局面板关闭它 → 两处都消失 | 名字键控，见 3.3 |
 | 名字只存在于某个工程 | 全局面板不出现 | 在该工程的工作区面板里关闭；全局面板无「按名称添加」入口，因此**不能**全机器关闭一个只存在于某工程的 Skill |
 | preset 层提供的 Skill | 全局面板不出现，工作区面板出现 | 同上：只能在对应工作区面板里关闭 |
-| MCP（全局 loader 行或 Settings 注册） | 两层清单**分别**列出，不假设相同 | 可见面由作用域决定；清单来自工具名 ∪ loader 行 ∪ `mcpManager.list()`，见 4.3 |
+| MCP（全局 loader 行或 Settings 注册） | 两层清单**分别**列出，不假设相同 | 可见面由作用域决定；清单来自工具名 ∪ `mcpManager.list()`（主）∪ loader 行（兜底），见 4.3 |
 | MCP（preset / agent 作用域注册） | 只在工作区层出现 | 归属工作区层；全局层不跨会话枚举 |
-| 配置了但没有工具的 MCP server（loader 行或 Settings） | 两层都可以只读展示，**都不能关闭** | `restrict` 不认识没有工具的名字，见 4.3 |
-| 直接注册在 **Agent 自带层**的 MCP / 工具（实例：ACP 每会话挂载的 MCP `dsh-acp/lib/index.js:216-218`、子 Agent 的结构化输出工具 `dsh-subagent/lib/index.js:1091-1124`；**不是** `dsh-plugin-codegraph-project`，它属全局层） | 只出现在工作区层，且**只读、不能关闭**（`guard` 可拦调用，见 5.2） | 它们进 `knownNames` 与 `visible`、但**不进** `restrictableNames`（`dsh-tools/lib/index.js:616`、`:620`）；旧代（`0.2.2` 线）`restrict` 会把它们当「未知名字」抛错；`0.2.3-alpha.3` 起只校验 `allow`，所以「不能关闭」靠的是本插件不把非可收窄名放进 `deny`（不变量 11）与面板不提供开关，见 4.3、5.2 |
+| 配置了但没有工具的 MCP server（loader 行或 Settings） | 两层都可以只读展示，**都不能关闭** | 没有工具名可展开进 deny，见 4.3 |
+| 直接注册在 **Agent 自带层**的 MCP / 工具（实例：ACP 每会话挂载的 MCP `dsh-acp/lib/index.js:216-218`、子 Agent 的结构化输出工具 `dsh-subagent/lib/index.js:1091-1124`；**不是** `dsh-plugin-codegraph-project`，它属全局层） | 只出现在工作区层，且**只读、不能关闭**（`guard` 可拦调用，见 5.2） | 它们进 `knownNames` 与 `visible`、但**不进** `restrictableNames`（own 层被排除）；「不能关闭」靠的是本插件不把非可收窄名放进 `deny`（不变量 11）与面板不提供开关，见 4.3、5.2 |
 | 工作区面板里的 MCP 段 | 列**全部** server（全局关闭的也在内，开关为关）+「本作用域注册项」，**不显示关闭计数**（`tests/client/WorkspaceModal.spec.tsx` 明令该元素为 `null`） | 避免「明明有却看不到」的困惑 |
 
 ---
@@ -350,10 +350,14 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 > ⇒ 遮蔽本身**是生效的**（136/137），此前看到的 69 全部是探针传错 scope 造成的假象。
 >
 > 因此 `AgentLike` 新增承重字段 `raw`（宿主原始对象本体），`asAgentLike` 原样保存；
-> 复验路径必须用 `scopeOf ?? agent`。**任何要读 Agent 层的调用都必须传这个本体**，
+> 复验路径必须用 `lookup.scope`（即 `scopeOf(agent)`，有宿主本体用本体）。**任何要读 Agent 层的调用都必须传这个本体**，
 > 不能传任何重新构造的 `{ id, … }` 字面量。
 
-注册细节（按源码逐条）：
+支持 `registerProvider` 的宿主按 Agent 和来源分组注册遮蔽项，rank 取宿主允许的最小有限值 `-Number.MAX_VALUE`。即使位置不变，外部清单和手动调用都通过当前宿主的注册表和原 Agent 作用域解析。仅在内部读取原件时跳过本 Agent 自己的遮蔽项，保留 Agent 自有、preset 和全局的正常优先级。这样即使插件和宿主各自加载一份 `dsh-scope`，也不依赖插件副本的父层映射。找不到原件时目录保留禁用占位，正文返回空。
+
+远端宿主每次 `get` 都会重新发现目录。通过宿主 `layers.peek(scope)` 确认的继承项直接使用清单摘要，手动调用再加载正文。Agent 自有项或无法确认归属时仍读取完整定义。内部策略扫描只需名称和模型权限，读取原件和判断模型权限分别使用独立的本地目录缓存。面板通过宿主透传的 `invocation` 上的非枚举标记恢复当前来源，再做官方过滤。
+
+仅提供 `register` 的旧服务仍使用静态副本，无法动态切换正文。该接口的注册细节如下。
 
 - `register()` 先 `validateRuntimeSkill`：名称必须匹配 `^[a-z0-9]+(?:-[a-z0-9]+)*$`；`description` 必须非空；否则抛错。
 - 注册对象必须是**完整定义**：形如 `{ ...definition, invocation: { ...definition.invocation, modelInvocable: false, userInvocable: <原值> } }`。`definition` 只能来自 `skills.get(name, { scope: agent, cwd })`——`snapshot()` / `toSummary()` **不返回 `content`**（`snapshot` 在 `dsh-skill/lib/index.js:247-252`，`toSummary` 在 `:504-516`），而 `SkillRegistration` 的 `content` 是必填字段（`lib/types/index.d.ts` 的 `SkillRegistration = Omit<SkillDefinition,'invocation'|'provider'>`）。
@@ -363,29 +367,26 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 
 ### 5.2 MCP：`tools.restrict`
 
-- API：`agent.ctx.get('tools').restrict({ deny: string[] }) → () => void`（0.2.3-alpha.3：`dsh-tools/lib/index.js:568-583`）。
-- **挂点：`agent/created`（一次性、serial 等待）**。`agent/created` 是 **serial** 派发（`dsh-agent/lib/index.js:734`），监听器被逐个 `await`，因此在这里完成的 shadow、restriction 与 prompt 段落覆盖 **必然早于该 Agent 的第一次装配**；同时事件载荷里的 `agent.session.header.cwd` 已经可用（会话与 cwd 在 Agent 构造前校验并快照，`dsh-agent/lib/types/index.d.ts:44-60`）。⇒ 不需要装配瀑布、不需要重跑、不需要 key 防重入。
+- API：`agent.ctx.get('tools').restrict({ deny: string[] }) → () => void`（0.4.0-alpha.1：`dsh-tools/lib/index.js:583` 的 `restrict`）。
+- **挂点：`agent/created`（一次性、serial 等待）**。`agent/created` 是 **serial** 派发（`dsh-agent/lib/index.js:734`），监听器被逐个 `await`，因此在这里完成的 shadow、restriction 与 prompt 段落覆盖 **必然早于该 Agent 的第一次装配**；工作目录由 `workingDirectory.get(session)` 同步读取（取不到服务或为空时退回 `agent.session.header.cwd`）；skill 查找的完整 `lookup` 由 `lookupOf(get, agent, signal?)` 构造（有远程 host 时用 `host(session)`，否则 `workingDirectory.ensure(agent, signal)`），`agent/created` 的 `signal` 原样透传到 `planRound`。⇒ 不需要装配瀑布、不需要重跑、不需要 key 防重入。
   - **在 `agent/created` 里做注册面的唯一硬约束是「绝不许抛错」**：官方口径是 `agent/created` 的监听器抛错会让会话创建失败（`api-catalog.js` 事件描述）。因此这里的策略读取与注册全部 fail-open：任何异常都降级为「本会话按空策略运行」并记日志，绝不让会话创建失败。
-- **后续变化靠通知，不靠步骤**：订阅 `skills/change`（技能清单变化）与 `tools/change`（工具注册/注销或作用域 restriction 变化；它**故意不做作用域过滤**，全局变化也会到达），在回调里按**已冻结**的策略重算并做差分更新。
+- 每轮先用 `lookupOf` 完成目录恢复，再读当前目录的策略。异步读盘期间若目录已变，放弃旧策略并重新求值。清单读取后和 Skill 注册前还会核对远端 host 与目录，丢弃来自旧位置的待注册定义。收到目录事件时，收尾再与本轮位置比较，避免为 `ensure` 自己发出的同位置事件重复扫描。
+- **后续变化靠通知，不靠步骤**：订阅 `skills/change`（技能清单变化）、`tools/change`（工具注册/注销或作用域 restriction 变化；它**故意不做作用域过滤**，全局变化也会到达）与 `session/event` 的 `workspace-root/change`（会话工作目录变化：按 session id 找到记录重新落地），在回调里按**当前重新读到的**策略重算并做差分更新。
   - `tools/change` 是我们自己的写入也会触发的通知 ⇒ 回调必须遵循「隐藏集 key 未变则不动」，否则会自激（每次 `restrict` 都会再次触发 `tools/change`）。
 - 契约（官方 doc）：只过滤调用方作用域**继承**的工具（全局层与祖先层），不碰它**自己层**注册的；`restrict({})`（`allow` 与 `deny` 都没给）会抛错；`allow` 里的未知名字、作用域本地名字、保留的传输名会**抛错**。
-  - **`deny` 的名字不做校验**（本机 0.2.3-alpha.3 实测源码 `dsh-tools/lib/index.js:580-581`：`const unknown = (allow ?? []).filter(...)`）。`deny` 只是「名字集合」，匹配时才用（`:395` 的 `filter.deny.has(name)`），因此挂着此刻不存在的工具名是**惰性**的：不抛错，只在同名工具重新出现时生效。这正是 5.3「deny 只增不减」的依据。
-  - **更早的一代（`0.2.2` 线）连 `deny` 一起校验**：该版本的 `restrict()` 把 `allow` 与 `deny` 合起来查未知名，名字不在已知集里就抛 `tools.restrict() names unknown global tool(s)`（项目依赖里装的就是 `0.2.2-rc.5`：`dsh-tools/lib/index.js:464-466` 的 `[...allow ?? [], ...deny ?? []].filter(...)`）。
-    - **它不在声明的支持范围内**：`package.json` 的 `engines.dsh` 是 `>=0.2.3-alpha.1 <0.6.0-0`，而 `engines.dsh` 一旦声明就单独决定、`peerDependencies` 的 dsh 项被忽略（见 §12），`0.2.2-rc.5` 按 semver 低于下限。所以下面这条退化路径是**防御性代码**，不是必经路径；写的目的是：用户若自行放宽区间，整轮 `restrict` 会一直抛错，结果是「新禁的 server 根本没被挡住」，比丢掉陈旧名字糟得多。
-    - 退化路径的行为：一旦 `restrict` 因未知 `deny` 名字抛出，就改与**当前工具面**求交后重试一次，并把「这是严格代」记进 `AgentState.denyStrict`（识别方式是抛出来的是 `Error` 实例**且**消息里含 `names unknown` 这一子串——两代文案唯一共同的部分，抛非 `Error` 值时一律复抛；本插件只写 `deny`，所以这条抛错只可能来自 `deny` 校验；不是这个子串的错误一律原样上抛给 `落地失败` 兜底，绝不据此锁存标记）（**一次性置位、不回收**：误判的代价只是此后每轮多一次求交），此后每轮先求交再下发。
-    - 代价（只在这一代上）：暂时读不到工具面的 server 无法保持持续收窄——但**求交后为空时不下发**：空 `deny` 会释放旧层、让仍在隐藏集里的 server 的工具全部重新可见，比少收窄糟得多，所以这一情形**保留旧 layer 不重建**、`state` 一律不动，日志会明说。**这条只在隐藏集仍非空时成立**（`heldBackOnStrictHost` 的第三个判据）：策略解除到空集时，隐藏集为空是权威结论，这一轮要走「释放旧层」（`deny` 为空时 `applyMcpRestriction` 的 `install` 返回 `null`，`swap` 先释放旧句柄、再交出 `release: null` 的新句柄，见 `src/agent/seal.ts`）——**空数组绝不能进 `restrict`**——空数组因此到不了宿主，否则严格代宿主上关过的 server 永远回不来；同样，此时 prompt 段照常执行，说明文字当轮就撤。
-- 来源判定（0.2.1 源码核实）：`view(scope)` 里 `restrictableNames` 只收 global 与祖先层；`own` 层（直接注册在该 Agent 层上的工具）既不进 `restrictableNames`，又恒在 `visible` 里（0.2.3-alpha.3：`visible(scope)` 在 `dsh-tools/lib/index.js:591-605`，`names(scope)` 在 `:612-623`）。**preset 作用域挂载的 MCP 属祖先贡献，因此在可 restrict 之列**——这是 4.3 能把作用域内 MCP 纳入管理的前提；反过来，任何直接注册在 Agent 层上的工具都**关不掉**，遇到这种工具只能记入文档、不做开关。
-- **deny 的展开必须基于可收窄集**：用 `restrictableNamesOf(tools, agent)`（两代自适应，见 `src/inventory/mcp.ts`）把 server 名展开成当前真实工具名（`ServerRoster.expand`，名册自己持有工具面）。loader-only server 绝不进 deny 集，只做只读展示。
-  - **但「展开」与「保留」是两件事**：本轮展开只产出「此刻看得到的工具名」，上一轮已下发的名字不许因为这一刻看不到就被删掉（见 5.3）。0.4.x 把两者混在一起（`kept` 也要过 `restrictable`），工具面读短时会算出更小的 `deny`，于是「先挂新层、后撤旧层」把漏掉的那批工具短暂放开。
-  - **这个访问器在旧代是 private**：≤`0.2.3-alpha.2` 类型上只声明 `private view;`（0.2.3-alpha.3 的 `dsh-tools/lib/types/index.d.ts:53` 也只声明 `private viewing;`，`names` 同样不在 public 面上），public 面只有 `schemas(scope?)`；`schemas` 返回**可见**面，比 `restrictableNames` 多出「本层注册的工具」、少掉「被 restriction 挡住的工具」，两者语义不同，因此不能用它替代。≥`0.2.3-alpha.3` 换成 `names(scope).restrictable`（同样非 public）。本插件在**自有的、窄的**接口类型里把两代成员都声明为可选，运行时探测，不假设存在哪一代。替代口径（不推荐）：`restrict` 抛出的 `names unknown inherited tool(s) …; known inherited tools: …` 消息里列出了已知名，可以解析它——但那等于依赖错误消息文本，比依赖一个方法名更脆。
+  - **`deny` 的名字不做校验**（0.4.0-alpha.1：`dsh-tools/lib/index.js` 的 `restrict` 只对 `allow` 做 `const unknown = (allow ?? []).filter(...)`）。`deny` 只是「名字集合」，匹配时才用（`:395` 的 `filter.deny.has(name)`），因此挂着此刻不存在的工具名是**惰性**的：不抛错，只在同名工具重新出现时生效。这正是 5.3「deny 只增不减」的依据。
+- 来源判定（`0.4.0-alpha.1` 源码核实）：`names(scope).restrictable` 只收 global 与祖先层；`own` 层（直接注册在该 Agent 层上的工具）既不进 `restrictable`，又恒在 `visible` 里（`dsh-tools/lib/index.js` 的 `visible(scope)` 与 `names(scope)`）。**preset 作用域挂载的 MCP 属祖先贡献，因此在可 restrict 之列**——这是 4.3 能把作用域内 MCP 纳入管理的前提；反过来，任何直接注册在 Agent 层上的工具都**关不掉**，遇到这种工具只能记入文档、不做开关。
+- **deny 的展开必须基于可收窄集**：用 `restrictableNamesOf(tools, scope)`（读 `names(scope).restrictable`，见 `src/inventory/mcp.ts`）把 server 名展开成当前真实工具名（`ServerRoster.expand`，名册自己持有工具面）。loader-only server 绝不进 deny 集，只做只读展示。
+  - **但「展开」与「保留」是两件事**：本轮展开只产出「此刻看得到的工具名」，上一轮已下发的名字不许因为这一刻看不到就被删掉（见 5.3）。把两者混在一起（`kept` 也要过 `restrictable`）时，工具面读短会算出更小的 `deny`，于是「先挂新层、后撤旧层」把漏掉的那批工具短暂放开。
+  - **这个访问器不是公开面**：`names` 在 `0.4.0-alpha.1` 类型里仍是 `private`；公开的 `getRegistration` / `get` / `getAll` 只给可见面，比 `restrictable` 多出「本层注册的工具」、少掉「被 restriction 挡住的工具」，语义不同，不能替代。本插件在**自有的、窄的**接口类型里把候选成员声明为可选，运行时探测，不假设存在。
   - **兜底只有一条：`restrict()` 抛错时保持现状**。注意「即使过滤有偏差，`restrict` 也会在写入前抛错」只对 `allow` 成立。本插件只用 `deny`（见 `src/agent/mcp.ts`），`deny` 里的名字不校验，所以写进去的偏差**不会**被宿主拦下。真正拦住「多关/少关」的是本层的三条判据：展开只以可收窄集为准、保留只按隐藏集过滤、隐藏集只由策略决定。`restrict` 仍可能因为其他原因（例如本次写入的形状非法）抛错：插件捕获、记日志、**不宣称该 server 已关闭**，并在日志里写明是哪一轮、哪些名字——`restrict` 没有 UI 通道（面板只读策略文件，不显示落地状态），所以「宣告失败」的载体就是这条日志与不退的状态字段。
-- **不是所有 MCP 都能关**：能不能关取决于**该工具注册在哪一层**。`restrictableNames` 只收 global 与祖先层；**判据是「该名字注册在哪一层」，而不是「它是不是 MCP」，也不是「哪个插件装的」**。注意不要拿 `dsh-plugin-codegraph-project` 当「Agent 层注册」的例子 —— 它的 MCP **注册在根 ctx**，属 GLOBAL 层，**可关**；`lib/index.js:268` 的 `agent.ctx` 只用于会话记账，`lib/pool.js` 更是纯传输层客户端池、**不注册任何工具**（该包已从本机卸载，这几行按符号名复读）。仍然成立的部分：**直接注册在 Agent 自带那一层上的工具关不掉**，只能按**只读行**展示，文案说明「由当前会话自己的作用域注册，本插件无法屏蔽」。这一层的判据原文（0.2.3-alpha.3：`names(scope)` 在 `dsh-tools/lib/index.js:612-623` —— `:616` 的 `inheritedLayers` 用 `filter((layer) => layer !== own)` 把 **own 层排除在 `restrictable` 之外**，`:620` 的 `known` 才把 own 的名字补回来；`visible(scope)` 在 `:591-605` —— `:597` 的 `if (layer === own) continue;` 让 own 跳过 restriction 求交，`:602` 再把 own 的候选直接并入可见面）。**本机实例**：ACP 每会话 MCP（`dsh-acp/lib/index.js:216-218`，发布前挂载）、子 Agent 结构化输出工具（`dsh-subagent/lib/index.js:1091-1124`）。preset 作用域挂载的 MCP 属**祖先**贡献，仍可关 —— 那条「preset 挂到 agent 平面之后成了祖先贡献、于是子级 filter 静默失效」的历史注释在当前装机副本里 grep 不到（`grep -rn 'agent plane\|ANCESTOR' dsh-tools/lib/index.js` 无命中），因此这里只按 `visible`/`names` 的实际行为（`:591-605`、`:612-623`）复述，不复读旧注释。
+- **不是所有 MCP 都能关**：能不能关取决于**该工具注册在哪一层**。`restrictableNames` 只收 global 与祖先层；**判据是「该名字注册在哪一层」，而不是「它是不是 MCP」，也不是「哪个插件装的」**。注意不要拿 `dsh-plugin-codegraph-project` 当「Agent 层注册」的例子 —— 它的 MCP **注册在根 ctx**，属 GLOBAL 层，**可关**；`lib/index.js:268` 的 `agent.ctx` 只用于会话记账，`lib/pool.js` 更是纯传输层客户端池、**不注册任何工具**（该包已从本机卸载，这几行按符号名复读）。仍然成立的部分：**直接注册在 Agent 自带那一层上的工具关不掉**，只能按**只读行**展示，不渲染原因文案（见 7.1）。这一层的判据原文（0.4.0-alpha.1：`names(scope)` 在 `dsh-tools/lib/index.js:613-623` —— `:616` 的 `inheritedLayers` 用 `filter((layer) => layer !== own)` 把 **own 层排除在 `restrictable` 之外**，`:620` 的 `known` 才把 own 的名字补回来；`visible(scope)` 在 `:591-605` —— `:597` 的 `if (layer === own) continue;` 让 own 跳过 restriction 求交，`:602` 再把 own 的候选直接并入可见面）。**本机实例**：ACP 每会话 MCP（`dsh-acp/lib/index.js:216-218`，发布前挂载）、子 Agent 结构化输出工具（`dsh-subagent/lib/index.js:1091-1124`）。preset 作用域挂载的 MCP 属**祖先**贡献，仍可关 —— 那条「preset 挂到 agent 平面之后成了祖先贡献、于是子级 filter 静默失效」的历史注释在当前装机副本里 grep 不到（`grep -rn 'agent plane\|ANCESTOR' dsh-tools/lib/index.js` 无命中），因此这里只按 `visible`/`names` 的实际行为（`:591-605`、`:612-623`）复述，不复读旧注释。
 
-因此在实现上必须**逐名探测**，不得推断：读 `restrictableNamesOf(tools, scope)`（旧代 `view().restrictableNames`，新代 `names().restrictable`，两代都是非公开面，见下条）。**不能用「拿一个未知名字调 `restrict` 看它抛不抛」来探测这一行走开关还是只读**：`0.2.3-alpha.3` 起抛错只针对 `allow`，而探测一个行不行要拿**行自己的**工具名去试，那涉及 `allow` 语义之外的取舍，失败也分不清「这行不可收窄」与「这名字不存在」。要探，读 `restrictableNamesOf`。
+因此在实现上必须**逐名探测**，不得推断：读 `restrictableNamesOf(tools, scope)`（`names(scope).restrictable`，非公开面，见下条）。**不能用「拿一个未知名字调 `restrict` 看它抛不抛」来探测这一行走开关还是只读**：当前宿主抛错只针对 `allow`，而探测一个行不行要拿**行自己的**工具名去试，那涉及 `allow` 语义之外的取舍，失败也分不清「这行不可收窄」与「这名字不存在」。要探，读 `restrictableNamesOf`。
 
-  > 注意这里说的是**探测某行能不能收窄**，不是「`deny` 会不会被校验」。后者与宿主代数有关：`0.2.2` 线把 `allow` 与 `deny` 合并查未知名并抛 `tools.restrict() names unknown global tool(s)`，`0.2.3-alpha.3` 起只校验 `allow`。执行层正因此带一条按抛错判代的退化路径（见 5.3 与 §9 不变量 11），那条路径只服务声明范围内的防御，见 5.2 上一条。
+  > 注意这里说的是**探测某行能不能收窄**，不是「`deny` 会不会被校验」：当前宿主（0.4.0-alpha.1）`restrict` 只校验 `allow`，`deny` 里的名字不校验。
 
-**探测到不可收窄时的候选退化路是 agent 作用域的 `guard`（本插件未采纳，见 §9 不变量 26）**：`dsh-tools` 的 `guard(guard)` 文档原文是「Register a monotonic denial in the calling scope」（0.2.3-alpha.3：文案 `dsh-tools/lib/index.js:796`、方法行 `:800`；类型声明 `guard(guard: ToolGuard): () => void` 在 `dsh-tools/lib/types/index.d.ts:233`），即**按调用方作用域生效** ⇒ 在 `agent.ctx` 上注册只作用于该 Agent；判定由执行管线里的 `checkGuards(exec)` 汇总（同文件 `:808`）⇒ **agent 级 guard 确可生效**。注意能力差异，UI 必须如实告知：**`restrict` 遮的是模型可见列表，`guard` 只拦调用、不遮列表**。
+**探测到不可收窄时的候选退化路是 agent 作用域的 `guard`（本插件未采纳，见 §9 不变量 26）**：`dsh-tools` 的 `guard(guard)` 文档原文是「Register a monotonic denial in the calling scope」（0.4.0-alpha.1：类型声明 `guard(guard: ToolGuard): () => void` 在 `dsh-tools/lib/types/index.d.ts:260`，`checkGuards(exec)` 在 `:266`），即**按调用方作用域生效** ⇒ 在 `agent.ctx` 上注册只作用于该 Agent；判定由执行管线里的 `checkGuards` 汇总 ⇒ **agent 级 guard 确可生效**。注意能力差异，UI 必须如实告知：**`restrict` 遮的是模型可见列表，`guard` 只拦调用、不遮列表**。
 
 > 旁证（不属本设计范围，但直接影响上一条的写法）：`dsh-plugin-codegraph-project/lib/agent-tools.js:362-369`（该包已从本机卸载，只能按符号名复读）的注释称「经 `agent.ctx` 挂 guard 在 DSH 里不可达，所以只能用一个根 guard」。该说法**不成立**：它引用的症状是属性式 `ctx.tools` 缺 `inject` 时的报错，而 `agent.ctx.get('tools')` 是可达的（实测 `restrict` 成功），其上挂 `guard` 也按 `:800` 只作用于该 Agent（判定汇总在 `:808` 的 `checkGuards`）。该插件用根 guard 是**自选**，不是平台所迫。
 - **多次 restrict 是相交而不是替换**，所以每次变更必须 `dispose` 旧的 restriction 后再注册新的。
@@ -397,42 +398,42 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 
 ### 5.3 生命周期、差异更新与并发
 
-- **释放只做一次（`releaseOnce`）**：`agent/disposed` 会在本轮落地**途中**同步触发——`register` / `restrict` / `section` 内部就派发事件——宿主的处理函数立刻 `releaseState` 放掉上一轮的全部句柄并清空状态（宿主 disposer 本身是一次性的：`@deepseek-ai/cordis/lib/index.js:557-564` 的 `if (!runner.epoch) return …; runner.epoch = false`，二次调用是 no-op）；落地调用返回后，晚到分支又遍历本轮结果再放一遍（逐名维护下 `applied` 承接旧 Map，必然含上一轮的句柄）。**当前两代宿主的 disposer 自带一次性守卫**（`ctx.effect` 包装的 epoch 守卫，第二次调用直接返回），所以重复释放目前是 no-op——但那是宿主实现细节，不是可依赖的契约：`dsh-system-prompt` 的段落 undo 是 `registrations.splice(registrations.indexOf(registration), 1)`（`dsh-system-prompt/lib/index.js:492`），第二次调用 `indexOf` 得 `-1`，会删掉同层最后一项。因此 `src/agent/dispose.ts` 的 `releaseOnce` 用 `WeakSet` 在**调用侧**数一次：同一 disposer 第二次进来直接返回。插件层面 `releaseOnce` 的**调用点有 5 处**：`hooks.ts` 的 `releaseOne`（一个函数，被 6 处调用，覆盖 skill shadow / mcp restriction / prompt suppression 三种 label）、`mcp.ts` 的 `releasePrevious`，以及 `prompt.ts` 的三处（半注册回滚 / 组闭包 / `releasePrevious`）。`prompt.ts` 那三处的承重并不均等：**半注册回滚处的 `releaseOnce` 包装**是纯防御（句柄在回滚路径上只注册一次、不存在二次释放；把 `releaseOnce(release)` 换成裸调 `release(release)` 全量仍绿）——但**回滚调用本身不是防御**，删掉它 `tests/agent/prompt.spec.ts` 的「rolls back a half-registered round and rethrows」会红，那是另一件事，组闭包与 `releasePrevious` 互为冗余（任一层单独就能挡住重复释放；两层都改回裸调时由「releases a prompt section handle only once when disposal lands during a rebuild」变红）。`skills.ts` 的逐名 `release(name)` **有意例外**：它承诺「释放失败留在 `applied` 里下一轮重试」，而 `releaseOnce` 是先登记后调用（抛错后不会重试），套上去会把失败记成成功、封条再也撤不掉。
-- **段的入口守卫只保留必要那一条，其余是加固**：`applyRound` 进入 MCP 段前刚判过 `isActive()` 且中间没有 `await`，所以 MCP 段入口不再判（写了也测不出来）；prompt 段入口必须判——`agent/disposed` 可能在本轮 MCP 段落地途中到达，那时已经没有理由再往宿主注册段落（这一条有承重用例）。`applySkillPhase` 里给 `applySkillShadow` 的 `scoped.register` 包装守卫（`src/agent/hooks.ts:306-310`）、`applyRound` 里 **skill 段之后**那条 `if (!isActive())`、以及 `planRound` 之后的判断属**加固**：删掉它们全量仍绿，因为三段各自的晚到分支（skill / mcp / prompt）已经收尾；保留它们是为了在更早的位置止损，不是「改掉就会红」的必要条件。**例外**：`src/agent/hooks.ts:660`（`evaluate` 之后、`planRound` 之前那条）是承重的——删掉它，已 disposed 的 Agent 还会再读一次目录，「does not evaluate at all when the agent was disposed first」会红。承重与不可断言的完整清单见下一条 bullet（本段只说「为什么不判」；下一条按「加固 / 承重 / 不可断言」三段各自列全，**三段合起来才是全部**）。
+- **释放只做一次（`releaseOnce`）**：`agent/disposed` 会在本轮落地**途中**同步触发——`register` / `restrict` / `section` 内部就派发事件——宿主的处理函数立刻 `releaseState` 放掉上一轮的全部句柄并清空状态（宿主 disposer 本身是一次性的：`@deepseek-ai/cordis/lib/index.js:557-564` 的 `if (!runner.epoch) return …; runner.epoch = false`，二次调用是 no-op）；落地调用返回后，晚到分支又遍历本轮结果再放一遍（逐名维护下 `applied` 承接旧 Map，必然含上一轮的句柄）。**宿主 disposer 自带一次性守卫**（`ctx.effect` 包装的 epoch 守卫，第二次调用直接返回），所以重复释放目前是 no-op——但那是宿主实现细节，不是可依赖的契约：`dsh-system-prompt` 的段落 undo 是 `registrations.splice(registrations.indexOf(registration), 1)`（`dsh-system-prompt/lib/index.js:492`），第二次调用 `indexOf` 得 `-1`，会删掉同层最后一项。因此 `src/agent/dispose.ts` 的 `releaseOnce` 用 `WeakSet` 在**调用侧**数一次：同一 disposer 第二次进来直接返回。插件层面 `releaseOnce` 的**调用点有 5 处**：`hooks.ts` 的 `releaseOne`（一个函数，被 6 处调用，覆盖 skill shadow / mcp restriction / prompt suppression 三种 label）、`mcp.ts` 的 `releasePrevious`，以及 `prompt.ts` 的三处（半注册回滚 / 组闭包 / `releasePrevious`）。`prompt.ts` 那三处的承重并不均等：**半注册回滚处的 `releaseOnce` 包装**是纯防御（句柄在回滚路径上只注册一次、不存在二次释放；把 `releaseOnce(release)` 换成裸调 `release(release)` 全量仍绿）——但**回滚调用本身不是防御**，删掉它 `tests/agent/prompt.spec.ts` 的「rolls back a half-registered round and rethrows」会红，那是另一件事，组闭包与 `releasePrevious` 互为冗余（任一层单独就能挡住重复释放；两层都改回裸调时由「releases a prompt section handle only once when disposal lands during a rebuild」变红）。`skills.ts` 的逐名 `release(name)` **有意例外**：它承诺「释放失败留在 `applied` 里下一轮重试」，而 `releaseOnce` 是先登记后调用（抛错后不会重试），套上去会把失败记成成功、封条再也撤不掉。
+- **段的入口守卫只保留必要那一条，其余是加固**：`applyRound` 进入 MCP 段前刚判过 `isActive()` 且中间没有 `await`，所以 MCP 段入口不再判（写了也测不出来）；prompt 段入口必须判——`agent/disposed` 可能在本轮 MCP 段落地途中到达，那时已经没有理由再往宿主注册段落（这一条有承重用例）。`applySkillPhase` 里给 `applySkillShadow` 的 `scoped.register` 包装守卫（`src/agent/hooks.ts` 的 `applySkillPhase`）、`applyRound` 里 **skill 段之后**那条 `if (!isActive())`、以及 `planRound` 之后的判断属**加固**：删掉它们全量仍绿，因为三段各自的晚到分支（skill / mcp / prompt）已经收尾；保留它们是为了在更早的位置止损，不是「改掉就会红」的必要条件。**例外**：`src/agent/hooks.ts` 的 `drainAgent` 里 `evaluate` 之后、`planRound` 之前那条是承重的——删掉它，已 disposed 的 Agent 还会再读一次目录，「does not evaluate at all when the agent was disposed first」会红。承重与不可断言的完整清单见下一条 bullet（本段只说「为什么不判」；下一条按「加固 / 承重 / 不可断言」三段各自列全，**三段合起来才是全部**）。
 
   本节三类守卫按**失效形态**区分，不要互相套用（行号随重构漂移，按符号名复核）：
   - **加固**：删掉后全量测试仍绿。其中一部分同时是**类型守卫**——删掉后 `tsc --noEmit` 会报 `TS2345` / `TS18047` / `TS2322` / `TS2722`。它们不是死代码，不得当未使用代码清理。
   - **承重**：删掉会有具名用例变红，例如 `onCreated` 对畸形载荷的早退（「监听器绝不抛错」的第二道防线）、`evaluate` 之后 `planRound` 之前那条 `isActive()` 判断。
   - **不可断言**：失败形态不是具名的红，只能靠评审。实测三种：①**忙循环挂死**——打满 CPU、一条用例报告都不出，`testTimeout` 对它不生效（`vitest.config.ts` 有注记）；②**全绿且退出码 0**——`serial()` 把 `tail.then(operation, operation)` 退化成单 handler，日志里连 `unhandled` 都没有；③**`exit 1` 但零条 `×`**——只报 `Unhandled Error`、`Worker exited unexpectedly with signal SIGABRT`。
   - 条件字段（如 `asAgentLike` 只在 `cwd` 是字符串时才带上 `header.cwd`）不属于守卫：删掉会直接改变载荷形状，归类上没有取舍空间。
-- **没有执行步骤钩子**：Skill shadow 与 MCP restriction 都在 `agent/created` 一次性落地，之后由 `skills/change` / `tools/change` 差分维护。插件**不注册** `agent/pre-step`，也**不注册** `system-prompt/assemble`。
+- **没有执行步骤钩子**：Skill shadow 与 MCP restriction 都在 `agent/created` 一次性落地，之后由 `skills/change` / `tools/change` / `session/event` 的 `workspace-root/change` 触发重落地。插件**不注册** `agent/pre-step`，也**不注册** `system-prompt/assemble`。
   - Skill 侧为什么不需要 pre-step：模型可见的技能目录不是 system-prompt 段，而是 `agent/pre-step` 阶段现算并注入的一条 **user 消息**（`dsh-tool-skill/lib/index.js:939-969`，`:949` 用 `snapshot().skills.filter(isModelInvocable)` 过滤，`renderCatalogMessage` 定义在 `:971`）。只要 shadow 在**该步开始之前**已在册（`agent/created` 一次性落地 + `skills/change` 增量维护），目录消息里就不会出现它——不需要在 pre-step 里抢注，也就避免了「注册晚于 `next()` ⇒ 固定晚一步」的坑。
   - MCP 侧为什么不需要 assemble：见 5.2 的挂点论证。
-  - 两侧都从事件载荷拿到 Agent，`cwd` 取 `agent.session.header.cwd`（`dsh-agent/lib/types/index.d.ts:44-60` 保证会话建立时已快照）。取到后先过一道 `cwdOf`：**缺失、空串或全空白一律当「没有工作区」**（判空用 `trim()`，返回值仍是原值——`'/proj '` 这种带尾随空格的真实目录不能被 trim 掉指向；这半边有定向用例：`tests/agent/hooks.spec.ts` → 「passes a path with a trailing space through untouched, instead of trimming what it reads」，把返回值改成 `cwd.trim()` 只红它一条）。注意两条路径的处置不同：**`agent/created` 那一轮整轮跳过**（`src/agent/hooks.ts:721-729`：该分支先 `deps.states.ensure(agent)` 建 state，再打一条「缺少 cwd，跳过落地」就返回 —— 那时还没有可信的工作区，连全局黑名单也不落地；**建 state 是这一步的一部分**，只有进了 `AgentStates`，`skills/change` / `tools/change` 才会把它送进 `drainAgent`，下面那句早退才可能执行），**此后每一轮按「只有全局策略」求值**（`src/agent/hooks.ts:133` 的 `if (cwd === null) return { global: global.policy, workspace: null }`）。**空串/空白串都不能当路径传下去**——策略侧 `loadWorkspace('')` 会 `join('', '.dsh-scope.json')` 解析到进程当前目录，凭空读进一个别人的工作区策略；清单侧同理，宿主的 `dsh-skill-filesystem/lib/index.js:162` 判 `cwd !== void 0`、`:163` 的 `findProjectRoot(resolve(cwd), …)` 会把空串解析成进程当前目录。所以**两侧都省略 `cwd` 字段**（`src/inventory/skills.ts:130-132`、`src/agent/skills.ts:104`/`:126`、`src/routes/handlers.ts` 的 `buildWorkspaceView` 空则用 `EMPTY_WORKSPACE_POLICY` 且 `policyPath: ''`）（`tests/agent/hooks.spec.ts` → 「treats an empty cwd as no workspace, instead of reading some other root」）。
+  - 两侧都从事件载荷拿到 Agent，工作目录由 `workingDirectory.get(session)` 同步读取（取不到服务或为空时退回 `agent.session.header.cwd`）。取到后先过一道 `cwdOf`：**缺失、空串或全空白一律当「没有工作区」**（判空用 `trim()`，返回值仍是原值——`'/proj '` 这种带尾随空格的真实目录不能被 trim 掉指向；这半边有定向用例：`tests/agent/hooks.spec.ts` → 「passes a path with a trailing space through untouched, instead of trimming what it reads」，把返回值改成 `cwd.trim()` 只红它一条）。注意两侧的处置相同：**`agent/created` 也 `await` 落地**（`src/agent/hooks.ts` 的 `onCreated` 缺 cwd 时只记一条警告，仍把这次请求排进落地链），每轮按「只有全局策略」求值（`src/agent/hooks.ts` 的 `evaluate` 里 `if (cwd === null) return { global: global.policy, workspace: null }`）——不留下不 `await` 的旁路，否则首次装配会读到未过滤的目录（见上一条的创建期屏障）。**空串/空白串都不能当路径传下去**——策略侧 `loadWorkspace('')` 会 `join('', '.dsh-scope.json')` 解析到进程当前目录，凭空读进一个别人的工作区策略；清单侧同理，宿主的 `dsh-skill-filesystem/lib/index.js:162` 判 `cwd !== void 0`、`:163` 的 `findProjectRoot(resolve(cwd), …)` 会把空串解析成进程当前目录。所以**两侧都省略 `cwd` 字段**（`src/agent/lookup.ts` 的 `makeLookup` 在 `cwd` 为 `null` 时不带该字段、`src/routes/handlers.ts` 的 `buildWorkspaceView` 空则用 `EMPTY_WORKSPACE_POLICY` 且 `policyPath: ''`）（`tests/agent/hooks.spec.ts` → 「treats an empty cwd as no workspace, instead of reading some other root」）。
 - **首次落地点 = `agent/created`**：在这里把两级策略（3.7）算成隐藏集并落地；此后每次策略保存都对**活跃 Agent 重新落地**，自下一回合装配起生效。
   - **创建期屏障（不得改成 `void`）**：`onCreated` 必须 `await requestAgentApply(state, 'agent/created')`。宿主 `dsh-agent` 的 `announce()` 是 `await ctx.serial(carrier, 'agent/created', …)`，监听器返回的 Promise 就是「落地早于首次装配」的唯一屏障。改成 `void` 之后实测出现：会话创建立即放行 → 宿主首个 `agent/pre-step` 读到**未过滤的完整目录**（150 条）→ 后台过滤落地 → 宿主发现 digest 变化，再注入一份整份替换的目录（7 条）。模型上下文里于是同时留下两份互相矛盾的清单，且第一回合实际可调用的范围是错的。真实会话记录里 34 个会话出现过这种「≥100 条 → ≤20 条」的跳变，13 个会话首条目录即全量。
   - 空白会话（7.2 的主用法）**已有 live Agent**：`session.create` 时就建 Agent，所以不能在 `agent/created` 之后就把策略当成不可变 —— 那样 chip 里保存的策略对它自己那个会话不生效。改为「保存即重新落地」后，空白会话的**首个回合**即按新策略装配。
   - 落地的对象是**活跃 Agent 的枚举结果**（`agents.list()`，`dsh-agent/lib/types/index.d.ts:365`）；子 Agent 是否也算「同会话」需按 `isOwnedBy` 过滤（`dsh-agent/lib/types/index.d.ts` 里没有 `roots()`），这一点**尚未实测**（见 11 节）。
-- 状态与调度：`AgentStates` 实例持有的 `Map<agentId, AgentRecord>`，一条记录 = `{ state, chain, schedule }`：状态（`{ agent, policy, skillShadows, mcpSeal, promptSeal, mcpDeny, mcpHidden, denyStrict }`，字段名 `policy` 是**最近一次读到的**策略、不是不可变快照）、该 Agent 的串行链、以及 `{ applying, pending, disposed, inFlight }` 调度标记。三者同生共死，**摘除只走 `take` / `takeAll`**（`Map.delete` 只出现在这两个方法里）：分成三张表时「释放时删哪几张、清零哪些字段」要在 `agent/disposed` 与插件卸载两个出口各写一遍，漏一张的行为是「下一轮为已释放的 Agent 重装封条」，只在时序上偶发。落地入口 `requestAgentApply` 收的是**记录**而不是状态，所以「已摘除的记录」根本拿不到，这一路结构上不会复活已释放的 Agent。**句柄而非「key + dispose」两个字段**：`Seal = { key, release: (() => void) | null }`，`release: null` 表示「这一轮没有要装的东西」但 key 已知（隐藏集为空）。只把句柄置 `null` 会把「已知的空状态」退化成「尚未装配」，于是每轮都判定有变化、每轮重装——实测自激到 worker OOM（`SIGABRT`，见 5.3 末的预算说明与 `tests/agent/seal.spec.ts` 的「releases the previous seal but keeps the key when there is nothing to install」）。四个集中点分别承重：
+- 状态与调度：`AgentStates` 实例持有的 `Map<agentId, Map<scope, AgentRecord>>`，一条记录 = `{ state, chain, schedule, creation? }`：状态（`{ agent, policy, skillShadows, mcpSeal, promptSeal, mcpDeny, mcpHidden, lastLookup, lastPolicyCwd, onDemandServers }`，字段名 `policy` 是**最近一次读到的**策略、不是不可变快照；`lastLookup` 是最近一轮 `lookupOf` 解析出的位置 `{ cwd, host }`，`workspace-root/change` 同时比较此位置和策略目录 `lastPolicyCwd`，防止远端位置不变时漏读本地策略）、该 Agent 的串行链、以及 `{ applying, pending, disposed, inFlight }` 调度标记。创建期间的 `creation` 记录等待人数、最新取消信号、已用扫描次数和重试状态，跨 HMR 保留，最后一个创建监听器退出时清理。状态、串行链与调度标记同生共死，**摘除只走 `take` / `takeAll`**（`Map.delete` 只出现在这两个方法里）：分成三张表时「释放时删哪几张、清零哪些字段」要在 `agent/disposed` 与插件卸载两个出口各写一遍，漏一张的行为是「下一轮为已释放的 Agent 重装封条」，只在时序上偶发。落地入口 `requestAgentApply` 收的是**记录**而不是状态，所以「已摘除的记录」根本拿不到，这一路结构上不会复活已释放的 Agent。**句柄而非「key + dispose」两个字段**：`Seal = { key, release: (() => void) | null }`，`release: null` 表示「这一轮没有要装的东西」但 key 已知（隐藏集为空）。只把句柄置 `null` 会把「已知的空状态」退化成「尚未装配」，于是每轮都判定有变化、每轮重装——实测自激到 worker OOM（`SIGABRT`，见 5.3 末的预算说明与 `tests/agent/seal.spec.ts` 的「releases the previous seal but keeps the key when there is nothing to install」）。四个集中点分别承重：
   - `skillShadows: Map<name, dispose>` —— 当前**逐名**生效的封条；这是 Skill 侧的唯一真相，没有「整组 key」。
-  - `mcpDeny: Set<toolName>` —— 上一轮真正下发过的 deny 名单；`mcpSeal.key` = `${hiddenMcps.join(',')}|deny=${deny.join(',')}`（`mcpSeal.release` 是工具掩码的释放句柄），`mcpHidden` 是上一轮的隐藏 server 名单。三者分工：`mcpDeny` 供下轮并集保留（只增不减），`mcpSeal.key` 决定这一轮是否重建层，`mcpHidden` 则保证任何一轮读空都不许悄悄放开已关的 server。`mcpHidden` 还有第二个作用：它是 server 名册（`roster`）的**持久记忆**——名册三路里的「上轮已隐藏」那一路，就是读它；删掉这一路，短读拼不出 server 名时藏起来的名字会从名册消失、`deny` 随之收窄。
+  - `mcpDeny: Map<toolName, serverName>` —— 上一轮真正下发过的 deny 名单及对应的 server；`mcpSeal.key` = `${hiddenMcps.join(',')}|deny=${deny.join(',')}`（`mcpSeal.release` 是工具掩码的释放句柄），`mcpHidden` 是上一轮的隐藏 server 名单。三者分工：`mcpDeny` 供下轮并集保留（只增不减），`mcpSeal.key` 决定这一轮是否重建层，`mcpHidden` 则保证任何一轮读空都不许悄悄放开已关的 server。`mcpHidden` 还有第二个作用：它是 server 名册（`roster`）的**持久记忆**——名册三路里的「上轮已隐藏」那一路，就是读它；删掉这一路，短读拼不出 server 名时藏起来的名字会从名册消失、`deny` 随之收窄。
   - `promptSeal` —— `key` 只取 server 名列表（不含 deny 展开），`release` 是段落覆盖的释放句柄。
-  - `denyStrict` 是一次性置位的**代际标志**（初值 `false`）：宿主若校验 `deny` 里的名字（`0.2.2` 线），第一轮收窄会抛错，捕获后置位，此后每轮先与当前工具面求交再下发。它不影响 `deny` 的并集语义（并集照旧只增不减），只决定「下发前是否先求交」。
-  - 已删字段：`AgentState` 上的 `lockedAt` / `live` 只为「已装配」文案存在，而该文案已被 7.3 改写为不变量（路由响应里的 `live` 是另一件事，见不变量 24）。
-- 每次触发（`agent/created`、保存策略、`skills/change`、`tools/change`）：读两级策略（见 3.7）→ 用该次读到的策略与**当前清单**算一份 `RoundPlan`（隐藏集来自 `deniedNames`——它**不对清单求交**；求交那份 `hiddenNames` 只服务面板展示，执行层不调它）（`deniedSkills` / `presentSkills` / `hiddenMcps` / `toolNames` / `roster`）→ **逐名**收敛，而不是「算 key 再整组重建」。**策略本身不再冻结**：每次触发都重读，被固定的是「同一个回合内不变」。
-  - 为什么放弃「整组 key」：0.4.x 把隐藏集定义成「策略 ∩ 当前清单」，清单在目录重扫期间会缩水，于是目标集缩水 ⇒ 整组释放 ⇒ 按残缺清单重贴。这条路径上出现过真实事故（catalog 149 → 37，137 个封条一起消失，遮蔽失效 7 分 44 秒，UI 无异常）。**清单只决定「能不能贴」，不决定「要不要撤」**。
+- 每次触发（`agent/created`、保存策略、`skills/change`、`tools/change`、`session/event` 的 `workspace-root/change`）：读两级策略（见 3.7）→ 用该次读到的策略与**当前清单**算一份 `RoundPlan`（隐藏集来自 `deniedNames`——它**不对清单求交**；求交那份 `hiddenNames` 只服务面板展示，执行层不调它）（`deniedSkills` / `presentSkills` / `hiddenMcps` / `lookup` / `roster`）→ **逐名**收敛，而不是「算 key 再整组重建」。**策略本身不再冻结**：每次触发都重读，被固定的是「同一个回合内不变」。
+  - 为什么放弃「整组 key」：若把隐藏集定义成「策略 ∩ 当前清单」，清单在目录重扫期间会缩水，于是目标集缩水 ⇒ 整组释放 ⇒ 按残缺清单重贴。这条路径上出现过真实事故（catalog 149 → 37，137 个封条一起消失，遮蔽失效 7 分 44 秒，UI 无异常）。**清单只决定「能不能贴」，不决定「要不要撤」**。
   - **Skill 侧：逐名维护，两类动作分开**。①**释放**的唯一理由是「这个名字离开了 `deniedSkills`」（策略解除）；②**注册**只在「`deniedSkills` 里有、`presentSkills` 里也有、`applied` 里没有」时发生，`presentSkills` 变短不触发任何释放。调用方只在快照自报完整时才进入本函数（不完整的轮次在上一段就整轮放弃），所以这里没有「不完整」这个输入。释放失败的名字**留在 `applied` 里**下轮重试——删掉它会被同名注册的空 disposer 静默丢弃。**注册失败只跳过那一个名字**（记一条警告，其余照贴）：若上抛，本轮 `applied` 整张丢掉，已贴好的封条不在状态里，下一轮对同层重名只能拿到空 disposer（先到先得），遮蔽从此静默退化（`tests/agent/skills.spec.ts` 的「skips the one name the host refuses to register, and keeps the rest of the round」）。**「跳过」不是「放弃」**：注册失败、`skills.get` 抛错、注册表给不出定义（`definition === undefined`）这三条路都只跳过当前这一轮，下一轮照样再试一次——写成「记住失败名字、以后不再注册」时其余断言全部成立。三条路各有一条单元层用例：注册失败 → `tests/agent/skills.spec.ts` 的「retries a name the host refused to register, instead of giving up on it forever」（轮级再由 `tests/agent/hooks.spec.ts` 的 `registerAttempts` 抓一次，`ghost` ≥2 次、`demo` 恰 1 次）、`skills.get` 抛错 → 「retries a name whose definition could not be read, instead of giving up on it」、`definition === undefined` → 「retries a name the registry only later learns how to describe」（后两条各自独立承重：只把其中一条路写成永久放弃，另一条的用例仍绿）。
   - **读定义与注册必须分成两段，不要写回逐名交错**：先把本轮缺的定义全读完，再统一注册。宿主的 `register()` 每落一条都会 `invalidateCache()`——`revision += 1` **并且清空整个 `collectCache`**（`dsh-skill/lib/index.js` 的 `new ScopedLayers(..., () => this.invalidateCache())` 与 `invalidateCache`），而 `collect()` 的缓存键含 `revision`。逐名交错（取一条 → 立刻注册一条）会让**每一次** `get()` 都 miss，`collectFresh` 重扫全部 skill 根并逐条重读 `SKILL.md`、重解析 frontmatter，N 个封条 = N 次全盘扫描；这段又整个压在 `agent/created` 里（宿主 `announce()` await 该监听器）⇒ 新建会话被拖住。实测（227 条 catalog、137 个封条）：逐名交错 2212ms，两段式 63-99ms，稳态轮（零次 `get`）24-30ms。两段式不改任何语义：仍在 `denied ∩ present ∖ applied` 上读、仍逐名 try/catch、仍不因清单变短释放；代价只是本轮的定义副本同时驻留（137 份 × 平均 6KB）。
-  - **不按「快照里没有这个名字」释放（曾经试过，已删）**：封条本身就是 agent 层的一条 runtime skill，宿主 `snapshot()` 按名字去重、最近层胜出，留下的正是这条封条行 ⇒「快照里还有没有它」永远为真，缺席计数永远 +1 不到，那条「连续两次完整缺席就回收幽灵封条」的路径在生产上**不可达**。删掉后的已知限制：原件被用户删掉、策略仍禁用时，封条会一直留着，用户仍可用 `/name` 点名调用那份定义副本；把关掉的那一项从策略里移开即释放。
+  - **不按「快照里没有这个名字」释放**：封条本身就会在 agent 层提供同名 skill，宿主 `snapshot()` 按名字去重、最近层胜出，留下的正是这条封条行 ⇒「快照里还有没有它」永远为真，缺席计数永远 +1 不到，那条「连续两次完整缺席就回收幽灵封条」的路径在生产上**不可达**。原件被删而策略仍禁用时，封条一直保留。支持 `registerProvider` 的宿主在找不到同名原件时禁用手动调用。只有仅支持 `register` 的旧服务仍可用 `/name` 调用副本。解除策略即释放。
   - **不变量守卫**：一轮结束后，若某个名字「策略仍禁、清单仍列、上一轮有封条、这一轮没了」，记 `遮蔽不变量被破坏` 警告并列出前 10 个名字。这条只为「实现回归」报警，正常路径不会触发；逐名维护下它的判据与释放条件互斥，**结构上不可达，因此没有（也不可能有）用例**——它是一颗哨兵，不是保修的断言。
   - **实现按三段切开**：`applyRound` 只是编排者，`applySkillPhase` / `applyMcpPhase` / `applyPromptPhase` 各自返回本轮是否落了东西，外层按「任一段落了就再跑一轮」汇总。三段共用 `applyRound` 内的同一条 `serial()` 链（只保证**本轮**三段先后；跨轮、跨事件的串行由外层 `chainFor(agentId)` 负责——**不要把 `chainFor` 传进 `applyRound`**，那会把三段排到自己后面而自锁），失败语义各自独立（技能侧只 warn、MCP 侧可 rethrow、prompt 侧必抛），所以**不要再合回一个函数**——「一段的失败把另一段的状态也带走」正是缩径的来源。
   - **MCP 侧：deny 只增不减，按 `mcpSeal.key` 重建**。新 deny = 本轮展开结果 ∪ 上轮仍在隐藏集里的名字，因此只有「策略解除」（隐藏集里不再有这个名字所属的 server）才会让它变小；可收窄集读到空集不算解除，见本节末的「空集」口径。restriction 是「相交」语义，重复注册会叠加出错误的交集，所以每轮先挂新层、**再**撤旧层（顺序不能反：反过来会在「已撤旧层、未挂新层」的窗口里让被禁工具全部可见，缩径的同型风险；`tests/agent/mcp.spec.ts` 的「keeps the old restriction alive when the new layer cannot be registered」把顺序钉住）；写入本身会触发 `tools/change`，key 未变时必须早退（否则自激）。
-  - **两个通道的句柄交接协议只有一处实现**：`src/agent/seal.ts` 的 `swap({ previous, key, install })`——同 key 复用 → `install` 返回 `null` 表示空集即释放 → 先装新后放旧 → 装失败不动旧句柄（旧层继续有效）。`applyMcpRestriction` / `applyPromptSuppression` 只交「怎么装」的适配器（前者一次 `restrict`、后者每 server 两段），装到一半的自回滚留在 prompt 通道自己那段（异常抛出去后调用方拿不到句柄）。**不要在两个通道里各写一份**：这四条顺序会被只改一处的改动打破，而破坏方式是「被隐藏的能力在窗口内重新可见」，测试很难抓到。
+  - **两个通道的句柄交接协议只有一处实现**：`src/agent/seal.ts` 的 `swap({ previous, key, install })`——同 key 复用 → `install` 返回 `null` 表示空集即释放 → 先装新后放旧 → 装失败不动旧句柄（旧层继续有效）。`applyMcpRestriction` / `applyPromptSuppression` 只交「怎么装」的适配器（前者一次 `restrict`、后者每 server 一段），装到一半的自回滚留在 prompt 通道自己那段（异常抛出去后调用方拿不到句柄）。**不要在两个通道里各写一份**：这四条顺序会被只改一处的改动打破，而破坏方式是「被隐藏的能力在窗口内重新可见」，测试很难抓到。
   - **为什么并集里不许再过滤 `restrictable`**：过滤等于「这一刻看不到就不 deny」，而读短（`tools/change` 期间只读到一部分工具）正好制造这种假象 ⇒ `deny` 变小 ⇒ 重建层 ⇒ 漏掉的那批工具在窗口内重新可见。`kept` 只按**隐藏集**过滤（`ServerRoster.keptOf` 判它属不属于仍被隐藏的 server；解析不出来就当「不属于」，因为 `deny` 里只会有 `mcp__<server>__<tool>` 形状），不按当前工具面过滤。代价是层里可能挂着此刻不存在的工具名（惰性、无害，见 5.2）；收益是工具回来时不必等一轮重建就已经被挡住。
-- 复验：Skill 侧只要本轮有生效封条（`applied.size > 0`）就用一次全新的 `snapshot({ scope: agent, cwd })` 复验（生产路径恒传 `verifyStillVisible: true`），因此**不变轮次也会复验**（`tests/agent/hooks.spec.ts` 的「re-verifies through the host scope even on a round that changes nothing」把这条钉住）；若仍有被禁 Skill 可见，则**记 warning 并保留其余生效项**，不回滚、不抛错；复验读快照本身抛错（宿主抖动）同样只记一条警告，封条照常留在这轮的结果里（`tests/agent/skills.spec.ts` 的「keeps the seals when the verification snapshot itself throws」）。「回滚 + 抛 `dsh-skill-scope: failed to hide skill \"<name>\"`（fail-closed）」设计已废弃：它要求抛错只出现在**非 `agent/created`** 的路径上（见 5.2 的 fail-open 硬约束），而落地路径无法可靠区分，抛错落到 `onCreated` 的 catch 就会 fail-open ⇒ 一个 Skill 都关不上。
+- 复验：Skill 侧只要本轮有生效封条（`applied.size > 0`）就复验。新增或释放封条后使用全新的 `snapshot(input.lookup)`。稳态轮的两次扫描都用于取清单时，新增遮蔽仍同步落地，写后复验使用下一次请求取得的首份完整快照，不追加定时扫描。首次读取不完整或位置变化导致重试时，若封条没有变化，则用重试取得的完整清单复验，避免额外扫描。其他轮次单独读取快照（生产路径恒传 `verifyStillVisible: true`），因此**不变轮次也会复验**（`tests/agent/hooks.spec.ts` 的「re-verifies through the host scope even on a round that changes nothing」把这条钉住）；若仍有被禁 Skill 可见，则**记 warning 并保留其余生效项**，不回滚、不抛错；复验读快照本身抛错（宿主抖动）同样只记一条警告，封条照常留在这轮的结果里（`tests/agent/skills.spec.ts` 的「keeps the seals when the verification snapshot itself throws」）。
 - 清单不完整（`snapshot().complete === false`，例如 watcher 启动失败）时，**不改变**当前生效状态，并记录警告；不把「不完整」当成「已关闭」。逐名维护下这条就是 `planRound` 里那句 `return null`：**整轮不落地**（连策略解除也推到下一轮），因为残缺清单既不能当「谁还在」的依据，也不该让「策略解除」在残缺视野下发生；`applySkillShadow` 因此只接受完整快照，没有 `complete` 形参。可收窄集读不到（`restrictableNamesOf` 返回 `null`）时同样整轮放弃，旧 restriction 保持原样；读到**空集**（`Set()`）不是「读不到」——那是一个合法结论，只是此刻确实没有可收窄的工具，求值照常（`deny` 仍按并集保留，不因此缩小）。 同轮内只**立即重读一次**（`drainAgent` 的 `retriedUnreadable`），避免 `agent/created` 被持续读不全的 provider 永久挂起；重读仍不全就等下一次通知。**上面两条放弃路径（清单不完整、可收窄集读不到）共用这一份单次预算**（这两条用例的失败信号是 worker OOM/abort，不是一条可读的红——预算被改成「无限重读」时 hooks.spec 的 worker 会 `SIGABRT`，整跑 exit 1 但没有指名断言）：同一次 `drainAgent` 里只重读一次，不论先碰到哪一条——否则一个「清单完整但工具面读不到」的 provider 会绕开预算继续挂住创建（`tests/agent/hooks.spec.ts` 的「retries a round whose tool face cannot name a single restrictable tool, exactly once」与「shares one re-read budget between an incomplete inventory and an unreadable tool face」各钉一半：前者钉次数，后者钉「两条原因共用同一份预算」这一组合——注意它**不是独立承重点**：`planRound` 只返回 `null`、不报告放弃原因，构造不出「只给清单不完整、或只给工具面一次预算」这类变异，能表达的变异都会连带杀掉前一条）。名册读失败是**第三条**、但它不是放弃路径：生产实现的 `configuredServers()` 两路各自 `try/catch`、只读短不抛错，`planRound` 里那层 `try/catch` 只是防御，命中时按「名册为空」继续，靠 `state.mcpHidden` 与策略名前缀两路维持隐藏集（`tests/agent/hooks.spec.ts` 的「still seals skills and keeps the restriction when the roster read throws」）。
-- teardown：插件卸载时 `ctx.effect` 注销四个订阅，并用一次 `takeAll` 取走全部记录、逐条释放；每个 Agent 结束时 `agent/disposed` 用一次 `take` 取走它的记录再释放 shadow、restriction 与 prompt 段落覆盖（覆盖层一旦撤掉，宿主原文自动回到可见链上）。两条出口都是「先取走记录、再释放」，所以不存在「释放了一半、表里还留一条」的中间态；disposer 调用统一包 `try/catch`，失败只记日志。
-- 观测口：`AgentStates.inspect(agentId)` 交 `AgentInspection`（`{ agent, policy, sealedSkills, mcpKey, deniedTools, hiddenMcps, promptKey, denyStrict }`，由纯函数 `inspectAgent` 投影）。**测试与将来任何观测入口只读这个投影，不读 `state` 字段**：字段改一次名，改的是一处函数而不是几十处断言。投影里 `null` 一律表示「尚未装配或已释放」，空串/空数组表示「已装配但这一轮没东西要装」——两者必须能分开，`mcpKey` 的 `''` 与 `null` 之差就是「已知的空的」与「还不知道」（见 5.3 的自激重装教训）。
+- 稳态扫描预算耗尽且最后一次读取失败时，尚未得到读取机会的并发策略保存或配置更新在同一 in-flight Promise 内另起稳态批次（每批最多两次）。普通清单通知不追加预算。创建期扫描预算以 `agent/created` 监听器返回为界，最多四次。注册后复验仍取新快照；注册引发的通知可在同一作用域、位置和取消信号下复用这次复验结果一次。后续技能变更、读取失败或清单不完整会使它失效。前三次扫描均失效时，第四次仍在创建返回前完成遮蔽，写后诊断延至创建返回后。若预算已用尽且最近清单完整，后续通知与目录变化仍在创建返回前重新求值并刷新工具面，逐名查询尚缺的策略项，不再请求全量快照。本地和远端补查在支持 collect 的宿主上共用一次目录发现，仅限当批 get。收到外部 `skills/change` 后，即使只解除限制也要检查补查结果的完整性。补查清单不完整时保留已有遮蔽。若复验失败时并发收到 `tools/change` 且扫描预算已耗尽，工具通知仅按已经生效的隐藏名单追加新工具的 deny，不读取新策略来解除已有限制。会话销毁或新一轮接管后跳过过期诊断。
+- HMR 交接表按 Cordis 根上下文隔离，以宿主 Agent 对象本体为键。旧实例停止接收新请求，已开始的阶段可提交句柄。若首次创建仍在等待，接管前由旧实例继续完成首次落地，发生接管后创建监听器继续等待新实例落地。新实例沿用记录与串行链，替换调度标记。Agent 身份不变但宿主替换了 skills、tools 或 systemPrompt 的底层 `layers` 时，先在新注册表安装，再释放旧句柄。清单读取期间更换注册表会丢弃旧计划，复验缓存也只在原注册表复用。新表暂缺仍禁用的同名技能时保留旧句柄，切回旧表时复用，释放失败下轮重试。成功枚举后释放未被接管的记录。仍在存活名单中但暂时无法读取的对象保留交接记录，下次通知重试。枚举失败后，保存、清单变动或工作目录事件会重试枚举。暂存的句柄仍由 Agent 销毁或普通卸载回收。同 id 的新对象重新安装全部限制，新旧对象可同时持有各自的记录直至销毁。销毁时按宿主对象身份核对，旧对象迟到的事件不会释放新对象的句柄。
+- teardown：插件普通卸载时 `ctx.effect` 注销五个订阅（含 `session/event`），并用一次 `takeAll` 取走全部记录、逐条释放；每个 Agent 结束时 `agent/disposed` 用一次 `take` 取走它的记录再释放 shadow、restriction 与 prompt 段落覆盖（覆盖层一旦撤掉，宿主原文自动回到可见链上）。两条出口都是「先取走记录、再释放」，所以不存在「释放了一半、表里还留一条」的中间态；disposer 调用统一包 `try/catch`，失败只记日志。
+- 观测口：`AgentStates.inspect(agentId)` 交 `AgentInspection`（`{ agent, policy, sealedSkills, mcpKey, deniedTools, mcpDeny, hiddenMcps, onDemandServers, promptKey }`，由纯函数 `inspectAgent` 投影）。**测试与将来任何观测入口只读这个投影，不读 `state` 字段**：字段改一次名，改的是一处函数而不是几十处断言。投影里 `null` 一律表示「尚未装配或已释放」，空串/空数组表示「已装配但这一轮没东西要装」——两者必须能分开，`mcpKey` 的 `''` 与 `null` 之差就是「已知的空的」与「还不知道」（见 5.3 的自激重装教训）。
 - 并发：插件内所有 Skill registry 操作、`restrict` 调用与策略文件读改写走同一条 promise 链；跨进程的读-改-写由 `withFileLock` 兜（见 3.6）。**请求合并**用 per-Agent 的 `inFlight: Promise | null`：已有 drain 在跑时，调用方共享同一个 Promise（等的是「本轮真正结束」），`pending` 只标记「本轮结束后还要再来一轮」。若直接 `Promise.resolve()` 提前返回，等于告诉调用方「等过了」，而它请求的那次过滤还没发生——这是创建期竞态的另一半。**「提前返回」这半边是可断言的**：把 `return running` 改成 `Promise.resolve()`，`tests/agent/hooks.spec.ts` 的「shares the in-flight application with a concurrent request instead of resolving early」干净红一条（它把 `snapshot` 卡住再断言 `secondFinished === false`，不依赖超时）。**「不共享」那半边不可断言**：改成各跑各的之后 `do/while` 会在已结算的 Promise 上打转、自激重建，实测形态是**静默挂死**——全量跑到 25 个文件、`tests/agent/hooks.spec.ts` 一条报告都不出，worker 97–100% CPU（RSS 恒定约 100 MB），只能靠外部超时杀掉（`--testTimeout` 不起作用，定时器排不上）。若连 `drainAgent` 入口的 `applying` 守卫一并去掉，则全量全绿（当时 526 条，现 537 条）、完全不可观测。**单独去掉那条 `applying` 守卫也全绿**——它自己没有用例，只在与「共享 `inFlight`」同时存在时才决定「挂死还是静默」 ⇒ 这半边只能靠代码评审守住。注意这与「提前返回」的干净红不是一回事；而**单独**去掉 `schedule.applying` 那半边是全绿的（见本节末尾的分类）。
 
 ### 5.4 Prompt 侧：顶掉被隐藏 server 的说明段落
@@ -447,20 +448,20 @@ inner.systemPrompt.section({
 })
 ```
 
-闭包拿不到 `scope`，宿主因此**无法按 Agent 过滤**这段文字：只要连接成功，它每轮都进 prompt，与被隐藏的工具名一起成为「可以调用 `mcp__stitch__*`」的错误指引。同理，on-demand 的目录段落 `mcp:<server>:tools` 的 `text: ({ scope }) => catalog(scope)` 虽然**拿到了** `scope`，但它过滤的是「工具是否可见」，工具被 `restrict` 掉之后会自己变空串 —— **这一段宿主能自己处理，本插件不需要干预**。真正残留的是正文段。
+闭包拿不到 `scope`，宿主因此**无法按 Agent 过滤**这段文字：只要连接成功，它每轮都进 prompt，与被隐藏的工具名一起成为「可以调用 `mcp__stitch__*`」的错误指引。同理，on-demand 的目录段落 `mcp:<server>:tools` 的 `text: () => this.catalog()` 是无参闭包、拿不到 `scope`；宿主在渲染时经 `guidanceText` 查工具的 `getRegistration` 过滤「不可见就丢」，工具被 `restrict` 掉之后这一段会自己变空串 —— **这一段宿主能自己处理，本插件不注册也不覆盖它**。真正残留的是正文段。
 
-本插件管两段、明确不管两处：
+本插件管一段、明确不管三处：
 
 | 位置 | 谁负责 | 说明 |
 | --- | --- | --- |
 | `mcp:<server>`（说明正文） | **本插件**（5.4） | 宿主无参闭包，只能由本插件在当前 Agent 作用域注册同名段落顶掉 |
-| `mcp:<server>:tools`（on-demand 目录） | 宿主自愈 + 本插件兜底 | 宿主 `tool-loading.ts:107` 在 `offered.size === 0` 时返回空串；本插件照样注册空串，避免宿主版本差异 |
+| `mcp:<server>:tools`（on-demand 目录） | 宿主自愈 | 宿主 `tool-loading` 在 `offered.size === 0` 时返回空串；本插件不注册这一段 |
 | `## MCP resource servers` 名单 | 不归本插件 | `dsh-mcp-resources/src/index.ts:62-74` 只看层、不看工具可见性，名字照列 |
 | `read_mcp_resource(server: …)` 调用 | 不归本插件 | 该工具属于全局层，可被 `restrict` 收窄；但那是 5.2 的事 |
 
 **机制：同名 section 是覆盖，不是追加**。`systemPrompt.section()` 的可见层按 `[global, ...scopeLayers]` 叠加，装配时 `sectionByName.set(name, registration.definition)` **后写的赢**（`dsh-system-prompt/src/index.ts:705-714`）；`layers.effect` 里 registration 是各自 `push`/`splice` 的，只有数组空了才 `layer.sections.delete(name)`（同文件 `dsh-system-prompt/src/index.ts:556-563`）⇒ 同名多注册可以各自独立释放，**先注册新的再释放旧的**是安全的，释放后自动回落到宿主原文。
 
-**正文与目录段都覆盖成空串：一个字符都不留**。空文本在 `renderPrompt` 里被过滤（`dsh-system-prompt/src/index.ts:350-356`），该段落对模型而言整段不存在。这里**不写**「原指令作废」这类声明句 —— 那会把 server 名留在 prompt 里每轮复述一遍（「这个 MCP 的一切信息都消失」才是目标，见不变量 29）。
+**正文段覆盖成空串：一个字符都不留**。空文本在 `renderPrompt` 里被过滤（`dsh-system-prompt/src/index.ts:350-356`），该段落对模型而言整段不存在。这里**不写**「原指令作废」这类声明句 —— 那会把 server 名留在 prompt 里每轮复述一遍（「这个 MCP 的一切信息都消失」才是目标，见不变量 29）。
 
 但只给空串不够，还得传 `replacement: ''`。`assembleSystemAdmission` 会给「committed 文本变了」的段落补一句通知（`dsh-system-prompt/src/admission.ts:134-139`；bundle `dsh-system-prompt/lib/index.js:107-108`）：
 
@@ -476,11 +477,11 @@ inner.systemPrompt.section({
 
 - 与 `restrict` 同轮、同作用域，在 restriction 之后执行；`key` = 隐藏 server 名列表，**key 未变则不重注册**（重注册会追加一层新覆盖，旧层 disposer 不在手里，释放就不完整）。
 - **先注册新的、再释放旧的**。反过来做，注册抛错时旧覆盖已撤、状态里还留着旧 key ⇒ 下一轮算出同样的 key 会复用**已释放**的句柄，此后永不撤销。
-- 半注册（第一段成功、第二段抛错）**自己回滚再 rethrow**：异常抛出去后调用方拿不到句柄，剩下的层就永久留在可见链上。
+- 半注册（多 server 时前几段成功、后段抛错）**自己回滚再 rethrow**：异常抛出去后调用方拿不到句柄，剩下的层就永久留在可见链上。
 - 释放逐层 `try/catch`：一层炸掉不能让别人永久可见。`onReleaseError` 的日志措辞**必须与另外两条不同**（「撤销 prompt 段落失败」vs「撤销 mcp restriction 失败」），同句会让「哪一侧没接线」不可判。
 - 排序值从宿主读（`getSectionOrder('MCP_SERVERS')`），取不到退化为 `0`。**不硬编码 `3100`**：位置错了不出事（本层的输出是空串），但硬编码会把仓库与宿主的 `SECTION_ORDERS` 焊死。
 
-**为什么不把 `systemPrompt` 写进 `inject`**：`inject = ['skills','tools','agents']` 保持不变。会话里可能没有 `systemPrompt` 服务（`docs/dsh-runtime-facts.md:362` 有 `"systemPrompt":"absent"` 的探针数据），写进 `inject` 会让插件在没有该服务的 profile 里**停在 waiting**、连带 skills/tools 两条主路径一起不落地。因此与另外两条同形：`agent.ctx.get('systemPrompt')` 惰性解析，取不到就 warn + no-op，段落登不上只算功能降级。
+**为什么不把 `systemPrompt` 写进 `inject`**：`inject = ['skills','tools','agents']` 保持不变。会话里可能没有 `systemPrompt` 服务（`docs/dsh-runtime-facts.md:362` 有 `"systemPrompt":"absent"` 的探针数据），写进 `inject` 会让插件在没有该服务的 profile 里**停在 waiting**、连带 skills/tools 两条主路径一起不落地。因此与另外两条同形：按 Agent 惰性解析（`agentService` 的三级序：`agentPresets.serviceFor` → `agent.ctx.get` → 根 `ctx.get`；写路径经 `makeScopedService`），取不到就 warn + no-op，段落登不上只算功能降级。
 
 **这个覆盖只作用于本插件的 Agent 作用域**：它不需要、也不会改动宿主注册的那份全局段落，因此同一 profile 里未被本插件管理的会话不受影响。
 
@@ -511,21 +512,21 @@ inner.systemPrompt.section({
 | `POST /api/skill-scope/global` | `{ sessionId? }` | `{ policy, revision, inventory: { skills[], mcps[] } }` |
 | `POST /api/skill-scope/global/save` | `{ mode, skills[], mcps[], revision? }` | `{ revision }` |
 | `POST /api/skill-scope/workspace` | `{ sessionId }` | `{ cwd, policyPath, exists, policy, revision, inventory: { skills[], mcps[] } }` |
-| `POST /api/skill-scope/workspace/save` | `{ sessionId, mode, skills[], mcps[], revision? }` | `{ revision }` |
+| `POST /api/skill-scope/workspace/save` | `{ sessionId, expectedCwd?, workspace, showOfficialSkills?, revision? }`（面板必传读取时的目录，首次写入前复核目录，变更时拒绝保存，开始写入后固定原目录，兼容旧调用方省略） | `WorkspaceValue` |
 
 **读路由不返回会话状态字段**。理由不是语义，而是**没有消费者**：7.3 的生效提示已改写为不随会话状态变化的固定文案，UI 从不读这两个字段，服务端也就没有必要计算它们。`/global` 仍接收可选 `sessionId`（影响工作区层求值），只是返回值与是否传 `sessionId` 无关。
 
 错误码：`bad-request`（400）、`stale-revision`（409）、`unknown-session`（404）、`internal`（500）。上限：请求体 64 KiB，单数组 512 项。
 
-**关于 405**：本插件**不实现** `method-not-allowed`（405）。依据 0.2.1 的分发器行为：共享处理器的路由匹配是 `route?.methods.has(request.method) === true`，不匹配时**根本不进我们的 handler**，而是落到 channel interceptor，未命中就返回 `404 not found`（`dsh-client-connection/lib/index.js:664-676`）。也就是说，只要路由只声明 `POST`，非 POST 请求在到达我们之前就已被处理成 404；要在自己的代码里返回 405，反而必须先声明一个我们不支持的方法再拒绝它，属于无谓的接口面。因此：**只声明 POST，不实现 405**。
+**关于 405**：本插件**不实现** `method-not-allowed`（405）。依据 `dsh-client-connection` 的分发器行为：共享处理器的路由匹配是 `route?.methods.has(request.method) === true`，不匹配时**根本不进我们的 handler**，而是落到 channel interceptor，未命中就返回 `404 not found`（`dsh-client-connection/lib/index.js:664-676`）。也就是说，只要路由只声明 `POST`，非 POST 请求在到达我们之前就已被处理成 404；要在自己的代码里返回 405，反而必须先声明一个我们不支持的方法再拒绝它，属于无谓的接口面。因此：**只声明 POST，不实现 405**。
 
 ### 6.3 会话解析
 
 工作区两条路由按下列顺序解析 `sessionId`：
 
-1. `ctx.get('sessionQuery').observeSession(sessionId, { projectionMode: 'none' })` 取 `header.cwd` 与 `projections.values.agentPreset`；observation 用后 `dispose`。
-2. live Agent 优先：`ctx.get('agents').get(sessionId)`；取到就用 `agent.ctx.get('skills')`（读取时必须带 `scope: agent`，见 4.2）。
-3. 取不到 live Agent（会话未处于活动状态）时，退化为全局 registry + `ctx.get('agentPresets').acquireScope(agentPreset)` 得到的 `scope` 只读展示，并标记该视图为「非实时」。
+1. `ctx.get('sessionQuery').observeSession(sessionId, { projectionMode: 'all' })` 取 `header.cwd`、`projections.values.workingDirectory` 与 `agentPreset`；observation 用后 `dispose`。取不到 `workingDirectory` 投影时退回 `header.cwd`。
+2. live Agent 优先：`ctx.get('agents').get(sessionId)`；取到后 `cwd` 由 `workingDirectory.get(session)` 重新读取，skill 与工具面经 `skillsOf` / `toolsOf` + `lookupOf(ctx, agent, undefined, { ensure: false })` 读取（只读档不调 `ensure`；scope 与 host 口径见 4.2）。
+3. 取不到 live Agent（会话未处于活动状态）时，清单取自全局层（没有可按 preset 解析隔离服务的 scope），有目录时仍可读写工作区策略，并标记该视图为「非实时」。
 
 ### 6.4 client 取数
 
@@ -558,7 +559,7 @@ inner.systemPrompt.section({
 
 - 注册点：`ctx.slots.inject('conversation.input.right', () => ctx.slots.register({ name: 'conversation.input.right', id: 'skill-scope-workspace', order: 30 }, Chip))`，仅当 `props.useSession(s => s.blank)` 时渲染；弹层用 `shell.overlay`（`ctx.slots.inject('shell.overlay', () => ctx.slots.register({ name: 'shell.overlay', id: 'skill-scope-workspace-modal', order: 50 }, Modal))`）。
 - 该槽位的标准 props 由 `dsh-client-ui-session` 的声明合并给出：`sessionId`、`useSession`（读 `SessionSnapshot.blank`）、`useProjection`（`dsh-client-ui-session/lib/types/client/index.d.ts:71-85`）。因此「空白会话才渲染」可以直接判 `blank`，不需要额外订阅服务。
-- **该入口走 live 路径，不再是「只读非实时视图」**：空白会话**已经有** live Agent（实测：`session.create` 时就建 Agent），因此面板直接用 `agent.ctx` 取真实可见集（6.3 的 live 路径），不需要「非实时」标记。**仅当** `agents.get(sessionId)` 取不到 Agent（promote 尚在进行的窗口）时才退回 6.3 的退化路径（全局 registry + `agentPresets.acquireScope(preset)`），**那时**必须显示「非实时」标记。是否在非空白会话以只读形式保留入口，留待实施时决定。
+- **该入口走 live 路径，不再是「非实时视图」**：空白会话**已经有** live Agent（实测：`session.create` 时就建 Agent），因此面板直接用 `agent.ctx` 取真实可见集（6.3 的 live 路径），不需要「非实时」标记。**仅当** `agents.get(sessionId)` 取不到 Agent（promote 尚在进行的窗口）时才退回 6.3 的退化路径（清单只读全局层，读不到 preset 隔离服务），**那时**必须显示「非实时」标记。是否在非空白会话以只读形式保留入口，留待实施时决定。
 - 结构：顶部为标题（含工程名）与一段说明；退化路径时另有「非实时」标记。两个分段 Skills / MCP；搜索、逐项开关。MCP 段顶部**没有**「继承自全局」汇总行，本作用域注册的 MCP 与继承来的 MCP 在视觉上不加区分。
   - 顶部**没有**「工程路径 · 已有策略/未创建，保存后创建」这一行；`cwd` 只在标题的工程名里出现。
   - 那段说明的**终态全文**为 `初始默认继承全局配置；你可以覆盖修改 skill 开关状态，改动只对本 workspace 新开的会话生效。`（真实文案见 `src/client/locales.ts` 的 `workspace.intro`；这是与用户确认过的措辞，不要按「已有会话的下一回合也会生效」这类未实测的推论去改）。它**不再**带任何「被全局关闭 N 项」计数。
@@ -577,7 +578,7 @@ inner.systemPrompt.section({
   - **仍然不显示任何计数**：不出现「另有 N 项被全局关闭」这类内部记账（`data-testid="globally-closed"` 必须不存在）。完整清单 ≠ 把记账摊给用户看。
   - 跨层差异标记只有一件事：**这一项与全局的当前状态不同**。同向（跟随全局）不标。标记是红色 `Tag`，文案「与全局不同」，`title` 同位；红色表达的是「这与全局不一样」，不表示错误。状态本身仍由开关位置表达（开关开 = 全局关着而你在本工程打开了它），因此色弱用户不依赖颜色也能读懂。
   - 「明令打开」与「明令关闭」不各配一种颜色：那会引入第三个视觉通道去说一件开关位置已经说清的事。
-- 保存请求体只发 `workspace` 表（`{skills:{…},mcps:{…}}`）与 `revision`，不发 `mode`、不发 `sessionId` 之外的派生字段；响应是完整视图，客户端**只合并 `revision` 与 `workspace`**，不整体替换（`exists` / `cwd` 是写盘前采集的旧值）。
+- 保存请求体包含 `sessionId`、`expectedCwd`、`workspace` 表（`{skills:{…},mcps:{…}}`）与 `revision`，仅当展示设置变化时附带 `showOfficialSkills`，不发 `mode`；响应是完整视图，客户端**只合并 `revision` 与 `workspace`**，不整体替换（`exists` / `cwd` 是写盘前采集的旧值）。
 - 测试里「不标红」的断言必须配一条「真的改过就要标红」的正向用例，否则在完全没有标记实现时它也会通过。
 
 - 面板不展示 Skill 正文；不提供任何文件写入口。
@@ -593,8 +594,8 @@ inner.systemPrompt.section({
 | 包名 | `dsh-skill-scope`（与仓库同名） |
 | 许可 | MIT |
 | 模块形态 | `type: "module"`，`exports`: `.` → `lib/index.js`，`./client` → `lib/client.js` |
-| engines | `node: "^22.19.0 || >=24.0.0"`；`dsh: ">=0.2.3-alpha.1 <0.6.0-0"`（下限 `0.2.3-alpha.1`：`retirement` 自该代才有；上界 `<0.6.0-0` 挡住 0.6 的接口变化） |
-| 兼容性 | **`engines.dsh`** 与 **`peerDependencies` 里的 `@deepseek-ai/dsh-*` 区间**都是被消费的机制，由 `dsh-app-boot` 的 `evaluatePluginCompatibility` 判定。**二者不是并存关系：一旦声明 `engines.dsh`，它单独决定，`peerDependencies` 里的 dsh 项被完全忽略**（`dsh-app-boot/README.md:52`：「When the manifest declares `engines.dsh`, that range alone decides and `peerDependencies` are ignored.」）。`peerDependencies` 里**非 dsh 的项**（`@deepseek-ai/cordis`、`react`）不受影响，仍照常生效。**该机制自 `0.2.1-alpha.4` 起存在**：更早的 `dsh-app-boot` 里没有读 `engines` 的代码，那些宿主只按 `peerDependencies` 判定，所以两条声明必须用**同一区间**，否则会在旧宿主上被判不兼容。不存在的 `dsh.engines.dsh` / `dsh.compatibility.dshReleases` 仍不采用。 |
+| engines | `node: "^22.19.0 || >=24.0.0"`；`dsh: ">=0.4.0-alpha.1 <0.6.0-0"`（下限 `0.4.0-alpha.1`：本版实现以该代的 `workingDirectory`、`SkillLookupOptions` 与 `serviceFor` 为准；上界 `<0.6.0-0` 挡住 0.6 的接口变化） |
+| 兼容性 | **`engines.dsh`** 与 **`peerDependencies` 里的 `@deepseek-ai/dsh-*` 区间**都是被消费的机制，由 `dsh-app-boot` 的 `evaluatePluginCompatibility` 判定。**二者不是并存关系：一旦声明 `engines.dsh`，它单独决定，`peerDependencies` 里的 dsh 项被完全忽略**（`dsh-app-boot/README.md:52`：「When the manifest declares `engines.dsh`, that range alone decides and `peerDependencies` are ignored.」）。`peerDependencies` 里**非 dsh 的项**（`@deepseek-ai/cordis`、`react`）不受影响，仍照常生效。两条声明必须用**同一区间**：声明了 `engines.dsh` 的宿主看前者，未实现该判定机制的宿主只看 `peerDependencies`。不存在的 `dsh.engines.dsh` / `dsh.compatibility.dshReleases` 仍不采用。 |
 | bundle | `dsh.bundle.patch` → `./cordis.patch.yml`（`insert` 一行 `dsh-skill-scope`） |
 | client | `dsh.client = { platform: 'web', inject: ['@deepseek-ai/dsh-client-connection', '@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-client-ui-layout', '@deepseek-ai/dsh-client-locale', '@deepseek-ai/dsh-client-ui-primitives'] }`，**不声明 `external`**（字段语义见 `@deepseek-ai/dsh-package-manifest/lib/types/types.d.ts:75-92`：`inject` 只是信息性包名依赖，**不是** cordis 服务注入；`external` 只列 baseline 之外、来自**别的插件**的 client 半边，本插件没有这类依赖）。`ui-primitives` 必须写在 `inject` 里，因为客户端 import 的正是它的 `/client` 子路径 |
 | 不采用 | `dsh.dynamic`（那是某个插件开发回路的私有约定，官方 `dsh-client-modules` 不读，因此不是可用契约） |
@@ -628,7 +629,7 @@ window.__ModuleLoader__.load({
 | dependencies | `zod`、`@deepseek-ai/dsh-home-paths`、`@deepseek-ai/dsh-atomic-write`（`writeFileAtomic` 负责原子替换、`withFileLock` 覆盖跨进程读-改-写；写入是宿主侧 `node:fs`，**不**走 `ctx.get('fs')`，见 3.6） |
 | dependencies（放弃的方案） | 不引入 `ctx.storage`：宿主没有第三方使用该机制的先例（现有使用者 `workspace` / `session-projection-cache` / `schedule` 都是首方）。理由见 §3.8 |
 | peerDependencies | `@deepseek-ai/cordis`、`@deepseek-ai/dsh-skill`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-agent`、`@deepseek-ai/dsh-client-connection`、`@deepseek-ai/dsh-host-webserver`（区间按基准版本），以及 `react` |
-| devDependencies | `tsdown`、`lightningcss`、`typescript`、`vitest`、`@vitest/coverage-v8`、`jsdom`、`@testing-library/react`、`@testing-library/user-event`、`@types/node`、`@types/react`、`@types/react-dom`、`react`、`react-dom`（与实施计划的依赖白名单一致） |
+| devDependencies | `@deepseek-ai/cordis`、`@deepseek-ai/dsh-scope`（宿主集成测试）、`tsdown`、`lightningcss`、`typescript`、`vitest`、`@vitest/coverage-v8`、`jsdom`、`@testing-library/react`、`@testing-library/user-event`、`@types/node`、`@types/react`、`@types/react-dom`、`react`、`react-dom`（与实施计划的依赖白名单一致） |
 
 ### 8.4 脚本
 
@@ -661,13 +662,13 @@ window.__ModuleLoader__.load({
 8. 同一个名字**重贴前**必须先释放它的旧封条（不是整组先放再装）。同层重名是 **first-wins + 无效 disposer**（`dsh-skill/lib/index.js:206-228`，要点 `:210-212`），所以必须先撕再贴；逐名维护下这件事只发生在该名字自己身上，清单变短不触发任何释放。
 9. 隐藏后必须用一次全新 snapshot 复验（`verifyStillVisible: true`，生产路径已启用）；**复验失败只记警告并保留其余生效项，不回滚、不抛错**。
 10. 读清单不完整（`complete === false`，含**根本没有 `complete` 字段**）时不改变当前生效状态。
-11. restriction 每次隐藏集变化都重建（不得依赖替换语义，`tools.restrict` 的语义是追加求交）；deny 集 = 本轮从可收窄集展开的名字 ∪ 上轮仍属隐藏 server 的名字，并集成员**不再过 `restrictable` 门槛**（现状宿主 `restrict` 只校验 `allow`，deny 里的未知名字是惰性的）；**宿主若校验 `deny` 名字（`0.2.2` 线，声明范围外的防御路径）则退化为与当前工具面求交后重试一次**，并记住这一代（`denyStrict`，一次性置位），此后每轮照此办理；**求交后为空时不下发、保留旧 layer —— 仅当隐藏集仍非空**（该轮 prompt 段照常执行：说明段落的撤销不依赖 restriction 是否重建）（隐藏集自身为空时正是要释放旧层：`applyMcpRestriction` 走 `releasePrevious` 并返回 `null`；空数组永远不进 `restrict`）；可收窄集读不到（`restrictableNamesOf` 返回 `null`）时**整轮不落地**；隐藏集 key 未变时**不写 restriction**（`tools/change` 是全局未过滤通知，写成循环会自激）。
+11. restriction 每次隐藏集变化都重建（不得依赖替换语义，`tools.restrict` 的语义是追加求交）；deny 集 = 本轮从可收窄集展开的名字 ∪ 上轮仍属隐藏 server 的名字，并集成员**不再过 `restrictable` 门槛**（当前宿主 `restrict` 只校验 `allow`，`deny` 里的名字不校验、是惰性的）；隐藏集自身为空时释放旧层（`applyMcpRestriction` 在 deny 为空时走 `swap` 并交出 `release: null`；空数组永远不进 `restrict`）；可收窄集读不到（`restrictableNamesOf` 返回 `null`）时**整轮不落地**；隐藏集 key 未变时**不写 restriction**（`tools/change` 是全局未过滤通知，写成循环会自激）。
 12. 无 `connection` 服务时插件正常工作、不注册路由、不报错。
-13. 无 live Agent 时工作区路由返回只读视图，不抛错，并标记为非实时。执行层遇到 `cwd` **缺失、空串或全空白**时按「没有工作区」处理（空串当路径会让 `loadWorkspace('')` 解析到进程当前目录，读进别人的工作区策略）：**创建期整轮跳过**（`src/agent/hooks.ts:721-729`：先 `deps.states.ensure(agent)` 建 state（`:726`）再返回，用例同时断言 `verifyCalls === []`，即连清单都不读），此后每轮**只读全局策略**（`src/agent/hooks.ts:133`）。
+13. 无 live Agent 时工作区路由在目录可用时仍可读写策略，并标记为非实时。执行层的工作目录来自 `workingDirectory.get(session)`（服务在册时返回投影值或默认目录，通常非空；取不到服务时退回 `agent.session.header.cwd`）；`nonBlankString`（`src/agent/lookup.ts`）把**缺失、空串或全空白**判成 `null`，按「没有工作区」处理（空串当路径会让 `loadWorkspace('')` 解析到进程当前目录，读进别人的工作区策略）。`cwd` 为 `null` 时**不跳过创建期的落地链**（`src/agent/hooks.ts` 的 `onCreated` 记一条警告后仍 `await requestAgentApply`；用例断言所有 lookup 的 `cwd` 为 `undefined`），此时每轮**只读全局策略**（`src/agent/hooks.ts` 的 `evaluate`）。
 14. `revision` 不匹配时拒绝保存并回 `409`，不写入。
 15. 插件卸载与 `agent/disposed` 后不留 shadow、restriction 与 prompt 段落覆盖；同一个宿主 disposer 只释放一次（`src/agent/dispose.ts` 的 `releaseOnce`，`skills.ts` 的逐名释放是有意例外）。
 16. 所有策略文件写入是原子的，且不会在解析失败时覆盖原文件。
-17. 收窄面在**该 Agent 创建时（`agent/created`）**首次落地；此后本会话内每次保存都重新落地（回合边界生效，见不变量 18）。`agent/created` 监听器**绝不抛错**（抛错会让会话创建失败），任何异常都降级为「本会话按空策略运行」。
+17. 收窄面在**该 Agent 创建时（`agent/created`）**首次落地；插件装配时还必须枚举并重新覆盖当前 live Agent，恢复热重载前释放的状态。HMR 交接期间旧实例把活跃封条转移给新实例，不能先释放后等待新实例落地；普通卸载仍释放全部封条。此后本会话内每次保存都重新落地（回合边界生效，见不变量 18）。`agent/created` 监听器**绝不抛错**（抛错会让会话创建失败），任何异常都降级为「本会话按空策略运行」。
 18. 策略在**回合边界**生效：保存后对活跃 Agent 重新落地，从该会话**下一回合**的装配起生效；**当前回合不受影响**。空白会话的「下一回合」就是它的**首个回合**，所以 §7.2 的用法成立。空白会话在 `session.create` 时就已有 live Agent。
 19. 清单变化时按**当时最新读到的策略**重算隐藏集：策略**不冻结**（每次触发都重读全局与工作区策略、重新求值后 `reground`），清单也不冻结（逐名维护；MCP 侧的 key 未变时不写 restriction，Skill 侧没有整组 key，清单变短既不改写该关谁、也不触发释放）。
 20. 策略保存一律在**回合边界**生效：当前回合不受影响，下一次装配起生效（3.7）。**这是服务端行为，不依赖界面文案**：面板不显示任何生效提示（没有对比对象时是噪声），两条读路由也不返回会话状态字段。
@@ -684,7 +685,7 @@ window.__ModuleLoader__.load({
 
 28. **上游自己禁用模型调用的 Skill 行只读、可标注、不参与 override**。上游写 `disable-model-invocation: true` 时，遮蔽与否都改变不了模型能否调用它（不变量 7 的 shadow 只是把同一个字段置 `false`），因此：① 面板不给开关，行上同时标出原因（**锁形图标 + 短文案**，短文案必须自带「谁禁的」——「skill 内已禁用」，只说「不可由模型调用」会让收起态与「用户亲手关掉的行」长得一样；完整理由进 `title` 与展开区——`title` 需要悬停、且挂在不可聚焦的 `span` 上，触屏与读屏只有展开区）；② 该行状态恒为「关」，并且**计进分母、不计进分子**，使段头数字与可见卡片数一致；③ 不挂「与全局不同」——它的状态不是本工程的决议。两级判定：工作区路由额外返回 `upstreamModelInvocable`（`src/policy/upstream.ts` 的 `upstreamModelInvocableOf`），全局清单行直接采信 `modelInvocable`；**只存在于 agent 层的行**会被本插件的 shadow 覆盖成 `false`，所以要先算「本插件遮蔽集」（`src/routes/inventory.ts` 的 `maskedSkillNames` = `hiddenNames` 对当前清单与生效策略的结果）把这一类排除。**残留键**：读取侧忽略它们（行只读，值无意义），保存侧剔除新键（`withoutNewUpstreamDisabled` + 形状适配器 `workspaceToggles` / `globalBlacklist`：同一规则「不新增、不删旧」只写一遍，两份策略文件只差一层容器形状），历史键保留不删 —— 用户曾经的决定仍可追溯，代价是上游哪天放开时旧偏好会复活一次。
 
-29. **被隐藏 MCP server 的 system prompt 说明段落必须被顶掉**（5.4）。`mcp:<server>` 的 `text` 是无参闭包（`dsh-mcp-client/src/server-context.ts:39`），宿主无法按 Agent 过滤 ⇒ 由本插件在当前 Agent 作用域注册同名段落覆盖它：正文段与 `mcp:<server>:tools` 目录段**都写成空串，并同时传 `replacement: ''`**——空串让段落从渲染结果里消失，`replacement: ''` 压掉宿主自动生成的「上一版不再适用」通知（否则那句会带着内部段落名 `mcp:<server>` 每轮复述），合起来的效果是「该 MCP 的一切文字痕迹都消失」——新会话零更新，已提交过原文的会话收到一条内容为空的 system 更新把旧节点就地替换。**第二条路径是段落退役**：覆盖注册本身被销毁、且同名已无其他可见注册时，宿主按 `retirement` 发通知；不传就用默认文案（含内部段落名 `mcp:<server>`），传空串会让宿主注册时直接抛错 ⇒ 必须传非空且不含 server 名的通用文案（`src/agent/prompt.ts` 的 `RETIREMENT_NOTICE`）。该字段 `0.2.3-alpha.1` 才有，更早的宿主上被静默忽略（仍印默认文案），见 `docs/host-api-migration.md` §4.4。隐藏集 key 未变时不重注册；**先注册后释放**；半注册必须回滚再抛。`systemPrompt` 不进 `inject`（无该服务的 profile 会停在 waiting），走 `agent.ctx.get('systemPrompt')` 惰性解析，取不到则 warn + no-op。本插件**不管** `## MCP resource servers` 名单里的 server 名（`dsh-mcp-resources` 只看层），也不改变该 server 的连接状态与计费。
+29. **被隐藏 MCP server 的 system prompt 说明段落必须被顶掉**（5.4）。`mcp:<server>` 的 `text` 是无参闭包（`dsh-mcp-client/src/server-context.ts:39`），宿主无法按 Agent 过滤 ⇒ 由本插件在当前 Agent 作用域注册同名段落覆盖它：正文段**写成空串，并同时传 `replacement: ''`**——空串让段落从渲染结果里消失，`replacement: ''` 压掉宿主自动生成的「上一版不再适用」通知（否则那句会带着内部段落名 `mcp:<server>` 每轮复述），合起来的效果是「该 MCP 的一切文字痕迹都消失」——新会话零更新，已提交过原文的会话收到一条内容为空的 system 更新把旧节点就地替换。**第二条路径是段落退役**：覆盖注册本身被销毁、且同名已无其他可见注册时，宿主按 `retirement` 发通知；不传就用默认文案（含内部段落名 `mcp:<server>`），传空串会让宿主注册时直接抛错 ⇒ 必须传非空且不含 server 名的通用文案（`src/agent/prompt.ts` 的 `RETIREMENT_NOTICE`）。声明支持范围内（≥0.4.0-alpha.1）该字段都有。隐藏集 key 未变时不重注册；**先注册后释放**；半注册必须回滚再抛。`systemPrompt` 不进 `inject`（无该服务的 profile 会停在 waiting），按 Agent 经 `agentService`（preset `serviceFor` → `agent.ctx.get` → 根 `ctx.get`，写路径经 `makeScopedService`）惰性解析，取不到则 warn + no-op。本插件**不管** `## MCP resource servers` 名单里的 server 名（`dsh-mcp-resources` 只看层），也不改变该 server 的连接状态与计费。
 
 ---
 
@@ -693,25 +694,25 @@ window.__ModuleLoader__.load({
 | 风险 | 现状与对策 |
 | --- | --- |
 | MCP 名字解析有歧义 | 工具名形如 `mcp__<server>__<raw>`，解析规则是「去掉前导 `mcp__`，取到下一个 `__` 之前」；写成「第一个 `__` 之前」会得到 `mcp`。`serverName` 允许含下划线（`^[A-Za-z0-9_-]{1,32}$`），因此还要用策略名前缀与 `configuredServers()` 的并集交叉校验，见 §4.3 |
-| 跨插件同层「先到先得」使个别 Skill 关不掉 | `dsh-skill` 的 `register()` 在同一层遇到重名时**静默丢弃后来者**（只记 warning、返回 no-op disposer），见 `<PKG>/dsh-skill/lib/index.js` 的 `register`。若别的插件先在同名 Agent 层注册，本插件的遮蔽副本会被丢弃。实测案例：第三方插件在自身 `agent/created` 里**同步**注册 `browser-skill`，本插件同在该事件里注册但要先 `await` 读两层策略，必然落后 ⇒ 该 Skill 始终关不掉 |
+| 同层 Skill 的优先级冲突 | 支持 `registerProvider` 的服务中，遮蔽项优先于 runtime。同层其他 provider 若同时使用最小有限 rank 并先注册，宿主按注册顺序裁决。仅提供 `register` 的旧服务仍受同层先到先得限制。 |
 | 每轮重装遮蔽副本与 prompt cache 冲突 | 「每轮 `agent/pre-step` 先撕后贴 + 回读复验」的代价是每轮 `revision += 2N` 并清空 `dsh-skill` 的 `collectCache`，与 prompt cache 直接冲突，且并未解决上一条的实测案例。本插件**不采用**；改为 `applySkillShadow` 的 `verifyStillVisible` 复验（判据为读回 `invocation.modelInvocable !== false`），生产路径传 `true` |
 | 复验失败时的语义 | **只记 warning 并保留其余生效项**，不回滚、不抛错。「回滚 + 抛错」会落进 `onCreated` 的 catch 即 fail-open，导致一个 Skill 都关不上 |
 | 客户端 bundle 未做页面级实测 | `slots.inject` 两段式注册、`data-plugin-css` 归属均按官方先例实现并通过 typecheck，但「宿主能否消费手工复刻的 bundle」只有发布前手测能确认 |
 | 可见面规模 | MCP 工具多时清单需要分组；结果按隐藏集 key 缓存，只在隐藏集变化时重算 |
 | 多会话并发保存 | 同进程按会话串行化 + revision 检查覆盖 |
 | 符号链接 Skill | 可列出、可启停；本插件不做文件操作，因此不存在「原子改写替换符号链接」的问题 |
-| 宿主两代 `deny` 校验行为不同 | 本仓库 `node_modules` 由 pnpm 解析到的宿主版本连 `deny` 里的未知名字一起校验，与 §5.2 记录的 `0.2.3` 线不同 ⇒ `denyStrict` 分支负责兜住这类失败 |
+| `deny` 里的名字不校验 | 当前宿主（0.4.0-alpha.1）`restrict` 只校验 `allow`；`deny` 里的名字只在匹配时使用，挂着此刻不存在的名字是惰性的。写进去的偏差不会由宿主拦下，靠本层的「展开只以可收窄集为准、保留只按隐藏集过滤、隐藏集只由策略决定」三条判据保证 |
 
 ### 10.1 宿主 API 残余风险
 
-- 上游未发布 0.3 / 0.4，也没有公开 roadmap：本设计的接口判定全部基于已发布版本的 `.d.ts`、upgrade-guide 与包文档，不含上游未来意图。
-- `tools.visible()` / `tools.names()` 与私有 `view()` 都是 TypeScript `private`。上游若改成真正的 internal 或删掉，探测链退化到「未知代」（记 warn、不崩）。
+- 上游当前发布到 `0.4.0-alpha.1`：本设计的接口判定全部基于已安装 `0.4.0-alpha.1` 的 `.d.ts`、升级文档与包文档，不含上游未来意图。
+- `tools.visible` / `tools.names` 都是 TypeScript `private`（`0.4.0-alpha.1` 类型里仍是）；旧 `view` 访问器已不在当前类型中。上游若改成真正的 internal 或删掉，探测链退化到「未知代」（记 warn、不崩）。
 - `mcpManager` 只核对过 web-app 与 sdk-app 两份挂载；headless profile 未实测。`ctx.get('mcpManager')` 读不到时返回空数组，不抛错。
 - `retirement` 只覆盖「段落彻底消失」这一路，且是通用文案；按 server 定制退役说明需要重新设计，且**不得**传空串（宿主注册时直接抛错）。
 - 客户端产物只确认了安装与下发，**没有**浏览器断言面板真的渲染出来：slot 渲染与主题钩子（`useTheme` 等）未实测。
 - `watchManagerServers` 只对 manager 的 server 清单敏感：在 `~/.dsh/cordis.patch.yml` 里增删 `mcp-client` 行仍需重启（loader 行在启动时确定）；订阅的首个快照被当作基线丢弃，窗口极窄、实际不可达。
 - `usePolicyPanel` 的读取 effect 依赖 `[nonce, load, refresh]`：调用方必须传稳定引用，写成内联箭头会无限重读。
-- 探测链末档 `names(scope).known` 是 `restrict` **之前**的全集（含本插件自己挡掉的名字）。若上游删掉前四档，被隐藏的名字会重新出现在面板上——`deny` 仍与 `restrictable` 求交、不抛错，所以是显示回退而不是崩溃。
+- 探测链末档 `names(scope).known` 是 `restrict` **之前**的全集（含本插件自己挡掉的名字）。若上游删掉前四档，被隐藏的名字会重新出现在面板上——`deny` 仍按并集保留、不抛错，所以是显示回退而不是崩溃。
 
 
 ## 11. 未决问题

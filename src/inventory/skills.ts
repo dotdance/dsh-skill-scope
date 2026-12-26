@@ -5,6 +5,22 @@
 
 import { isOfficialSkill } from './official.ts'
 
+/** Agent 层 provider 必须使用独立名称；展示与官方判定仍按上游来源。 */
+export const SHADOW_PROVIDER_PREFIX = 'dsh-skill-scope:'
+
+// 宿主要求候选项 provider 与注册名一致，但 toSummary 会保留 invocation 对象。
+// 按摘要身份还原来源，避免并发的不同主机互相覆盖。
+const upstreamProvider = Symbol.for('dsh-skill-scope.upstream-provider')
+
+export function rememberProvider(invocation: object, provider: string): void {
+  // 只标记本插件新建的权限对象。非枚举字段不会进入宿主序列化，热更新后仍能读到。
+  Object.defineProperty(invocation, upstreamProvider, { value: provider })
+}
+
+export function sameSkillPlace(a: Partial<SkillLookup>, b: Partial<SkillLookup>): boolean {
+  return a.host === b.host && a.cwd === b.cwd && a.hostIsOnlyMachine === b.hostIsOnlyMachine
+}
+
 /** 面板/求值共用的一行 skill。字段全部必有，缺省由本模块补，调用方不必再兜。 */
 export interface SkillRow {
   name: string
@@ -33,9 +49,24 @@ export interface SkillInventory {
   complete: boolean
 }
 
+/**
+ * 交给 `SkillRegistry` 的查找参数（与宿主 `SkillLookupOptions` 同口径）。
+ *
+ * `scope` 是活的 Agent 本体，或策略求值时的包装（带 `raw` 时由调用方升级成本体）；
+ * `host`/`hostIsOnlyMachine`/`signal` 只在执行宿主场景出现。字段缺失时整体省略，
+ * 不写空串——空 `cwd` 会被解析成进程当前目录。
+ */
+export interface SkillLookup {
+  scope: unknown
+  cwd?: string
+  host?: string
+  hostIsOnlyMachine?: boolean
+  signal?: AbortSignal
+}
+
 /** `dsh-skill` 服务的最小面：只声明本模块用到的成员，便于注入替身。 */
 export interface SkillsServiceLike {
-  snapshot(options: { cwd?: string; scope?: unknown }): Promise<{
+  snapshot(options: Partial<SkillLookup>): Promise<{
     skills: Array<{
       name: string
       description?: string
@@ -58,6 +89,8 @@ export interface SkillsServiceLike {
 export interface InventoryOptions {
   /** `true` = 保留官方（`@deepseek-ai`）基础设施 skill；`false` = 从清单里滤掉。 */
   showOfficialSkills: boolean
+  /** 远端注册可复用完整摘要，包括 resourceBase 和调用权限。 */
+  onSnapshot?: (snapshot: Awaited<ReturnType<SkillsServiceLike['snapshot']>>) => void
 }
 
 /**
@@ -82,16 +115,15 @@ export async function readGlobalSkills(
  */
 export async function readAgentSkills(
   skills: SkillsServiceLike,
-  agent: unknown,
-  cwd: string | null,
+  lookup: SkillLookup,
   options: InventoryOptions,
 ): Promise<SkillInventory> {
-  // `null` = 这个会话没有工作区（`cwd` 缺失或空串），此时必须省略 `cwd` 字段：
+  // 查找参数原样交给宿主：`cwd`/`host`/`hostIsOnlyMachine`/`signal`/`scope` 由
+  // `src/agent/lookup.ts` 的 `lookupOf` 决定，读路径不在这里另立口径。
   // `dsh-skill-filesystem` 判的是 `cwd !== void 0`，空串会被 `resolve('')` 解析成进程当前
-  // 目录，读到别人的 `.dsh/skills`。省略字段时才只读全局根，即「没有工作区」的正确语义。
-  const result = await (cwd === null
-    ? skills.snapshot({ scope: agent })
-    : skills.snapshot({ cwd, scope: agent }))
+  // 目录，读到别人的 `.dsh/skills`；因此 `lookupOf` 在「没有工作区」时省略 `cwd` 字段。
+  const result = await skills.snapshot(lookup)
+  options.onSnapshot?.(result)
   return { rows: toRows(result.skills, options.showOfficialSkills), complete: result.complete }
 }
 
@@ -101,7 +133,12 @@ export async function readAgentSkills(
  * 永远用全量清单，否则「打开开关 → 关掉一条 → 关掉开关」后那条 skill 会重新对模型可见且无提示。
  */
 function toRows(raw: ReadonlyArray<Parameters<typeof toRow>[0]>, showOfficialSkills: boolean): SkillRow[] {
-  return raw.filter((entry) => showOfficialSkills || !isOfficialSkill(entry)).map(toRow)
+  return raw.map((entry) => {
+    if (!entry.provider?.startsWith(SHADOW_PROVIDER_PREFIX)) return entry
+    const origin = entry.invocation && Reflect.get(entry.invocation, upstreamProvider)
+    const provider = typeof origin === 'string' ? origin : entry.provider.slice(SHADOW_PROVIDER_PREFIX.length)
+    return { ...entry, provider }
+  }).filter((entry) => showOfficialSkills || !isOfficialSkill(entry)).map(toRow)
 }
 
 /** 可选字段收敛：`description` → `''`，`source`/`provider` → `'unknown'`，`modelInvocable` 缺省 `true`。 */

@@ -8,7 +8,7 @@ function deps(): RouteDeps {
     store: {} as RouteDeps['store'],
     states: {} as RouteDeps['states'],
     skills: { snapshot: async () => ({ skills: [], complete: true }) },
-    tools: { schemas: () => [], view: () => ({ restrictableNames: new Set<string>() }) },
+    tools: { names: () => ({ restrictable: new Set<string>() }) },
     configuredServers: async () => [],
     logger: { warn: () => {} },
     ctx: { get: () => undefined, logger: { warn: () => {} } },

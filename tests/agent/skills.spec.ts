@@ -107,11 +107,12 @@ function makeDeps(
 
 /** 每轮都新建空状态时的公共输入（不含 denied/present/applied 这些逐轮变化的字段）。 */
 function baseInput(deps: ReturnType<typeof makeDeps>) {
+  const agent = { id: 's1' }
   return {
     skills: deps.skills,
     scoped: deps.scoped,
-    cwd: '/x',
-    agent: { id: 's1' },
+    lookup: { scope: agent, cwd: '/x' },
+    agent,
     serial: <T,>(op: () => Promise<T>) => op(),
     logger: deps.logger,
   }
@@ -565,22 +566,22 @@ describe('applySkillShadow', () => {
     const deps = makeDeps({ demo: definition }, { hostScope })
     const ok = await applySkillShadow({
       ...baseInput(deps),
+      lookup: { ...baseInput(deps).lookup, scope: hostScope },
       denied: ['demo'],
       present: ['demo'],
       applied: EMPTY,
       verifyStillVisible: true,
-      scopeOf: hostScope,
     })
     expect(deps.warnings).toEqual([])
     expect([...ok.applied.keys()]).toEqual(['demo'])
 
     const wrong = await applySkillShadow({
       ...baseInput(deps),
+      lookup: { ...baseInput(deps).lookup, scope: { id: 'not-host' } },
       denied: ['demo'],
       present: ['demo'],
       applied: EMPTY,
       verifyStillVisible: true,
-      scopeOf: { id: 'not-host' },
     })
     expect([...wrong.applied.keys()]).toEqual(['demo'])
     expect(deps.warnings.join('\n')).toContain('遮蔽未生效')

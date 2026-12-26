@@ -1,3 +1,5 @@
+import type { SkillLookup } from '../inventory/skills.ts'
+import { cwdOf, lookupOf, readAgentRef } from '../agent/lookup.ts'
 import type { AgentLike } from '../agent/state.ts'
 import { asRecord, readFunction, readString } from '../shared/unknown.ts'
 
@@ -17,6 +19,7 @@ export interface SessionView {
   agentPreset: string | null
   agent: AgentLike | null
   live: boolean
+  lookup?: SkillLookup
 }
 
 /**
@@ -40,7 +43,8 @@ function releaseObservation(ctx: PluginContextLike, observation: unknown, sessio
 
 /**
  * 把一个 `sessionId` 解析成传输层视图。顺序固定：先 `observeSession(id, {projectionMode:'all'})`
- * 拿 cwd 与 preset（投影失败时回退 `none`，preset 为 null），再 `agents.get(id)` 取 live Agent。
+ * 拿 workingDirectory 投影、会话头 cwd 与 preset（投影失败时回退 `none`，preset 为 null），
+ * 再 `agents.get(id)` 取 live Agent；live 时 cwd 读该 Agent 的 `workingDirectory.get(session)`。
  * observation 必须在 `finally` 里释放：宿主为每次观察保留订阅，漏一次就是长期泄漏。
  * 两者都取不到返回 `null`（未知会话）；无 live Agent 时用 `agent: null` + `live: false` 表示非实时。
  */
@@ -80,9 +84,16 @@ export async function resolveSession(ctx: PluginContextLike, sessionId: string):
       if (record !== null) {
         // 置位必须早于任何字段读取：读 header 抛错时也已经欠一次释放。
         observed = true
-        cwd = readString(asRecord(record['header']), 'cwd')
+        try {
+          cwd = readString(asRecord(record['header']), 'cwd')
+        } catch (error) {
+          ctx.logger.warn(`dsh-skill-scope: 读取会话头失败（sessionId=${sessionId}）：${String(error)}`)
+        }
+        const values = asRecord(asRecord(record['projections'])?.['values'])
+        // workingDirectory 投影由 `workspace-root/change` 维护，比会话头 cwd 新；缺失时退回旧字段。
+        cwd = readString(values, 'workingDirectory') ?? cwd
         // 投影缺失时留 `null`，由 UI 显示默认预设。
-        agentPreset = readString(asRecord(asRecord(record['projections'])?.['values']), 'agentPreset')
+        agentPreset = readString(values, 'agentPreset')
       }
     } catch (error) {
       // 投影读失败只降级 preset，不能让整个会话解析失败。
@@ -99,9 +110,15 @@ export async function resolveSession(ctx: PluginContextLike, sessionId: string):
 
   // 两边都没下落：未知会话。
   if (!observed && agent === null) return null
+  // live Agent 以 workingDirectory 服务为准（与执行层 `evaluate` 的 `cwdOf` 同源）；没有 live
+  // Agent 时用观察到的投影值，最后才退回会话头。
+  const policyCwd = (agent === null ? cwd : cwdOf(ctx, agent)) ?? ''
+  // 读策略前固定清单位置，所有重试和保存回读都使用该位置。只读查询不能触发 ensure。
+  const lookup = agent && await lookupOf(ctx, agent, undefined, { ensure: false })
   return {
     sessionId,
-    cwd: cwd ?? agent?.session.header?.cwd ?? '',
+    cwd: policyCwd,
+    ...(lookup ? { lookup } : {}),
     agentPreset,
     agent,
     live: agent !== null,
@@ -113,7 +130,6 @@ export async function resolveSession(ctx: PluginContextLike, sessionId: string):
  * 必须传 `agents` 服务本体作 `this`：宿主实现是 `@deepseek-ai/dsh-agent/lib/index.js:594`
  * 的 `get(id) { return this.store.get(id)?.agent }`，丢 `this` 会抛 TypeError 并被下面的
  * catch 吞掉，结果每个会话都被判成无 live Agent，工作区视图静默退化成全局清单。
- * 调用形状与 `assembly.ts` 的 `readScopedService` 一致：先 `readFunction` 再 `.call(服务本体, …)`。
  */
 function asAgent(agentsService: unknown, sessionId: string): AgentLike | null {
   const get = readFunction(agentsService, 'get')
@@ -128,15 +144,13 @@ function asAgent(agentsService: unknown, sessionId: string): AgentLike | null {
   if (record === null) return null
   const session = asRecord(record['session'])
   if (session === null || typeof record['id'] !== 'string' || typeof session['id'] !== 'string') return null
-  // `ctx.get` 同样要绑接收者：cordis 的 `ctx.get` 走 `this.registry`，丢 `this` 就取不到该
-  // agent 的作用域层，收窄会写到错误的层上。与 `assembly.ts` 的 `readScopedService` 同一写法。
-  const agentCtx = asRecord(record['ctx'])
-  const ctxGet = readFunction(agentCtx, 'get')
+  // `ctx.get` 校验与 lookup.ts 的 `readAgentRef` 共用：cordis 的 `ctx.get` 走 `this.registry`，
+  // 丢 `this` 就取不到该 agent 的作用域层。
   // 必须原样返回 `agents.get()` 的对象本体，不可重造或包 Proxy：调用方把它当
   // `snapshot({ scope: agent })` 的 scope key，`dsh-scope` 的 `scopeChainOf(key)` 用它作
   // `scopeParents`（以对象身份为键的 WeakMap）的键查父链；身份一换就查不到，链退化为空数组，
   // 工作区清单静默变成未收窄的全局清单。故这里只做只读校验，不就地改 `record['ctx']`。
   // `id` / `session.id` 的校验必须保留：它们决定 `live` 标记与 `cwd` 兜底。
-  if (ctxGet === null) return null
+  if (readAgentRef(raw) === null) return null
   return raw as AgentLike
 }

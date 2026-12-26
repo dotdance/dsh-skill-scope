@@ -58,6 +58,9 @@ export const zh = {
   'detail.source': '来源',
   // 展开详情里「工具」这一行的键名（MCP 行专用，值是逐条的工具名清单）。
   'detail.tools': '工具',
+  'detail.notice': '提示',
+  // on-demand MCP：已加载工具在 agent 自有层、豁免 restrict，关闭 server 只能挡住之后的加载。
+  'mcps.onDemandNotice': '按需加载（on-demand）：已加载到本会话的工具不会被关闭动作撤销，关闭只阻止之后加载；要让已加载工具消失，请新开一个会话。',
   // 详情行的「来源」值。与 `group.ungrouped` 分开：那条是分组头文案，这条是值的位置。
   'detail.originRuntime': '运行时注入（无磁盘文件）',
   'count.unit': '项',
@@ -100,6 +103,8 @@ export const en: Record<keyof typeof zh, string> = {
   'detail.state': 'State',
   'detail.source': 'Source',
   'detail.tools': 'Tools',
+  'detail.notice': 'Notice',
+  'mcps.onDemandNotice': 'On-demand loading: tools already loaded into this session are not revoked when you switch the server off; switching off only blocks later loads. Open a new session to drop already loaded tools.',
   'detail.originRuntime': 'Runtime-injected (no file on disk)',
   'count.unit': 'items',
   'group.ungrouped': 'Runtime-injected',
@@ -126,6 +131,7 @@ export interface ListCopy {
   detailState: string
   detailSource: string
   detailTools: string
+  detailNotice: string
   expand: string
   collapse: string
   ungrouped: string
@@ -144,6 +150,7 @@ export function listCopy(t: Translate, domain: ListDomain): ListCopy {
     detailState: t('detail.state'),
     detailSource: t('detail.source'),
     detailTools: t('detail.tools'),
+    detailNotice: t('detail.notice'),
     expand: t('action.expand'),
     collapse: t('action.collapse'),
     ungrouped: t('group.ungrouped'),

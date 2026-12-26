@@ -3,12 +3,15 @@ import { handleGlobal, handleGlobalSave, handleWorkspace, handleWorkspaceSave } 
 import type { PluginContextLike } from './session.ts'
 import { API_PATH } from '../shared/routes.ts'
 
-/** 宿主 `HostConnectionFetch.register` 的最小结构面（Fetch 形，`dsh-client-connection/lib/types/rpc.d.ts`）。
+/** 宿主精确 Fetch 路由支持的 HTTP 方法（与 `dsh-client-connection` 的 `ConnectionFetchMethod` 同形）。 */
+export type FetchRouteMethod = 'GET' | 'HEAD' | 'POST'
+
+/** 宿主 `HostConnectionFetch.register` 的最小结构面（Fetch 形，`dsh-client-connection/src/rpc.ts`）。
  * `path` 必须是含 `/api` 前缀的完整 pathname：宿主用 `fetchRoutes.get(url.pathname)` 精确匹配
  * （`dsh-client-connection/lib/index.js`），少前缀永远匹配不上、静默 404。`methods` 用数组，disposer 异步。 */
 export interface FetchRouteSpec {
   path: string
-  methods: readonly string[]
+  methods: readonly FetchRouteMethod[]
   requestBody: 'buffered' | 'streaming'
   fetch(request: Request): Promise<Response>
 }

@@ -13,9 +13,9 @@ describe('plugin entry', () => {
     expect(typeof acceptsRealContext).toBe('function')
   })
 
-  it('applies without a connection service', () => {
+  it('applies without a connection service and waits for live-agent reapplication', async () => {
     const ctx = makeFakeCtx()
     expect(ctx.get('connection')).toBeUndefined()
-    expect(() => apply(ctx)).not.toThrow()
+    await expect(apply(ctx)).resolves.toBeUndefined()
   })
 })

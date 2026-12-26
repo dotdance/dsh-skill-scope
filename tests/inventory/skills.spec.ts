@@ -53,7 +53,7 @@ describe('readAgentSkills', () => {
   it('passes cwd and the live agent as scope', async () => {
     const agent = { id: 's1' }
     const fake = fakeSkills({ rows: [] })
-    await readAgentSkills(fake, agent, '/home/user/proj/demo', { showOfficialSkills: false })
+    await readAgentSkills(fake, { scope: agent, cwd: '/home/user/proj/demo' }, { showOfficialSkills: false })
     // scope 必须是活 agent 对象本身（不是 id 字符串、不是副本），dsh-skill 只认显式传入的 scope。
     expect(fake.calls).toEqual([{ cwd: '/home/user/proj/demo', scope: agent }])
   })
@@ -83,7 +83,7 @@ describe('official infrastructure skills are hidden by default', () => {
         { name: 'academic-verify', path: OWN },
       ],
     })
-    const inventory = await readAgentSkills(fake, { id: 's1' }, '/w', { showOfficialSkills: false })
+    const inventory = await readAgentSkills(fake, { scope: { id: 's1' }, cwd: '/w' }, { showOfficialSkills: false })
     expect(inventory.rows.map((r) => r.name)).toEqual(['academic-verify'])
   })
 
@@ -155,7 +155,7 @@ describe('official infrastructure skills when the display switch is on', () => {
     const fake = fakeSkills({
       rows: [{ name: 'office-export-pdf', source: 'bundled', provider: 'dsh-office' }],
     })
-    const inventory = await readAgentSkills(fake, { id: 's1' }, '/w', { showOfficialSkills: true })
+    const inventory = await readAgentSkills(fake, { scope: { id: 's1' }, cwd: '/w' }, { showOfficialSkills: true })
     expect(inventory.rows.map((r) => r.name)).toEqual(['office-export-pdf'])
   })
 })
@@ -169,7 +169,7 @@ describe('inventory completeness', () => {
 
   it('passes complete === true through unchanged', async () => {
     const fake = fakeSkills({ complete: true, rows: [] })
-    const inventory: SkillInventory = await readAgentSkills(fake, { id: 's1' }, '/tmp/w', { showOfficialSkills: false })
+    const inventory: SkillInventory = await readAgentSkills(fake, { scope: { id: 's1' }, cwd: '/tmp/w' }, { showOfficialSkills: false })
     expect(inventory).toEqual({ rows: [], complete: true })
   })
 })

@@ -76,6 +76,18 @@ function makeCtx(options: {
 }
 
 describe('resolveSession', () => {
+  it('prefers the workingDirectory projection over header.cwd when no live Agent is present', async () => {
+    const { ctx } = makeCtx({
+      agent: undefined,
+      observation: {
+        header: { cwd: '/home/user/proj/demo' },
+        projections: { values: { agentPreset: 'standard', workingDirectory: '/home/user/proj/moved' } },
+      },
+    })
+    const view = await resolveSession(ctx, 's1')
+    expect(view?.cwd).toBe('/home/user/proj/moved')
+  })
+
   it('recovers a cold session header with none when all projection work rejects', async () => {
     const modes: string[] = []
     let releases = 0
@@ -150,6 +162,14 @@ describe('resolveSession', () => {
     expect(await resolveSession(ctx, 's1')).toMatchObject({ agentPreset: null, live: true })
     // 抛错路径上**没有** observation 可释放，但异常不得外泄、也不得再持有引用。
     expect(disposed()).toBe(false)
+  })
+
+  it('keeps the header directory when projections throw without a live agent', async () => {
+    const { ctx, disposed } = makeCtx({
+      observation: { get projections(): unknown { throw new Error('unavailable') } },
+    })
+    expect(await resolveSession(ctx, 's1')).toMatchObject({ cwd: '/home/user/proj/demo', live: false })
+    expect(disposed()).toBe(true)
   })
 
   it('disposes the observation even when reading the projection value throws', async () => {

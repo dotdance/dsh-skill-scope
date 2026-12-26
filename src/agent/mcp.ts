@@ -7,7 +7,7 @@ import { swap, type Seal } from './seal.ts'
  * 让测试替身忽略它，**生产调用点必须传**，省略时掩码整段不生效并 warn。
  */
 export interface ScopedToolsFace {
-  restrict(filter: { deny: string[] }, agent?: unknown): () => void
+  restrict(filter: { deny: string[] }, agent?: unknown, resolvedTools?: unknown): () => void
 }
 
 /**
@@ -30,8 +30,10 @@ export async function applyMcpRestriction(input: {
   tools: ScopedToolsFace
   deny: readonly string[]
   key: string
+  owner?: object
+  canCommit?: () => boolean
   previous: RestrictionState | null
-  /** 决定生效作用域的 Agent（装配层靠它取 `agent.ctx.get('tools')`）：生产必传。 */
+  /** 决定生效作用域的 Agent（装配层经 `agentService` 解析它的作用域服务）：生产必传。 */
   agent?: unknown
   /** 旧句柄释放失败的上报口。省略时静默吞掉。 */
   onReleaseError?: (error: unknown) => void
@@ -39,6 +41,8 @@ export async function applyMcpRestriction(input: {
   return swap({
     previous: input.previous,
     key: input.key,
+    owner: input.owner,
+    canCommit: input.canCommit,
     install: () =>
       input.deny.length === 0 ? null : input.tools.restrict({ deny: [...input.deny] }, input.agent),
     onReleaseError: input.onReleaseError,

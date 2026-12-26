@@ -10,9 +10,9 @@
  * 落地调用返回后，晚到分支又会遍历「本轮结果」（其中包含上一轮的句柄，逐名维护下
  * `result.applied` 是承接旧 Map 的）再放一遍 ⇒ 同一个宿主 disposer 被调用两次。
  *
- * 为什么在调用侧收敛：当前两代宿主的 disposer 都自带一次性守卫（`ctx.effect` 返回的
- * 包装有 epoch 守卫，第二次调用直接返回 —— 宿主 cordis 4.2.0-alpha.2 与项目依赖 4.1.0
- * 同形），所以重复释放**目前**是 no-op。但那是宿主实现的细节，不是本插件能依赖的契约：
+ * 为什么在调用侧收敛：宿主的 disposer 自带一次性守卫（`ctx.effect` 返回的
+ * 包装有 epoch 守卫，第二次调用直接返回），所以重复释放**目前**是 no-op。但那是宿主实现的
+ * 细节，不是本插件能依赖的契约：
  * `dsh-system-prompt` 的段落 undo 是 `registrations.splice(registrations.indexOf(registration), 1)`
  * （`dsh-system-prompt/lib/index.js:492`），第二次调用 `indexOf` 得 `-1`，会删掉同层
  * 最后一项。我们自己数一次，代价是一张 WeakSet。
