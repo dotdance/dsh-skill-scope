@@ -144,7 +144,7 @@ export function shadowSkillsOf(
   return resolveService(get, fallback, agent, 'skills', isShadowSkills)
 }
 
-function call(target: unknown, method: string, ...args: unknown[]): unknown {
+function invokeServiceMethod(target: unknown, method: string, ...args: unknown[]): unknown {
   const fn = readFunction(target, method)
   return fn === null ? undefined : fn.call(target, ...args)
 }
@@ -165,7 +165,7 @@ function sessionOf(agent: AgentLike): unknown {
 }
 
 function projectedCwd(directory: unknown, agent: AgentLike): string | null {
-  return nonBlankString(call(directory, 'get', sessionOf(agent))) ?? nonBlankString(agent.session.header?.cwd)
+  return nonBlankString(invokeServiceMethod(directory, 'get', sessionOf(agent))) ?? nonBlankString(agent.session.header?.cwd)
 }
 
 /**
@@ -185,7 +185,7 @@ export function cwdOf(get: ServiceGetter, agent: AgentLike): string | null {
 /** 宿主 `execHostPolicy.canSwitchHosts` 为 false 表示这个 host 就是唯一机器。 */
 function isOnlyMachineHost(get: ServiceGetter, agent: AgentLike): boolean {
   const policy = agentService(get, agent, 'execHostPolicy')
-  return call(policy, 'canSwitchHosts', sessionOf(agent)) === false
+  return invokeServiceMethod(policy, 'canSwitchHosts', sessionOf(agent)) === false
 }
 
 /** 解析一份 host 记录（`{ id, cwd }`）：id 与 cwd 都读到才算有效。 */
@@ -198,7 +198,7 @@ function hostPlaceOfRecord(value: unknown): { id: string; cwd: string } | null {
 
 /** 宿主 `workingDirectory.host(session)` 描述的位置。 */
 function hostPlaceOf(workingDirectory: unknown, session: unknown): { id: string; cwd: string } | null {
-  return hostPlaceOfRecord(call(workingDirectory, 'host', session))
+  return hostPlaceOfRecord(invokeServiceMethod(workingDirectory, 'host', session))
 }
 
 /** 一份查找参数的唯一构造函数：未命中的可选字段整体省略，不写空串。 */
@@ -257,7 +257,7 @@ export async function lookupOf(
   }
   let ensured: string | null = null
   try {
-    ensured = nonBlankString(await call(workingDirectory, 'ensure', scopeOf(agent), signal))
+    ensured = nonBlankString(await invokeServiceMethod(workingDirectory, 'ensure', scopeOf(agent), signal))
   } catch {
     // 目录不可用或 signal 取消：退回只读投影，按已有位置继续（面板字节不因此变成 internal）。
   }

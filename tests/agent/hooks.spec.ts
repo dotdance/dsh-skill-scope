@@ -3203,4 +3203,5 @@ describe('planRound 的放弃路径与早退', () => {
     expect(harness.shadowed).toEqual(new Set(['demo']))
     expect(harness.states.inspect('a1')?.policy?.workspace).toBeNull()
   })
+
 })

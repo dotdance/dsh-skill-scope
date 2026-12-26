@@ -15,9 +15,29 @@ import {
   handleWorkspaceSave,
   type RouteDeps,
 } from '../../src/routes/handlers.ts'
+import { readCompleteInventory } from '../../src/routes/inventory.ts'
 import { makeFakeCtx } from '../support/fake-ctx.ts'
 import type { PluginContextLike } from '../../src/routes/session.ts'
 import { registerRoutes, type FetchRegisterFace, type FetchRouteSpec } from '../../src/routes/register.ts'
+
+describe('readCompleteInventory', () => {
+  it('rejects truthy non-boolean complete and uses its single retry', async () => {
+    let reads = 0
+    const warnings: string[] = []
+    const inventory = await readCompleteInventory(
+      { logger: { warn: (message) => warnings.push(message) } },
+      async () => {
+        reads += 1
+        return { rows: [], complete: 1 as unknown as boolean }
+      },
+    )
+
+    expect(inventory).toBeNull()
+    expect(reads).toBe(2)
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('清单快照不完整')
+  })
+})
 
 /**
  * 真实可写的工作区目录：`store.saveWorkspace` 的 `ensureParentDir` 走真实 `mkdir`，

@@ -1,4 +1,4 @@
-import type { SkillSummary, SkillRegistry } from '@deepseek-ai/dsh-skill'
+import type { SkillSummary } from '@deepseek-ai/dsh-skill'
 import type { EffectivePolicy } from '../policy/evaluate.ts'
 import { deniedNames } from '../policy/evaluate.ts'
 import type { PolicyStore } from '../policy/store.ts'
@@ -10,12 +10,24 @@ import {
 } from '../inventory/mcp.ts'
 import { rosterOf, type ServerRoster } from '../inventory/roster.ts'
 import { releaseOnce } from './dispose.ts'
-import { readAgentSkills, sameSkillPlace, type SkillLookup, type SkillsServiceLike } from '../inventory/skills.ts'
+import {
+  readAgentSkills,
+  sameSkillPlace,
+  type SkillLookup,
+  type SkillSnapshotSummary,
+  type SkillsServiceLike,
+} from '../inventory/skills.ts'
 import { asRecord, readFunction, readString } from '../shared/unknown.ts'
 import { applyMcpRestriction, type ScopedToolsFace } from './mcp.ts'
 import { applyPromptSuppression, type ScopedPromptFace } from './prompt.ts'
-import { isInheritedSummary, lookupBatch, ShadowProviders } from './shadow-provider.ts'
-import { applySkillShadow, releaseShadow, type ScopedSkillsFace, type ShadowVerification } from './skills.ts'
+import { isInheritedSummary, lookupBatch, ShadowProviders, type Registry } from './shadow-provider.ts'
+import {
+  applySkillShadow,
+  releaseShadow,
+  type ScopedSkillsFace,
+  type ShadowSkillsFace,
+  type ShadowVerification,
+} from './skills.ts'
 import {
   cwdOf,
   currentPlace,
@@ -73,7 +85,7 @@ export interface HookDeps {
   /** 当前 Agent 作用域上的 prompt 段落注册面（覆盖被隐藏 server 的说明段）。 */
   prompt: ScopedPromptFace
   logger: { warn(message: string): void }
-  /** True only while the host HMR transaction is replacing this plugin. */
+  /** 仅在宿主 HMR 事务正在替换此插件时为 true。 */
   isHmrReloading?: () => boolean
 }
 
@@ -110,6 +122,23 @@ function asAgentLike(value: unknown): AgentLike | null {
   }
 }
 
+function isSkillRegistry(value: unknown): value is Registry {
+  return readFunction(value, 'snapshot') !== null
+    && readFunction(value, 'get') !== null
+    && readFunction(value, 'registerProvider') !== null
+}
+
+function isSkillSummary(value: unknown): value is SkillSummary {
+  const record = asRecord(value)
+  const invocation = asRecord(record?.['invocation'])
+  return readString(record, 'name') !== null
+    && readString(record, 'description') !== null
+    && readString(record, 'source') !== null
+    && readString(record, 'provider') !== null
+    && typeof invocation?.['modelInvocable'] === 'boolean'
+    && typeof invocation['userInvocable'] === 'boolean'
+}
+
 /**
  * 重读两层策略并求值。读不到工作区策略时按「不进一步收窄」处理，而不是「保持上一次的值」。
  *
@@ -137,7 +166,7 @@ interface RoundPlan {
   layers?: object
   hasInventory: boolean
   verification: ShadowVerification
-  summaries?: ReadonlyMap<string, Record<string, unknown>>
+  summaries?: ReadonlyMap<string, SkillSnapshotSummary>
   /** 策略要求关闭、且名册里确实存在的 MCP server 名。 */
   hiddenMcps: string[]
   /** 本轮 skill 查找参数（`lookupOf` 的结果）：plan 算一次，shadow/复验原样复用。 */
@@ -195,7 +224,7 @@ async function planRound(
     : shadowSkillsOf(deps.getService, deps.skills, agent)
   let registry = providers.forRound(resolved, lookup)
   const skills = reuse ? { snapshot: () => verified.snapshot } : registry
-  const summaries = new Map<string, Record<string, unknown>>()
+  const summaries = new Map<string, SkillSnapshotSummary>()
   const deniedSkills = deniedNames(effective, 'skills')
   const invalidated = budget.skillsChanged
   budget.skillsChanged = false
@@ -342,9 +371,10 @@ async function applySkillPhase(
       // 加固（非必要）：异步读定义期间 Agent 可能已卸载，让注册在更早的位置停下。
       register: (definition, agent) => {
         if (!canKeepSeals()) return () => {}
-        if (typeof agent === 'object' && agent !== null && readFunction(skills, 'registerProvider') !== null) {
+        if (typeof agent === 'object' && agent !== null
+          && isSkillRegistry(skills) && isSkillSummary(definition)) {
           return state.shadowProviders.register(
-            skills as unknown as SkillRegistry, agent, definition as unknown as SkillSummary,
+            skills, agent, definition,
           )
         }
         return deps.scoped.register(definition, agent)
@@ -413,6 +443,15 @@ async function applyMcpPhase(
   const derived = plan.roster.expand(plan.hiddenMcps)
   const kept = plan.roster.keptOf(state.mcpDeny.keys(), new Set(plan.hiddenMcps))
   const proposed = [...new Set([...derived, ...kept])].sort()
+  const denyEntries: Array<[string, string]> = []
+  for (const name of proposed) {
+    const server = plan.roster.serverOf(name)
+    if (server === null) {
+      deps.logger.warn(`dsh-skill-scope: 无法解析被限制工具「${name}」的 server 归属，本轮不改变收窄状态`)
+      return { changed }
+    }
+    denyEntries.push([name, server])
+  }
   const mcpKey = `${plan.hiddenMcps.join(',')}|deny=${proposed.join(',')}`
   const owner = registryLayers(plan.tools)
   if (mcpKey !== state.mcpSeal?.key || owner !== state.mcpSeal?.owner) {
@@ -440,7 +479,7 @@ async function applyMcpPhase(
       return { changed }
     }
     state.mcpSeal = next
-    state.mcpDeny = new Map(proposed.map((name) => [name, plan.roster.serverOf(name)!]))
+    state.mcpDeny = new Map(denyEntries)
     state.mcpHidden = [...plan.hiddenMcps]
     changed = true
   }
@@ -578,8 +617,191 @@ export function installAgentHooks(
   const needsPolicyBatch = (record: AgentRecord, steady: ScanBudget): boolean =>
     record.schedule.policyPending === true && !record.creation && steady.snapshots >= 2 && !steady.lastComplete
 
-  const drainAgent = async (record: AgentRecord, source: string, steady: ScanBudget): Promise<void> => {
+  const locationChangedFor = (
+    record: AgentRecord,
+    place: ReturnType<typeof placeOfLookup>,
+    policyCwd: string | null,
+    servicesChanged: () => boolean,
+  ): (() => boolean) => () => {
+    if (servicesChanged()) return true
+    if (policyCwd !== cwdOf(deps.getService, record.state.agent)) return true
+    const current = currentPlace(deps.getService, record.state.agent)
+    // HMR 退订后仍可能完成创建，远端切换不能依赖事件。纯本地 ensure 的
+    // 返回值可能尚未反映在 get 上，此时策略目录变化已由上面的检查覆盖。
+    return current !== null
+      && (place.host !== null || current.host !== null || movedDuringApply.has(record))
+      && !samePlace(current, place)
+  }
+
+  const configureRoundVerification = (
+    record: AgentRecord,
+    budget: ScanBudget,
+    computed: RoundPlan,
+    lookup: SkillLookup,
+    place: ReturnType<typeof placeOfLookup>,
+    servicesChanged: () => boolean,
+    isActive: () => boolean,
+    limit: number,
+  ): void => {
+    const { state } = record
+    // 定向补查未取得新快照，不能结清上一轮的复验。
+    if (computed.hasInventory) delete state.verifyOnRead
+    if (budget.snapshots >= limit) {
+      // 本次仍须同步落地。只延后写后诊断。
+      computed.verification.deferVerification = (verify) => {
+        if (!record.creation) {
+          // 稳态两次读取都已用完。复用下次请求的首份完整快照，不排第三次扫描。
+          state.verifyOnRead = true
+          return
+        }
+        // 创建监听器可能属于已停用的旧实例。实际写入者持有当前调度表。
+        budget.scheduleVerification = () => scheduleVerification(record, budget, async () => {
+          if (isActive() && !servicesChanged() && !lookup.signal?.aborted && samePlace(place, state.lastLookup)) {
+            await verify()
+          }
+        })
+      }
+      return
+    }
+
+    computed.verification.onVerify = (snapshot) => {
+      budget.snapshots++
+      const verified = { lookup, snapshot, layers: computed.layers }
+      budget.verified = verified
+      const discard = (): void => {
+        budget.lastComplete = false
+        if (budget.verified === verified) delete budget.verified
+      }
+      void snapshot.then(result => { if (result.complete !== true) discard() }, discard)
+    }
+  }
+
+  const applyPendingToolChangeWithoutSkillRescan = async (
+    record: AgentRecord,
+    lookup: SkillLookup,
+    budget: ScanBudget,
+    isActive: () => boolean,
+    locationChanged: () => boolean,
+    canKeepSeals: () => boolean,
+  ): Promise<boolean> => {
+    if (budget.snapshots < (record.creation ? 4 : 2) || budget.lastComplete || record.state.mcpHidden.length === 0) {
+      return false
+    }
+    const plan = await planMcp(deps, record.state, lookup, record.state.mcpHidden)
+    if (plan && isActive() && !locationChanged()) {
+      await applyMcpPhase({ deps, state: record.state, plan, chain: serial(), canKeepSeals })
+    }
+    return true
+  }
+
+  const runScheduledRound = async (
+    record: AgentRecord,
+    steady: ScanBudget,
+    round: { discardedSnapshot: boolean; locationChanged: () => boolean },
+    isActive: () => boolean,
+    canKeepSeals: () => boolean,
+  ): Promise<void> => {
+    const { state, schedule } = record
+    // ensure 可能恢复工作目录，先定位再读策略，避免按旧目录扫描一轮。
+    const lookup = await lookupOf(deps.getService, state.agent, record.creation?.signal)
+    if (!isActive()) return
+    const policyCwd = cwdOf(deps.getService, state.agent)
+    const place = placeOfLookup(lookup)
+    let servicesChanged = (): boolean => false
+    round.locationChanged = locationChangedFor(record, place, policyCwd, servicesChanged)
+    const effective = await evaluate(deps, policyCwd)
+    if (!isActive()) return
+    if (round.locationChanged()) {
+      schedule.pending = true
+      return
+    }
+
+    const budget = record.creation ?? steady
+    const limit = record.creation ? 4 : 2
+    active.set(record, budget)
+    const toolsPending = schedule.toolsPending
+    schedule.toolsPending = false
+    // 复验失败不能吞掉同时到达的工具通知。只扩展已生效的隐藏集，
+    // 不采用新策略，不解除任何已有 deny，也不额外扫描技能目录。
+    if (toolsPending) {
+      const handled = await applyPendingToolChangeWithoutSkillRescan(
+        record,
+        lookup,
+        budget,
+        isActive,
+        round.locationChanged,
+        canKeepSeals,
+      )
+      if (handled) return
+    }
+
+    const retry = round.discardedSnapshot || budget.snapshots >= 2
+    const computed = await planRound(deps, state.agent, effective, state, lookup, retry, budget, limit)
+    if (!isActive()) return
+    if (computed === null) {
+      round.discardedSnapshot = true
+      if (!budget.retriedUnreadable) {
+        budget.retriedUnreadable = true
+        schedule.pending = true
+      }
+      return
+    }
+
+    // 换目录和切换 preset 注册表都会使已读清单失效。比较底层对象，忽略代理变化。
+    const toolsLayers = registryLayers(computed.tools)
+    servicesChanged = () =>
+      computed.layers !== registryLayers(skillsOf(deps.getService, deps.skills, state.agent))
+      || toolsLayers !== registryLayers(toolsOf(deps.getService, deps.tools, state.agent))
+    round.locationChanged = locationChangedFor(record, place, policyCwd, servicesChanged)
+    if (round.locationChanged()) {
+      round.discardedSnapshot = true
+      schedule.pending = true
+      return
+    }
+
+    state.lastLookup = place
+    state.lastPolicyCwd = policyCwd
+    reground(state, effective)
+    // HMR 只停止排程，允许已开始的阶段提交句柄。真正销毁时新旧轮都要停止。
+    const canContinue = (): boolean => isActive() && !round.locationChanged()
+    configureRoundVerification(record, budget, computed, lookup, place, servicesChanged, isActive, limit)
+    const { changed } = await applyRound(deps, state, computed, canKeepSeals, canContinue)
+    // 写后复验允许再求值一次，不增加扫描。真实外部通知仍会设置 pending。
+    if (changed && (budget.snapshots < limit || budget.verified)) schedule.pending = true
+  }
+
+  const runDrainIteration = async (
+    record: AgentRecord,
+    source: string,
+    steady: ScanBudget,
+    discardedSnapshot: boolean,
+    isActive: () => boolean,
+    canKeepSeals: () => boolean,
+  ): Promise<{ stop: boolean; discardedSnapshot: boolean }> => {
     const { state, schedule, chain } = record
+    if (needsPolicyBatch(record, steady)) return { stop: true, discardedSnapshot }
+    schedule.policyPending = false
+    schedule.pending = false
+    movedDuringApply.delete(record)
+    const round = { discardedSnapshot, locationChanged: (): boolean => false }
+    try {
+      await chain(async () => {
+        if (isActive()) await runScheduledRound(record, steady, round, isActive, canKeepSeals)
+      })
+    } catch (error) {
+      ctx.logger.warn(`dsh-skill-scope: ${source} 落地失败（agent=${state.agent.id}）：${String(error)}`)
+    }
+    // ensure 初始化时会为自己的目录提交一条事件。相同位置是日志写入，不重跑整轮；
+    // 真实位置变化才重排，并丢弃这次读取结果。
+    if (isActive() && round.locationChanged()) {
+      round.discardedSnapshot = true
+      schedule.pending = true
+    }
+    return { stop: false, discardedSnapshot: round.discardedSnapshot }
+  }
+
+  const drainAgent = async (record: AgentRecord, source: string, steady: ScanBudget): Promise<void> => {
+    const { schedule } = record
     if (schedule.disposed || schedule.applying || stopped) return
     schedule.applying = true
     // HMR 时首轮不能在尚无封条时放行。未接管前由旧实例完成创建；已接管则由
@@ -591,116 +813,9 @@ export function installAgentHooks(
     let discardedSnapshot = false
     try {
       do {
-        // 并发保存尚未获得一次有效读取机会。保留 pending，让外层在同一 flight 中
-        // 开启独立稳态批次。普通宿主通知及创建期都不得追加预算。
-        if (needsPolicyBatch(record, steady)) return
-        schedule.policyPending = false
-        schedule.pending = false
-        movedDuringApply.delete(record)
-        let servicesChanged = (): boolean => false
-        let locationChanged = (): boolean => false
-        try {
-          await chain(async () => {
-            if (!isActive()) return
-            // ensure 可能恢复工作目录，先定位再读策略，避免按旧目录扫描一轮。
-            const lookup = await lookupOf(deps.getService, state.agent, record.creation?.signal)
-            if (!isActive()) return
-            const policyCwd = cwdOf(deps.getService, state.agent)
-            const place = placeOfLookup(lookup)
-            locationChanged = (): boolean => {
-              if (servicesChanged()) return true
-              if (policyCwd !== cwdOf(deps.getService, state.agent)) return true
-              const current = currentPlace(deps.getService, state.agent)
-              // HMR 退订后仍可能完成创建，远端切换不能依赖事件。纯本地 ensure 的
-              // 返回值可能尚未反映在 get 上，此时策略目录变化已由上面的检查覆盖。
-              return current !== null && (place.host !== null || current.host !== null || movedDuringApply.has(record))
-                && !samePlace(current, place)
-            }
-            const effective = await evaluate(deps, policyCwd)
-            if (!isActive()) return
-            if (locationChanged()) {
-              schedule.pending = true
-              return
-            }
-            const budget = record.creation ?? steady
-            const limit = record.creation ? 4 : 2
-            active.set(record, budget)
-            const toolsPending = schedule.toolsPending
-            schedule.toolsPending = false
-            // 复验失败不能吞掉同时到达的工具通知。只扩展已生效的隐藏集，
-            // 不采用新策略，不解除任何已有 deny，也不额外扫描技能目录。
-            if (toolsPending && budget.snapshots >= limit && !budget.lastComplete && state.mcpHidden.length) {
-              const plan = await planMcp(deps, state, lookup, state.mcpHidden)
-              if (plan && isActive() && !locationChanged()) {
-                await applyMcpPhase({ deps, state, plan, chain: serial(), canKeepSeals })
-              }
-              return
-            }
-            const retry = discardedSnapshot || budget.snapshots >= 2
-            const computed = await planRound(deps, state.agent, effective, state, lookup, retry, budget, limit)
-            if (!isActive()) return
-            if (computed === null) {
-              discardedSnapshot = true
-              if (!budget.retriedUnreadable) {
-                budget.retriedUnreadable = true
-                schedule.pending = true
-              }
-              return
-            }
-            // 换目录和切换 preset 注册表都会使已读清单失效。比较底层对象，忽略代理变化。
-            const toolsLayers = registryLayers(computed.tools)
-            servicesChanged = () =>
-              computed.layers !== registryLayers(skillsOf(deps.getService, deps.skills, state.agent))
-              || toolsLayers !== registryLayers(toolsOf(deps.getService, deps.tools, state.agent))
-            if (locationChanged()) {
-              discardedSnapshot = true
-              schedule.pending = true
-              return
-            }
-            state.lastLookup = place
-            state.lastPolicyCwd = policyCwd
-            reground(state, effective)
-            // HMR 只停止排程，允许已开始的阶段提交句柄。真正销毁时新旧轮都要停止。
-            const canContinue = (): boolean => isActive() && !locationChanged()
-            // 定向补查未取得新快照，不能结清上一轮的复验。
-            if (computed.hasInventory) delete state.verifyOnRead
-            if (budget.snapshots >= limit) {
-              // 本次仍须同步落地。只延后写后诊断。
-              computed.verification.deferVerification = (verify) => {
-                if (!record.creation) {
-                  // 稳态两次读取都已用完。复用下次请求的首份完整快照，不排第三次扫描。
-                  state.verifyOnRead = true
-                  return
-                }
-                // 创建监听器可能属于已停用的旧实例。实际写入者持有当前调度表。
-                budget.scheduleVerification = () => scheduleVerification(record, budget, async () => {
-                  if (isActive() && !servicesChanged() && !lookup.signal?.aborted && samePlace(place, state.lastLookup)) await verify()
-                })
-              }
-            } else computed.verification.onVerify = (snapshot) => {
-              budget.snapshots++
-              const verified = { lookup, snapshot, layers: computed.layers }
-              budget.verified = verified
-              const discard = (): void => {
-                budget.lastComplete = false
-                if (budget.verified === verified) delete budget.verified
-              }
-              void snapshot.then(result => { if (result.complete !== true) discard() }, discard)
-            }
-            const { changed } = await applyRound(deps, state, computed, canKeepSeals, canContinue)
-            // 写后复验允许再求值一次，不增加扫描。真实外部通知仍会设置 pending。
-            if (changed && (budget.snapshots < limit || budget.verified)) schedule.pending = true
-          })
-        } catch (error) {
-          ctx.logger.warn(`dsh-skill-scope: ${source} 落地失败（agent=${state.agent.id}）：${String(error)}`)
-        }
-        // 本轮期间到达的 `workspace-root/change` 一律不排程（见 onSessionEvent）：`ensure`
-        // 初始化时会为自己的目录提交一条。这里读一次投影，与本轮 lookup 的位置不同才再排
-        // 一轮——相同说明事件只是把本轮已采用的目录写进日志，不重跑整轮（快照预算）。
-        if (isActive() && locationChanged()) {
-          discardedSnapshot = true
-          schedule.pending = true
-        }
+        const result = await runDrainIteration(record, source, steady, discardedSnapshot, isActive, canKeepSeals)
+        if (result.stop) return
+        discardedSnapshot = result.discardedSnapshot
       } while (schedule.pending && isActive())
     } finally {
       schedule.applying = false

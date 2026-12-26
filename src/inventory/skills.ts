@@ -49,6 +49,17 @@ export interface SkillInventory {
   complete: boolean
 }
 
+/** 宿主快照里可复用的 skill 摘要，不包含完整正文。 */
+export interface SkillSnapshotSummary extends Record<string, unknown> {
+  name: string
+  description?: string
+  source?: string
+  provider?: string
+  path?: string
+  resourceBase?: { path?: string }
+  invocation?: { modelInvocable?: boolean }
+}
+
 /**
  * 交给 `SkillRegistry` 的查找参数（与宿主 `SkillLookupOptions` 同口径）。
  *
@@ -67,16 +78,7 @@ export interface SkillLookup {
 /** `dsh-skill` 服务的最小面：只声明本模块用到的成员，便于注入替身。 */
 export interface SkillsServiceLike {
   snapshot(options: Partial<SkillLookup>): Promise<{
-    skills: Array<{
-      name: string
-      description?: string
-      source?: string
-      provider?: string
-      path?: string
-      /** 官方判定的第二条信号：有些官方 provider 只给资源根、不给 `path`。 */
-      resourceBase?: { path?: string }
-      invocation?: { modelInvocable?: boolean }
-    }>
+    skills: SkillSnapshotSummary[]
     complete: boolean
   }>
 }
@@ -102,7 +104,7 @@ export async function readGlobalSkills(
   options: InventoryOptions,
 ): Promise<SkillInventory> {
   const result = await skills.snapshot({})
-  return { rows: toRows(result.skills, options.showOfficialSkills), complete: result.complete }
+  return { rows: toRows(result.skills, options.showOfficialSkills), complete: result.complete === true }
 }
 
 /**
@@ -124,7 +126,7 @@ export async function readAgentSkills(
   // 目录，读到别人的 `.dsh/skills`；因此 `lookupOf` 在「没有工作区」时省略 `cwd` 字段。
   const result = await skills.snapshot(lookup)
   options.onSnapshot?.(result)
-  return { rows: toRows(result.skills, options.showOfficialSkills), complete: result.complete }
+  return { rows: toRows(result.skills, options.showOfficialSkills), complete: result.complete === true }
 }
 
 /**

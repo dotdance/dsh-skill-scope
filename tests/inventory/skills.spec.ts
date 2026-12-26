@@ -47,6 +47,21 @@ describe('readGlobalSkills', () => {
     // 必须是空对象：带 cwd 会把全局读变成工作区读，带 scope 会误取某一 agent 的层。
     expect(fake.calls).toEqual([{}])
   })
+
+  it('treats only literal true as a complete snapshot', async () => {
+    const invalidComplete = {
+      snapshot: async () => ({ skills: [], complete: 1 }),
+    } as unknown as SkillsServiceLike
+    const global = await readGlobalSkills(invalidComplete, { showOfficialSkills: false })
+    const agent = await readAgentSkills(
+      invalidComplete,
+      { scope: { id: 's1' }, cwd: '/w' },
+      { showOfficialSkills: false },
+    )
+
+    expect(global.complete).toBe(false)
+    expect(agent.complete).toBe(false)
+  })
 })
 
 describe('readAgentSkills', () => {

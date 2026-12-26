@@ -1,4 +1,7 @@
-import type { SkillLookup, SkillsServiceLike } from '../inventory/skills.ts'
+import { z } from 'zod'
+import type { SkillLookup, SkillSnapshotSummary, SkillsServiceLike } from '../inventory/skills.ts'
+
+const invocationSchema = z.record(z.string(), z.unknown())
 
 /** 把完整定义复制进 Agent 作用域所需的 skill 查询面。 */
 export interface ShadowSkillsFace extends SkillsServiceLike {
@@ -35,7 +38,7 @@ export interface ApplySkillShadowInput {
   /** 落地后回读复验（只警告，不回滚）。 */
   verifyStillVisible?: boolean
   verification?: ShadowVerification
-  summaries?: ReadonlyMap<string, Record<string, unknown>>
+  summaries?: ReadonlyMap<string, SkillSnapshotSummary>
   /** 异步读取定义后，原查找位置可能已经失效。 */
   canRegister?: () => boolean
 }
@@ -48,6 +51,11 @@ export interface ApplySkillShadowResult {
 }
 
 type ShadowDefinition = { name: string; definition: Record<string, unknown> }
+
+export interface ShadowInvocation extends Record<string, unknown> {
+  modelInvocable: false
+  userInvocable: boolean
+}
 
 /** 旧注册表和当前注册表共用重试语义。只有成功释放才可从记录中移除。 */
 export function releaseShadow(
@@ -175,8 +183,8 @@ function registerShadow(scoped: ScopedSkillsFace, item: ShadowDefinition, scope:
   return scoped.register({ ...item.definition, invocation: shadowInvocation(item.definition['invocation']) }, scope)
 }
 
-export function shadowInvocation(raw: unknown) {
-  const invocation = raw && typeof raw === 'object' && !Array.isArray(raw)
-    ? raw as Record<string, unknown> : {}
+export function shadowInvocation(raw: unknown): ShadowInvocation {
+  const parsed = invocationSchema.safeParse(raw)
+  const invocation = parsed.success ? parsed.data : {}
   return { ...invocation, modelInvocable: false, userInvocable: invocation['userInvocable'] !== false }
 }

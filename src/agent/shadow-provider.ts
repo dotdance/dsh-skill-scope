@@ -1,5 +1,10 @@
 import type { SkillDefinition, SkillLookupOptions, SkillRegistry, SkillSummary } from '@deepseek-ai/dsh-skill'
-import { rememberProvider, SHADOW_PROVIDER_PREFIX, type SkillsServiceLike } from '../inventory/skills.ts'
+import {
+  rememberProvider,
+  SHADOW_PROVIDER_PREFIX,
+  type SkillSnapshotSummary,
+  type SkillsServiceLike,
+} from '../inventory/skills.ts'
 import { asRecord, readFunction } from '../shared/unknown.ts'
 import { shadowInvocation } from './skills.ts'
 
@@ -7,7 +12,7 @@ import { shadowInvocation } from './skills.ts'
  * 远端 get 每次都会重新发现整个目录。只有确认来源在父层时，才可延迟到手动调用时读正文。
  * layers.peek 是宿主内部接口，缺失或结构变化时回退到完整 get，保留 Agent 自有定义。
  */
-export function isInheritedSummary(registry: unknown, scope: unknown, summary: Record<string, unknown>): boolean {
+export function isInheritedSummary(registry: unknown, scope: unknown, summary: SkillSnapshotSummary): boolean {
   if (typeof summary['provider'] !== 'string' || typeof summary['description'] !== 'string'
     || typeof summary['source'] !== 'string' || !readFunction(registry, 'registerProvider')) return false
   try {
@@ -27,7 +32,7 @@ export function isInheritedSummary(registry: unknown, scope: unknown, summary: R
 }
 
 type Catalog = { rows: Map<string, SkillSummary>; complete: boolean }
-type Registry = Pick<SkillRegistry, 'registerProvider' | 'get' | 'snapshot'>
+export type Registry = Pick<SkillRegistry, 'registerProvider' | 'get' | 'snapshot'>
 
 type Entry = SkillSummary | SkillDefinition
 

@@ -4,8 +4,14 @@ import type { AgentRecord } from './state.ts'
 const HANDOFF_KEY = Symbol.for('dsh-skill-scope.handoff.records')
 type Pending = Map<unknown, AgentRecord>
 
+interface AgentHandoffs {
+  leave(records: readonly AgentRecord[]): void
+  take(scope: unknown): AgentRecord | undefined
+  takeUnclaimed(unreadable?: ReadonlySet<unknown>): AgentRecord[]
+}
+
 /** 同一 Cordis 根上下文的插件实例共享交接表。不同宿主独立清理，互不释放。 */
-export function handoffsFor(root: object) {
+export function handoffsFor(root: object): AgentHandoffs {
   const shared = globalThis as typeof globalThis & { [HANDOFF_KEY]?: WeakMap<object, Pending> }
   const hosts = shared[HANDOFF_KEY] ??= new WeakMap<object, Pending>()
   const pending = hosts.get(root) ?? new Map<unknown, AgentRecord>()

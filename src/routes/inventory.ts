@@ -128,7 +128,11 @@ export async function readWorkspaceSkills(
   if (!view.lookup) return { ...global, fromGlobal }
   const scoped = await readAgentSkills(skills, view.lookup, { showOfficialSkills })
   const extra = scoped.rows.filter((row) => !fromGlobal.has(row.name))
-  return { rows: [...global.rows, ...extra], complete: global.complete && scoped.complete, fromGlobal }
+  return {
+    rows: [...global.rows, ...extra],
+    complete: global.complete === true && scoped.complete === true,
+    fromGlobal,
+  }
 }
 
 /** 清单读取的尝试次数。理由见 `readCompleteInventory`。 */
@@ -149,7 +153,7 @@ export async function readCompleteInventory<T extends SkillInventory>(
   for (let attempt = 1; attempt <= INVENTORY_ATTEMPTS; attempt += 1) {
     try {
       const inventory = await read()
-      if (inventory.complete) return inventory
+      if (inventory.complete === true) return inventory
       last = '清单快照不完整'
     } catch (error) {
       last = `读取清单失败：${String(error)}`
