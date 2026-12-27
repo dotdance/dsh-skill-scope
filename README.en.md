@@ -6,7 +6,6 @@
 [![npm package](https://img.shields.io/npm/v/%40dotdance%2Fdsh-skill-scope.svg?label=npm%20package)](https://www.npmjs.com/package/@dotdance/dsh-skill-scope)
 [![npm downloads](https://img.shields.io/npm/dt/%40dotdance%2Fdsh-skill-scope.svg?label=npm%20downloads)](https://www.npmjs.com/package/@dotdance/dsh-skill-scope)
 [![DSH Web Plugin](https://img.shields.io/badge/DSH%20Web-Plugin-0f766e.svg)](https://github.com/dotdance/dsh-skill-scope)
-[![DSH >=0.4.0-alpha.1 <0.6.0-0](https://img.shields.io/badge/DSH-%3E%3D0.4.0--alpha.1%20%3C0.6.0--0-2563eb.svg)](#installation)
 ![node](https://img.shields.io/badge/node-%5E22.19.0%20%7C%7C%20%3E%3D24-3c873a.svg)
 
 **Choose which skills and MCP servers each workspace uses to reduce model context. Tools already loaded on demand remain available in the current session.**

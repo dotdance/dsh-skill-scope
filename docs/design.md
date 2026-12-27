@@ -1,6 +1,6 @@
 # dsh-skill-scope 设计文档
 
-- 基准：DSH `0.4.0-alpha.1`（`@deepseek-ai/cordis` `4.2.2-alpha.3`）；声明兼容范围以 `package.json` 的 `engines.dsh` 为准。
+- 基准：DSH `0.4.0-alpha.1`（`@deepseek-ai/cordis` `4.2.2-alpha.3`）；不声明 DSH 版本范围，任意 DSH 版本都通过兼容门禁。
 - 状态：实现完成，本文件的机制与不变量是当前口径。
 - 引用格式：`<包>/lib/<文件>:<行号>`，包根与复核方式见 §12。正文结论只引用已装官方包。
 
@@ -594,8 +594,8 @@ inner.systemPrompt.section({
 | 包名 | `dsh-skill-scope`（与仓库同名） |
 | 许可 | MIT |
 | 模块形态 | `type: "module"`，`exports`: `.` → `lib/index.js`，`./client` → `lib/client.js` |
-| engines | `node: "^22.19.0 || >=24.0.0"`；`dsh: ">=0.4.0-alpha.1 <0.6.0-0"`（下限 `0.4.0-alpha.1`：本版实现以该代的 `workingDirectory`、`SkillLookupOptions` 与 `serviceFor` 为准；上界 `<0.6.0-0` 挡住 0.6 的接口变化） |
-| 兼容性 | **`engines.dsh`** 与 **`peerDependencies` 里的 `@deepseek-ai/dsh-*` 区间**都是被消费的机制，由 `dsh-app-boot` 的 `evaluatePluginCompatibility` 判定。**二者不是并存关系：一旦声明 `engines.dsh`，它单独决定，`peerDependencies` 里的 dsh 项被完全忽略**（`dsh-app-boot/README.md:52`：「When the manifest declares `engines.dsh`, that range alone decides and `peerDependencies` are ignored.」）。`peerDependencies` 里**非 dsh 的项**（`@deepseek-ai/cordis`、`react`）不受影响，仍照常生效。两条声明必须用**同一区间**：声明了 `engines.dsh` 的宿主看前者，未实现该判定机制的宿主只看 `peerDependencies`。不存在的 `dsh.engines.dsh` / `dsh.compatibility.dshReleases` 仍不采用。 |
+| engines | 只有 `node: "^22.19.0 || >=24.0.0"`；不含 `dsh` 项 |
+| 兼容性 | 不声明 DSH 版本范围：`engines.dsh` 不存在，`peerDependencies` 里也没有 `@deepseek-ai/dsh` 或 `@deepseek-ai/dsh-*` 项，因此 `dsh-app-boot` 的 `evaluatePluginCompatibility`（`dsh-app-boot/src/plugin-compatibility.ts` 的 `unmetRequirements`）不产生版本要求，任意 DSH 运行时版本都通过。`peerDependencies` 里非 dsh 的项（`@deepseek-ai/cordis`、`react`）不受影响，仍照常生效；`dependencies` 里的 `@deepseek-ai/dsh-atomic-write` 与 `@deepseek-ai/dsh-home-paths` 保留原区间，但不参与门禁判定。 |
 | bundle | `dsh.bundle.patch` → `./cordis.patch.yml`（`insert` 一行 `dsh-skill-scope`） |
 | client | `dsh.client = { platform: 'web', inject: ['@deepseek-ai/dsh-client-connection', '@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-client-ui-layout', '@deepseek-ai/dsh-client-locale', '@deepseek-ai/dsh-client-ui-primitives'] }`，**不声明 `external`**（字段语义见 `@deepseek-ai/dsh-package-manifest/lib/types/types.d.ts:75-92`：`inject` 只是信息性包名依赖，**不是** cordis 服务注入；`external` 只列 baseline 之外、来自**别的插件**的 client 半边，本插件没有这类依赖）。`ui-primitives` 必须写在 `inject` 里，因为客户端 import 的正是它的 `/client` 子路径 |
 | 不采用 | `dsh.dynamic`（那是某个插件开发回路的私有约定，官方 `dsh-client-modules` 不读，因此不是可用契约） |
