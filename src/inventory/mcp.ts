@@ -86,7 +86,8 @@ export function toolNamesOf(tools: McpToolFace, scope?: unknown): string[] | nul
 /**
  * 某作用域可被 `restrict` 收窄的工具名（继承面）。`null` = 读不到 / 形状不符。
  * 它只含继承来的工具名（agent 自有层的工具永远不可收窄），比可见面小；缺了只能退化成只读，
- * 但不能用可见面顶替：`restrict` 只校验 `allow`，`deny` 里的未知名字是惰性的。
+ * 但不能用可见面顶替：`restrict` 只校验 `allow` 里的未知名（保留名 `run_code` 在 `deny` 中也会被拒绝），
+ * 其余 `deny` 名字惰性接受。
  */
 export function restrictableNamesOf(tools: McpToolFace, scope?: unknown): ReadonlySet<string> | null {
   if (typeof tools.names === 'function') {

@@ -1,11 +1,7 @@
 /**
- * 路由层的清单读取：把「读一次清单」的**重试与降级口径**从 HTTP 处理函数里搬出来。
- *
- * 这些函数原先住在 `src/routes/handlers.ts`，于是每个 handler 都得先知道「清单可能残缺、
- * 可能要重试、`showOfficialSkills` 要同一入参喂两份清单」这些细节。现在处理函数只负责
- * 解析入参、调用、组装信封；这里负责「读到的是什么」和「读不清怎么办」。
- *
- * 上游真相本身不在这里，在 `src/policy/upstream.ts`——那一层是纯函数，不需要 `RouteDeps`。
+ * 路由层的清单读取：集中处理「读一次清单」的重试与降级口径。
+ * 处理函数负责解析入参、调用与组装信封；这里负责读到的是什么、读不清怎么办。
+ * 上游真相在 `src/policy/upstream.ts`。
  */
 
 import { scopeOf, skillsOf, toolsOf } from '../agent/lookup.ts'

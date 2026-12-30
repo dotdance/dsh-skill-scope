@@ -1,6 +1,6 @@
 # dsh-skill-scope 本地规则
 
-**Q1 遮蔽不许有窗口**：任意时刻（含交接那一瞬），被隐藏 server 的每个可收窄工具（`names(scope).restrictable` 里的继承面；agent own 层已加载的 on-demand 工具宿主豁免 `restrict`，不在覆盖范围）都必须被至少一层 `restrict` deny 覆盖，被隐藏 skill 必须有生效 shadow。做法固定走 `seal.ts` 的 `swap`：先装新后放旧、装失败不动旧句柄、空状态返回 `{ key, release: null }` 而非 `null`、同 key 不重装、shadow 不撕了重贴、deny 只随策略解除变小（宿主不校验 deny 名）。
+**Q1 遮蔽不许有窗口**：任意时刻（含交接那一瞬），被隐藏 server 的每个可收窄工具（`names(scope).restrictable` 里的继承面；agent own 层已加载的 on-demand 工具宿主豁免 `restrict`，不在覆盖范围）都必须被至少一层 `restrict` deny 覆盖，被隐藏 skill 必须有生效 shadow。做法固定走 `seal.ts` 的 `swap`：先装新后放旧、装失败不动旧句柄、空状态返回 `{ key, release: null }` 而非 `null`、同 key 不重装、shadow 不撕了重贴、deny 只随策略解除变小（保留名 run_code 除外，宿主不校验其余 deny 名）。
 
 **Q2 新建会话不许变慢**：`agent/created` 必须 `await` 落地，宿主 `skills.snapshot`（全盘扫描）次数硬预算 = create ≤ 4、稳态轮 ≤ 2；多一次就得在同一提交给实测对比并改这两行。
 

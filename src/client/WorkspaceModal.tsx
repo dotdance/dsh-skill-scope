@@ -63,7 +63,7 @@ export function WorkspaceModal(props: WorkspaceModalProps): ReactNode {
   const sessionId = props.sessionId
 
   /**
-   * 保存：只合并 `revision` 与 `policy`，绝不整体替换视图。读取路由返回的是「读取那一刻」的快照
+   * 保存：只合并 `revision` 与 `workspace`，绝不整体替换视图。读取路由返回的是「读取那一刻」的快照
    * （`exists` / `inventory` / `live` 等），而 `src/routes/handlers.ts` 回吐整个 `WorkspaceValue`
    * 且 `exists` 是写文件前的旧值；界面应继续显示用户做出本次保存所依据的状态。
    */
@@ -267,12 +267,10 @@ export function WorkspaceChip(props: WorkspaceChipProps): ReactNode {
   if (!props.hasSession || !blank) return null
   return (
     <button type="button" className={styles.chip} data-testid="workspace-chip" onClick={props.onOpen}>
-      {/*
-        与侧栏「全局 Skills」条目同一个图标。尺寸取 14：与输入栏右侧搜索引擎图标一致。
-      */}
+      {/* 与侧栏「全局 Skills」条目同一个图标；14px 与右侧输入栏控件对齐。 */}
       <CloverIcon size={14} />
-      {t('action.open')}
-      <Chevron open={false} size={12} className={styles.chipChevron} />
+      <span className={styles.chipLabel}>{t('action.open')}</span>
+      <Chevron size={12} className={styles.chipChevron} />
     </button>
   )
 }

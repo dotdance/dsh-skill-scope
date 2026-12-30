@@ -744,6 +744,8 @@
   align-items: center;
   gap: 5px;
   height: 28px;
+  min-width: 0;
+  max-width: 168px;
   padding: 0 6px 0 8px;
   border: none;
   border-radius: var(--dsw-radius-sm, 8px);
@@ -772,4 +774,11 @@
 .chipChevron {
   flex: none;
   color: var(--dsw-alias-label-caption, currentColor);
+}
+
+.chipLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

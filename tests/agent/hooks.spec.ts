@@ -2659,7 +2659,7 @@ describe('installAgentHooks', () => {
   })
 
   it('treats an empty deny as a real answer', async () => {
-    // 受支持代的 `restrict` 不校验 `deny` 里的名字，空集合法 ⇒ 照常落盘 `alpha|deny=`、不写 warn；
+    // 受支持代的 `restrict` 不校验 `deny` 里的未知名字（保留名 `run_code` 除外），空集合法 ⇒ 照常落盘 `alpha|deny=`、不写 warn；
     // 误把「隐藏集非空、切出的 `deny` 为空」当读短会让 `mcpSeal` 停在 `null`、MCP 状态不落地。
     const ctx = makeFakeCtx()
     const harness = makeHarness({

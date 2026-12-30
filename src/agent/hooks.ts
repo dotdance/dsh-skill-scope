@@ -25,7 +25,6 @@ import {
   applySkillShadow,
   releaseShadow,
   type ScopedSkillsFace,
-  type ShadowSkillsFace,
   type ShadowVerification,
 } from './skills.ts'
 import {
@@ -51,12 +50,12 @@ import {
 } from './state.ts'
 
 /**
- * 事件接线：把宿主事件翻成「重新求值策略 → 重算隐藏集 → 重新落地」，收窄只在
- * `agent/created` 与该会话后续的清单变化时执行，不挂 `agent/pre-step`。
+ * 事件接线：把宿主事件翻成「重新求值策略 → 重算隐藏集 → 重新落地」。
+ * 创建时 `agent/created` 必须等过滤落地才返回；后续保存、清单变化、MCP 配置变化、
+ * 工作目录变化与插件装配恢复都会重放。不挂 `agent/pre-step`。
  *
- * `agent/created` 的监听器必须等过滤真正落地才返回（宿主 `announce()` 会 await 它），
- * 这是「落地早于首次装配」的唯一屏障；但 `mcp:<server>` 段落不随工具可见性消失，仍需
- * 在同一轮覆盖同名段落（见 `src/agent/prompt.ts`）。策略不冻结，每轮重读两层并求值。
+ * `mcp:<server>` 段落不随工具可见性消失，仍需在同一轮覆盖同名段落（见 `src/agent/prompt.ts`）。
+ * 策略不冻结，每轮重读两层并求值。
  */
 
 /** Host 侧 ctx 的最小面：`on` 订阅、`effect` 纳管、`logger`（服务读取走 `HookDeps.getService`）。 */
@@ -285,7 +284,8 @@ async function planMcp(
   const scope = lookup.scope
   // 可见面只含当前可见工具，隐藏后会消失并误判成可释放；必须用 upstream 收窄前的
   // inherited-tool 清单，即 `tools.names(scope).restrictable`。读不到整轮跳过，
-  // 不拿可见面顶替（`restrict` 对未知名字只校验 `allow`，但收窄面会因此变小）。
+  // 不拿可见面顶替（`restrict` 只校验 `allow` 的未知名字，保留名 `run_code` 除外，
+  // 但收窄面会因此变小）。
   const tools = toolsOf(deps.getService, deps.tools, agent)
   const restrictableNames = restrictableNamesOf(tools, scope)
   if (restrictableNames === null) {
@@ -436,10 +436,10 @@ async function applyMcpPhase(
   const scope = plan.lookup.scope
   let changed = false
   // 入口不判 `canKeepSeals()`：`applyRound` 刚判过且中间无 await，段内被 disposed 由下面晚到分支处理。
-  // ── MCP 侧：`applyMcpRestriction` 不接收 `serial`，由本层串行化；当轮展开结果并上上轮仍在
+  // ── MCP 侧：`applyMcpRestriction` 不接收 `serial`，由本层串行化；当轮展开结果并上轮仍在
   // 隐藏集里的名字、不覆盖——`deny` 只随策略解除变小，而它是「先挂新层、后撤旧层」，覆盖式
   // 写法会让漏掉的工具在窗口内重新可见。解析口径与展开都由 `plan.roster` 提供（同一本名册）。
-  // 上轮的名字不要求当前仍可收窄：`deny` 里的未知名字是惰性的，不会抛错。
+  // 上轮的名字不要求当前仍可收窄：除保留名 `run_code` 外，`deny` 里的未知名字是惰性的，不会抛错。
   const derived = plan.roster.expand(plan.hiddenMcps)
   const kept = plan.roster.keptOf(state.mcpDeny.keys(), new Set(plan.hiddenMcps))
   const proposed = [...new Set([...derived, ...kept])].sort()

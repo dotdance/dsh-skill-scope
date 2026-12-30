@@ -1,7 +1,7 @@
 /**
  * 一次性释放器：同一个 disposer 只真正调用一次。
  *
- * 要解决的事实（2026-11-29 第十四轮复审发现）：`agent/disposed` 会在**本轮落地途中**到达
+ * 要解决的事实：`agent/disposed` 会在**本轮落地途中**到达
  * ——`scoped.register(...)` / `restrict(...)` / `prompt.section(...)` 分别派发
  * `skills/change`、`tools/change`、`system-prompt/change`，宿主的监听器在同一个同步段里
  * 认出「这个 Agent 已经走了」并当场卸载，于是

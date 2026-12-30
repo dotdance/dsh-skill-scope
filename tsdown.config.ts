@@ -1,6 +1,5 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { join, relative, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
 import { transform } from 'lightningcss'
 import { defineConfig, type UserConfig } from 'tsdown'
 
@@ -17,7 +16,7 @@ import { defineConfig, type UserConfig } from 'tsdown'
 
 const PLUGIN_ID = '@dotdance/dsh-skill-scope'
 
-const PLUGIN_ROOT = fileURLToPath(new URL('.', import.meta.url))
+const PLUGIN_ROOT = import.meta.dirname
 
 const CLIENT_NEVER_BUNDLE = [
   '@deepseek-ai/dsh-client-ui-primitives/client',
@@ -89,7 +88,7 @@ function stylesheetMetaSource(): string {
  *
  * **虚拟 id 必须以 `.css` 之外的字符结尾。** tsdown 在没有装 `@tsdown/css` 时会挂一个
  * `tsdown:css-guard` 插件，它的 transform 过滤器是 `/\.(?:css|less|sass|scss|styl|stylus)$/`，
- * 命中就**无条件抛错**（`build-KEepWO_k.mjs:639-650`）。这个过滤器只看**模块 id**，不看内容，
+ * 命中就**无条件抛错**。这个过滤器只看**模块 id**，不看内容，
  * 所以哪怕我们的 `load` 已经返回了 JS，只要 id 还以 `.module.css` 结尾，构建就会失败。
  * 解决办法是给虚拟 id 的末尾补一个 `?dsh-css-module` 查询串，让过滤器失配。
  */
@@ -128,10 +127,7 @@ function cssModulesPlugin(): {
   }
 }
 
-/**
- * Host 目标。**保持 Phase A/B 的原样**（entry/outDir/format/platform 一字未改），
- * 只把它从默认导出挪进数组——两个目标必须一起返回，否则 `pnpm run build` 只会出一个产物。
- */
+/** Host 目标。两个目标必须一起返回，否则 `pnpm run build` 只会出一个产物。 */
 const hostTarget: UserConfig = {
   entry: ['src/index.ts'],
   outDir: 'lib',

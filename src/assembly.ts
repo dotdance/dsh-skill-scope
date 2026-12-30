@@ -242,7 +242,7 @@ export function watchManagerServers(ctx: AssemblyContext, onChange: () => Promis
 }
 
 /** 取 `fetch.register` 面。`connection` 是可选服务，**用 `ctx.get` 读**（读属性会抛错）；拿不到返回 `null`。 */
-export function readFetchRegister(ctx: AssemblyContext): FetchRegisterFace | null {
+function readFetchRegister(ctx: AssemblyContext): FetchRegisterFace | null {
   const connection = asRecord(ctx.get('connection'))
   if (connection === null) return null
   const fetchFace = asRecord(connection['fetch'])
@@ -331,15 +331,16 @@ function readScopedService(getter: ServiceGetter, agent: unknown, serviceName: A
   }
 }
 
-/** 装配的产物，便于测试与调用方复用。 */
-export interface Assembly {
+/** 装配的产物。 */
+interface Assembly {
   store: PolicyStore
   states: AgentStates
   disposeHooks: () => void
   disposeRoutes: () => Promise<void>
   /**
-   * 「策略保存后立刻重新落地」入口：保存走 `fs.writeFile`，不发 `skills/change` / `tools/change`，
-   * 所以**必须**由保存成功的一方显式调用。实现方吞掉异常只 warn，不能把「策略已写入磁盘」回报成保存失败。
+   * 「策略保存后立刻重新落地」入口：保存走 `PolicyStore.writeLocked`（`writeFileAtomic` +
+   * `withFileLock`），不发 `skills/change` / `tools/change`，所以必须由保存成功的一方显式调用。
+   * 实现方吞掉异常只 warn，不能把「策略已写入磁盘」回报成保存失败。
    */
   reapplyAfterSave: () => Promise<void>
   /** 插件装配后重新覆盖所有当前 live Agent，恢复热重载前释放的状态。 */
@@ -347,7 +348,7 @@ export interface Assembly {
 }
 
 /** `assemble` 的可注入依赖；缺省时用真实实现。生产只传 `ctx`。 */
-export interface AssembleDeps {
+interface AssembleDeps {
   store?: PolicyStore
   lock?: LockLike
 }

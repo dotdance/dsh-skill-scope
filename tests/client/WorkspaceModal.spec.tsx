@@ -111,7 +111,9 @@ describe('WorkspaceModal chip registration', () => {
     const { unmount } = render(
       <WorkspaceChip hasSession t={() => '打开'} useSession={(selector) => selector({ blank: true })} onOpen={() => {}} />,
     )
-    expect(screen.getByTestId('workspace-chip')).toBeTruthy()
+    const chip = screen.getByTestId('workspace-chip')
+    expect(chip).toBeTruthy()
+    expect(chip.querySelector('svg[width="12"]')).not.toBeNull()
     unmount()
 
     render(<WorkspaceChip hasSession t={() => '打开'} useSession={(selector) => selector({ blank: false })} onOpen={() => {}} />)

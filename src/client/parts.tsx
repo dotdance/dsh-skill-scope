@@ -64,13 +64,8 @@ export interface CapabilityListProps {
 }
 
 /**
- * 分区标题元素的 id：由 `testIdPrefix` 派生，不再由调用方手写。
- *
- * 原先两处调用方各自写死 `skill-scope-skills-title` / `skill-scope-mcps-title`，两个面同时
- * 挂载时是重复 id：`aria-labelledby` 指到第一份，工作区弹层的分区名跟着变成全局面板的。
- * 派生后 skill 段自动唯一（两个面的 skill 前缀不同），**MCP 段仍是两处共用**（`mcp-` 前缀
- * 是两个面刻意共用的，见 `CapabilityPanelBodyProps.mcpTestIdPrefix`），要分开得给面板一个
- * 自己的标识，不属于本组件的事。
+ * 分区标题元素的 id：由 `testIdPrefix` 派生，保证两个面同时挂载时 id 不重复。
+ * skill 段前缀不同，MCP 段仍共用 `mcp-`（见 `CapabilityPanelBodyProps.mcpTestIdPrefix`）。
  */
 function sectionTitleId(domain: ListDomain, testIdPrefix: string | undefined): string {
   return `skill-scope-${testIdPrefix ?? `${domain}-`}title`
@@ -82,7 +77,12 @@ function escapeRegExp(text: string): string {
 }
 
 /** 一个内联 SVG 箭头（chevron）。不引第三方图标库：宿主模块表里没有它，引了会多打一份包。 */
-export function Chevron(props: { open: boolean; className?: string; size?: number }): ReactNode {
+export interface ChevronProps {
+  className?: string
+  size?: number
+}
+
+export function Chevron(props: ChevronProps): ReactNode {
   const size = props.size ?? 14
   return (
     <svg
@@ -176,7 +176,7 @@ export function CloverIcon(props: { size?: number }): ReactNode {
 /**
  * 一张能力卡：开关 + 名称 + 状态 tag + 展开箭头，展开后显示描述与「状态」明细。
  * 状态 tag 复用宿主 `Tag` 基元：主题由基元统一处理，且它在宿主模块表里 `require` 命中单例；
- * 该包属于宿主 client baseline 种子模块，因此不需要在 `dsh.client.external` 里声明。
+ * 该包由宿主 client baseline 提供，因此不需要在 `dsh.client.external` 里声明。
  */
 function CapabilityCard(props: {
   row: CapabilityRow
@@ -245,7 +245,7 @@ function CapabilityCard(props: {
               setOpen((previous) => !previous)
             }}
           >
-            <Chevron open={open} className={open ? `${styles.expandChevron} ${styles.expandChevronOpen}` : styles.expandChevron} />
+            <Chevron className={open ? `${styles.expandChevron} ${styles.expandChevronOpen}` : styles.expandChevron} />
           </button>
         </div>
       </div>
@@ -397,7 +397,7 @@ export function CapabilityList(props: CapabilityListProps): ReactNode {
             {`${countText(visible)} ${copy.countUnit}`}
           </span>
           <span className={open ? `${styles.sectionChevron} ${styles.sectionChevronOpen}` : styles.sectionChevron}>
-            <Chevron open={open} />
+            <Chevron />
           </span>
         </button>
       </div>
@@ -470,7 +470,7 @@ function SkillGroups(params: {
               }}
             >
               <span className={styles.groupChevron} data-open={open ? 'true' : 'false'}>
-                <Chevron open={open} />
+                <Chevron />
               </span>
               {/* `title` 放分组 key（绝对路径）：显示名只留 basename，不同目录可能同名。 */}
               <span className={styles.groupTitle} title={group.key}>

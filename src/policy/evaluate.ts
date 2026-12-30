@@ -18,7 +18,7 @@ export interface Inventories {
 }
 
 /**
- * 两层生效集求值的结果，只服务**面板展示**（`src/routes/handlers.ts` 按清单求交）。
+ * 两层生效集求值的结果，只服务**面板展示**（`src/routes/inventory.ts` 的 `maskedSkillNames` 按清单求交）。
  */
 export interface HiddenResult {
   skills: string[]

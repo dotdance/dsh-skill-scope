@@ -51,7 +51,7 @@ describe('expand', () => {
   })
 
   it('保留宿主此刻可能不认识的名字：deny 里的未知名字是惰性的', () => {
-    // `restrict` 只校验 `allow`；二次过滤会在读短一轮时丢掉已生效的 deny。
+    // `restrict` 只校验 `allow` 的未知名（保留名 `run_code` 除外）；二次过滤会在读短一轮时丢掉已生效的 deny。
     const list = roster({ toolNames: ['mcp__ghost__x'] })
     expect(list.expand(['ghost'])).toEqual(['mcp__ghost__x'])
   })

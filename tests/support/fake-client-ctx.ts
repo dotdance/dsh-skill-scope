@@ -5,7 +5,7 @@
  */
 
 /** 一次槽位注册的快照（形状来自官方 `BaseOptions` + `KindOptions`）。 */
-export interface SlotRegistration {
+interface SlotRegistration {
   name: string
   id?: string
   key?: string
@@ -15,13 +15,11 @@ export interface SlotRegistration {
 }
 
 /** 客户端 `apply` 真正用到的 Context 面（纯结构性，不 import 任何 DSH 包）。 */
-export interface FakeClientContextOptions {
+interface FakeClientContextOptions {
   /** 每次 `slots.register` 时回调，供断言收集。 */
   onSlotRegister?: (options: SlotRegistration) => void
   /** 每次 `layout.selectPanel(panelId)` 时回调。 */
   onSelectPanel?: (panelId: string) => void
-  /** `locale.bind(ns)` 的替身：key 原样返回（断言的是 key 或中文词条）。 */
-  translate?: (key: string) => string
 }
 
 /** 造最小客户端 Context 替身：满足 `ClientContextLike`，另带 `slotRegistrations`/`selectPanelCalls`/`effects` 便于断言。 */
@@ -29,14 +27,11 @@ export function makeFakeClientCtx(options: FakeClientContextOptions = {}) {
   const slotRegistrations: SlotRegistration[] = []
   const selectPanelCalls: string[] = []
   const effects: Array<() => unknown> = []
-  const localeRegistrations: Array<{ ns: string; dicts: unknown }> = []
-  const translate = options.translate ?? ((key: string) => key)
 
   const ctx = {
     slotRegistrations,
     selectPanelCalls,
     effects,
-    localeRegistrations,
     slots: {
       register(registration: SlotRegistration): () => void {
         slotRegistrations.push(registration)
@@ -59,12 +54,11 @@ export function makeFakeClientCtx(options: FakeClientContextOptions = {}) {
       },
     },
     locale: {
-      register(ns: string, dicts: unknown): () => void {
-        localeRegistrations.push({ ns, dicts })
+      register(_ns: string, _dicts: unknown): () => void {
         return () => {}
       },
       bind(_ns: string): (key: string) => string {
-        return translate
+        return (key: string) => key
       },
     },
     effect(callback: () => unknown, _label?: string): () => void {

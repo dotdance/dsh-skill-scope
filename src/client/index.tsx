@@ -66,9 +66,9 @@ export interface ClientContextLike {
 export const inject = ['slots', 'layout', 'locale'] as const
 
 /** 槽位 id 常量。侧栏与 main 共用同一个 id。 */
-export const PANEL_ID = 'skill-scope'
-export const WORKSPACE_CHIP_ID = 'skill-scope-workspace'
-export const WORKSPACE_MODAL_ID = 'skill-scope-workspace-modal'
+const PANEL_ID = 'skill-scope'
+const WORKSPACE_CHIP_ID = 'skill-scope-workspace'
+const WORKSPACE_MODAL_ID = 'skill-scope-workspace-modal'
 
 /** 装配客户端插件。locale 必须先注册再 `bind`，否则首帧取不到词条会闪一段 key 文本。 */
 export function apply(ctx: ClientContextLike): void {

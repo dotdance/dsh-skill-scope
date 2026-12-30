@@ -10,7 +10,7 @@ import styles from './styles.module.css'
 /**
  * 全局能力面板（外壳）：行派生、开关接线、视图条、列表主体都在 `CapabilityPanel.tsx`，
  * 这里只剩全局面板独有的部分——容器与标题、官方 skill 展示开关、以及保存响应「整体替换」。
- * 只渲染 `snapshot({})` 的返回行（宿主 `readGlobalSkills` 的结果）：请求体没有 `cwd`、
+ * 只渲染 `snapshot({})` 的返回行（本插件 `readGlobalSkills` 的结果）：请求体没有 `cwd`、
  * 没有 `scope`，工程级 provider 不会混进来。只切换清单里已有的名字，没有自由文本添加口。
  */
 

@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 /**
@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
  * 导出与样式 meta 申报都钉住。
  */
 
-const BUNDLE_PATH = fileURLToPath(new URL('../../lib/client.js', import.meta.url))
+const BUNDLE_PATH = join(import.meta.dirname, '..', '..', 'lib', 'client.js')
 
 /**
  * 模块 id 必须等于已发布的包名：宿主按 loader 条目的 `name` 查客户端 bundle，客户端再用同一
@@ -114,44 +114,11 @@ describe('client bundle contract (design 8.2)', () => {
     expect(requested).toContain('react/jsx-runtime')
   })
 
-  // external 的每一项都必须是本产物**真的 require 了**的东西，且不得是 baseline 种子模块
-  // （后者由宿主 shell 提供）。本插件三项请求全在 baseline 内 → 清单必须为空。
-  it('declares no client external beyond the platform baseline', () => {
+  it('declares no client external', () => {
     const manifest = require('../../package.json') as {
       dsh?: { client?: { external?: string[] } }
     }
-    const external = manifest.dsh?.client?.external ?? []
-
-    /*
-     * baseline 种子表（`dsh-web-frontend` 产物内），版本相关。含动态立即装载的插件包
-     * （`ui-slots`/`ui-primitives`/`ui-dockkit`）：它们不在静态种子表里，但对插件而言同样是
-     * 「宿主提供、不写 external」。`ui-primitives` 写 `/client` 子路径，loader 的
-     * `stripClientSuffix` 会把它归一成包 id。
-     */
-    const BASELINE = new Set([
-      'react',
-      'react/jsx-runtime',
-      'react-dom',
-      'react-dom/client',
-      '@deepseek-ai/cordis',
-      'zod',
-      '@tanstack/react-virtual',
-      '@deepseek-ai/dsh-client-store',
-      '@deepseek-ai/dsh-client-ui-slots',
-      '@deepseek-ai/dsh-client-ui-primitives/client',
-      '@deepseek-ai/dsh-client-ui-dockkit',
-    ])
-
-    for (const name of external) {
-      expect(
-        BASELINE.has(name),
-        `dsh.client.external 不应声明 baseline 种子模块 ${name}（由宿主 shell 提供）`,
-      ).toBe(false)
-      expect(
-        loadBundle(readBundle()).requested,
-        `dsh.client.external 声明的 ${name} 必须在产物里真的有 require`,
-      ).toContain(name)
-    }
+    expect(manifest.dsh?.client?.external).toBeUndefined()
   })
 
   // 清空 `neverBundle` 后 rolldown 会解析到 `tsconfig.json` 的 `paths` 测试替身，把它的源码整个

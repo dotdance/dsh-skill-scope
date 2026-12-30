@@ -4,7 +4,7 @@
  * 服务端模块拖进浏览器包。
  */
 
-/** 词条取值器。缺省实现见 `CapabilityPanel.tsx` 的 `createDefaultTranslate`。 */
+/** 词条取值器。缺省实现见 `locales.ts` 的 `createDefaultTranslate`。 */
 export type Translate = (key: string, params?: Record<string, string>) => string
 
 /** 工具加载方式（服务端 `inventory/mcp.ts` 同名字段的客户端副本；跨端不 import 服务端模块）。 */

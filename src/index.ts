@@ -1,12 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { assemble, type AssemblyContext } from './assembly.ts'
 
-/** 插件名，同时是 client bundle 的 id 与 `dsh.client` 的包 id。 */
+/** 插件名（Cordis 服务名）；包与 client bundle 的 id 是 `@dotdance/dsh-skill-scope`。 */
 export const name = 'dsh-skill-scope'
 
 /**
  * 需要的宿主服务；`skills` / `tools` / `agents` 是硬依赖，清单读取与收窄动作取不到替代。
- * 刻意不注入：`systemPrompt`（收窄在 `agent/created` 一次性落地；被隐藏 MCP server 的说明段落
+ * 刻意不注入：`systemPrompt`（收窄在创建与后续变化时落地；被隐藏 MCP server 的说明段落
  * 由宿主以无参 `text` 注册、工具关掉后文字仍在，需覆盖同名段落；按 Agent 经 `agentService`
  * （preset `serviceFor` → `agent.ctx.get` → 根 `ctx.get`，写路径经 `makeScopedService`）惰性解析；
  * 写进 `inject` 会让无此服务的 profile 停在 waiting）、

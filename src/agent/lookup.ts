@@ -227,7 +227,7 @@ function makeLookup(
  * `options.ensure === false` 是只读档：只读 `host`/`get` 投影，不调 `ensure`（`ensure` 会
  * 写 `workspace-root/change`），给面板等只读路径用。`ensure` 本身抛错时退回 `cwdOf`。
  */
-export interface LookupOptions {
+interface LookupOptions {
   /** 缺省 `true`；`false` 时只读投影，不触发 `workingDirectory.ensure`。 */
   ensure?: boolean
 }

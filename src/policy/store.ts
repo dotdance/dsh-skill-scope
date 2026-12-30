@@ -16,7 +16,6 @@ import {
 } from './workspace-schema.ts'
 import { globalPolicyPath, workspacePolicyPath } from './paths.ts'
 
-// 策略文件的读写：原子写 + 文件锁 + `sha256` revision 乐观锁。
 /** 策略文件的最小文件系统面。默认实现**刻意不经过 `ctx.fs`**：`$DSH_HOME` 不在可写根内
  * （见 `docs/dsh-runtime-facts.md`）；注入替身便于纯内存测试。 */
 export interface PolicyFsLike {
