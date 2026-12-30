@@ -21,8 +21,8 @@ export function withParams(template: string, params?: Record<string, string>): s
 /** 中文词条（权威文案；英文是它的对照翻译）。 */
 export const zh = {
   'panel.label': '全局 Skills',
-  'global.title': '全局能力 · 对所有工作区生效',
-  'workspace.title': '本工程能力 · 只影响 {project}',
+  'global.title': '全局默认设置 · 对所有工作区生效',
+  'workspace.title': '当前工作区设置 · 只影响 {project}',
   'view.all': '全部',
   'view.enabled': '已启用',
   'view.disabled': '已禁用',
@@ -66,14 +66,14 @@ export const zh = {
   'count.unit': '项',
   'group.ungrouped': '运行时注入',
   // 与用户确认过的措辞，不要按「已有会话的下一回合也会生效」这类未实测的推论改写。
-  'workspace.intro': '初始默认继承全局配置；你可以覆盖修改 skill 开关状态，改动只对本 workspace 新开的会话生效。',
+  'workspace.intro': '初始默认继承全局配置；你可以在这里修改 skill 开关，逐项覆盖全局配置，改动只对本 workspace 新开的会话生效。',
 } as const
 
 /** 英文词条。键必须与 `zh` 完全一致（少一条就是一段只显示 key 的界面）。 */
 export const en: Record<keyof typeof zh, string> = {
   'panel.label': 'Global Skills',
-  'global.title': 'Global capabilities · applies to all workspaces',
-  'workspace.title': 'Project capabilities · affects {project} only',
+  'global.title': 'Global default settings · applies to all workspaces',
+  'workspace.title': 'Current workspace settings · affects {project} only',
   'view.all': 'All',
   'view.enabled': 'Enabled',
   'view.disabled': 'Disabled',
@@ -108,7 +108,7 @@ export const en: Record<keyof typeof zh, string> = {
   'detail.originRuntime': 'Runtime-injected (no file on disk)',
   'count.unit': 'items',
   'group.ungrouped': 'Runtime-injected',
-  'workspace.intro': 'By default everything inherits the global configuration; you can override any skill switch here. Changes apply only to new sessions in this workspace.',
+  'workspace.intro': 'By default everything inherits the global configuration; you can override individual skill switches here. Changes apply only to new sessions in this workspace.',
 }
 
 /** 一段能力列表要的两类词条：分区标题按领域变，其余十三条与领域无关。 */

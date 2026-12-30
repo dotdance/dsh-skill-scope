@@ -258,7 +258,7 @@ describe('WorkspaceModal', () => {
 
     expect(
       await screen.findByText(
-        '初始默认继承全局配置；你可以覆盖修改 skill 开关状态，改动只对本 workspace 新开的会话生效。',
+        '初始默认继承全局配置；你可以在这里修改 skill 开关，逐项覆盖全局配置，改动只对本 workspace 新开的会话生效。',
       ),
     ).toBeTruthy()
   })
@@ -315,7 +315,7 @@ describe('WorkspaceModal', () => {
   it('shows the workspace title with the project name', async () => {
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
 
-    expect(await screen.findByText('本工程能力 · 只影响 demo')).toBeTruthy()
+    expect(await screen.findByText('当前工作区设置 · 只影响 demo')).toBeTruthy()
   })
 
   it('saves through the workspace route and merges only revision and workspace', async () => {
@@ -347,12 +347,12 @@ describe('WorkspaceModal', () => {
     expect(saveBody['revision']).toBe('r1')
     expect(saveBody['expectedCwd']).toBe(workspaceValue.cwd)
     // 工程名仍来自读取时的 cwd（demo），不是响应回吐的 elsewhere。
-    expect(await screen.findByText('本工程能力 · 只影响 demo')).toBeTruthy()
+    expect(await screen.findByText('当前工作区设置 · 只影响 demo')).toBeTruthy()
   })
 
   it('reads the workspace inventory with an explicit scope: agent', async () => {
     render(<WorkspaceModal sessionId="s1" onClose={() => {}} />)
-    await screen.findByText('本工程能力 · 只影响 demo')
+    await screen.findByText('当前工作区设置 · 只影响 demo')
 
     const calls = fetchMock.mock.calls.filter((call) => String(call[0]) === '/api/skill-scope/workspace')
     expect(calls.length).toBeGreaterThan(0)

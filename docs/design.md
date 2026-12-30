@@ -253,7 +253,7 @@ MCP 工具名来自 `mcp__<server>__<raw>`。解析时以已知 server 名做最
 - 开关即保存，无提交按钮；失败回滚本地状态并提示。
 - 每项保存带 sessionId、expectedCwd、workspace、revision，仅展示设置变化时附 showOfficialSkills；客户端只合并响应里的 revision 与 workspace。
 - 回合边界生效由服务端负责；界面不显示生效提示，读路由不返回会话状态。
-- 工作区 intro 的当前文案是用户确认的措辞：初始默认继承全局配置；你可以覆盖修改 skill 开关状态，改动只对本 workspace 新开的会话生效。真实文案在 `src/client/locales.ts`，改动需同步两个 locale。
+- 工作区 intro 的当前文案是用户确认的措辞：初始默认继承全局配置；你可以在这里修改 skill 开关，逐项覆盖全局配置，改动只对本 workspace 新开的会话生效。真实文案在 `src/client/locales.ts`，改动需同步两个 locale。
 
 ## 8. 工程形态
 
