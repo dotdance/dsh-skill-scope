@@ -1,7 +1,5 @@
 /*
- * dsh-skill-scope 的全部样式。类名在构建期被 lightningcss 重写为 `[hash]_[local]`，
- * 并以 `<style data-plugin-css="dsh-skill-scope/styles.module.css" data-plugin="dsh-skill-scope">`
- * 注入（见 tsdown.config.ts）。因此这里**只写局部类名**，不写全局选择器，也不写 @layer。
+ * 只写局部类名，不写全局选择器，也不写 @layer。
  *
  * ---------------------------------------------------------------------------
  * 主题：只引宿主 token，**不要自己写深色模式分支**
@@ -740,21 +738,38 @@
   color: var(--dsw-alias-label-secondary, currentColor);
 }
 
-/* 输入框右侧的入口 chip。 */
+/* 输入框右侧的入口 chip：高度、字号、圆角与无边框样式对齐同槽位的模型/搜索引擎控件。 */
 .chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
-  border: 1px solid var(--dsw-alias-border-l2, currentColor);
-  border-radius: 999px;
+  height: 28px;
+  padding: 0 6px 0 8px;
+  border: none;
+  border-radius: var(--dsw-radius-sm, 8px);
+  outline: none;
   background: transparent;
   color: var(--dsw-alias-label-secondary, currentColor);
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  white-space: nowrap;
   cursor: pointer;
+  transition: background 120ms ease;
 }
 
-.chip:hover {
-  background: var(--dsw-alias-interactive-bg-hover, transparent);
+@media (hover: hover) {
+  .chip:hover {
+    background: var(--dsw-alias-interactive-bg-hover, transparent);
+  }
+}
+
+.chip:focus-visible {
+  box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+
+.chipChevron {
+  flex: none;
+  color: var(--dsw-alias-label-caption, currentColor);
 }

@@ -24,7 +24,7 @@ export interface SessionView {
 
 /**
  * 释放会话观察体。lease 只有 `[Symbol.dispose]`、没有 `.dispose()`
- * （`@deepseek-ai/dsh-session-query/lib/index.js:467` / `:502`）。取该 symbol 前必须确认它
+ * （`@deepseek-ai/dsh-session-query` 的 observation lease）。取该 symbol 前必须确认它
  * 存在：老运行时上是 `undefined`，`record[undefined]` 会退化成读字符串键 `"undefined"`。
  * 释放失败只 warn，不让它顶掉会话视图。
  */
@@ -59,10 +59,10 @@ export async function resolveSession(ctx: PluginContextLike, sessionId: string):
     let observation: unknown
     try {
       // 两条契约缺一都表现为 `unknown-session`：
-      // ① 必须 `await`——`observeSession` 是 `async`（`dsh-session-query/lib/index.js:354`
-      //    声明为 `async read(...)`）。不 await 时 Promise 会被 `asRecord` 当普通对象收下，
+      // ① 必须 `await`——`observeSession` 委托给 `async read(...)`（`dsh-session-query`
+      //    的 `SessionQueryEngine`）。不 await 时 Promise 会被 `asRecord` 当普通对象收下，
       //    `observed` 为 true 而 cwd 恒 null，且未知会话走 reject，非 await 的 catch 接不住。
-      // ② 必须绑定 `this`——`read()` 内部读 `this.ctx` / `this.cache`（`index.js:356` 起），
+      // ② 必须绑定 `this`——`observeSession` 及其委托的读取路径会访问实例字段，脱绑会抛错；
       //    故用 `observe.call(sessionQuery, ...)` 而不是 `observe(...)`。
       try {
         observation = await observe.call(sessionQuery, sessionId, { projectionMode: 'all' })
@@ -127,8 +127,8 @@ export async function resolveSession(ctx: PluginContextLike, sessionId: string):
 
 /**
  * 调 `agents.get(sessionId)` 并做形状校验（宿主返回值不保证是 `AgentLike`）。
- * 必须传 `agents` 服务本体作 `this`：宿主实现是 `@deepseek-ai/dsh-agent/lib/index.js:594`
- * 的 `get(id) { return this.store.get(id)?.agent }`，丢 `this` 会抛 TypeError 并被下面的
+ * 必须传 `agents` 服务本体作 `this`：宿主实现是 `@deepseek-ai/dsh-agent` 的
+ * `get(id) { return this.store.get(id)?.agent }`，丢 `this` 会抛 TypeError 并被下面的
  * catch 吞掉，结果每个会话都被判成无 live Agent，工作区视图静默退化成全局清单。
  */
 function asAgent(agentsService: unknown, sessionId: string): AgentLike | null {

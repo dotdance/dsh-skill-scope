@@ -1,6 +1,6 @@
 # dsh-skill-scope 设计文档
 
-- 基准：DSH `0.4.0-alpha.1`（`@deepseek-ai/cordis` `4.2.2-alpha.3`）；不声明 DSH 版本范围，任意 DSH 版本都通过兼容门禁。
+- 基准：DSH `0.4.1-alpha.1`（`@deepseek-ai/cordis` `4.3.1-alpha.1`）；不声明 DSH 版本范围，任意 DSH 运行时版本都通过兼容门禁。正文中未标版本的宿主 `lib/<文件>:<行号>` 引用是 `0.4.0-alpha.1` 的装机快照，标了版本的按所标版本；行号随版本漂移，按符号名复读。
 - 状态：实现完成，本文件的机制与不变量是当前口径。
 - 引用格式：`<包>/lib/<文件>:<行号>`，包根与复核方式见 §12。正文结论只引用已装官方包。
 
@@ -384,7 +384,7 @@ isOpen(name) = 工程层表里有 name ? 表里的值 : 全局是否启用(name)
 
 因此在实现上必须**逐名探测**，不得推断：读 `restrictableNamesOf(tools, scope)`（`names(scope).restrictable`，非公开面，见下条）。**不能用「拿一个未知名字调 `restrict` 看它抛不抛」来探测这一行走开关还是只读**：当前宿主抛错只针对 `allow`，而探测一个行不行要拿**行自己的**工具名去试，那涉及 `allow` 语义之外的取舍，失败也分不清「这行不可收窄」与「这名字不存在」。要探，读 `restrictableNamesOf`。
 
-  > 注意这里说的是**探测某行能不能收窄**，不是「`deny` 会不会被校验」：当前宿主（0.4.0-alpha.1）`restrict` 只校验 `allow`，`deny` 里的名字不校验。
+  > 注意这里说的是**探测某行能不能收窄**，不是「`deny` 会不会被校验」：当前宿主（0.4.1-alpha.1）`restrict` 只校验 `allow`，`deny` 里的名字不校验。
 
 **探测到不可收窄时的候选退化路是 agent 作用域的 `guard`（本插件未采纳，见 §9 不变量 26）**：`dsh-tools` 的 `guard(guard)` 文档原文是「Register a monotonic denial in the calling scope」（0.4.0-alpha.1：类型声明 `guard(guard: ToolGuard): () => void` 在 `dsh-tools/lib/types/index.d.ts:260`，`checkGuards(exec)` 在 `:266`），即**按调用方作用域生效** ⇒ 在 `agent.ctx` 上注册只作用于该 Agent；判定由执行管线里的 `checkGuards` 汇总 ⇒ **agent 级 guard 确可生效**。注意能力差异，UI 必须如实告知：**`restrict` 遮的是模型可见列表，`guard` 只拦调用、不遮列表**。
 
@@ -595,9 +595,9 @@ inner.systemPrompt.section({
 | 许可 | MIT |
 | 模块形态 | `type: "module"`，`exports`: `.` → `lib/index.js`，`./client` → `lib/client.js` |
 | engines | 只有 `node: "^22.19.0 || >=24.0.0"`；不含 `dsh` 项 |
-| 兼容性 | 不声明 DSH 版本范围：`engines.dsh` 不存在，`peerDependencies` 里也没有 `@deepseek-ai/dsh` 或 `@deepseek-ai/dsh-*` 项，因此 `dsh-app-boot` 的 `evaluatePluginCompatibility`（`dsh-app-boot/src/plugin-compatibility.ts` 的 `unmetRequirements`）不产生版本要求，任意 DSH 运行时版本都通过。`peerDependencies` 里非 dsh 的项（`@deepseek-ai/cordis`、`react`）不受影响，仍照常生效；`dependencies` 里的 `@deepseek-ai/dsh-atomic-write` 与 `@deepseek-ai/dsh-home-paths` 保留原区间，但不参与门禁判定。 |
+| 兼容性 | 不声明 DSH 版本范围：`engines.dsh` 不存在，`peerDependencies` 里也没有 `@deepseek-ai/dsh` 或 `@deepseek-ai/dsh-*` 项，因此 `dsh-app-boot` 的 `evaluatePluginCompatibility`（`dsh-app-boot/src/plugin-compatibility.ts` 的 `unmetRequirements`）不产生版本要求，任意 DSH 运行时版本都通过。`peerDependencies` 里非 dsh 的项（`@deepseek-ai/cordis` `>=4.3.1-alpha.1 <5.0.0-0`、`react`）不受该分支影响，仍照常生效；`dependencies` 里的 `@deepseek-ai/dsh-atomic-write` 与 `@deepseek-ai/dsh-home-paths` 为 `>=0.4.1-alpha.1 <0.6.0-0`，不参与门禁判定。 |
 | bundle | `dsh.bundle.patch` → `./cordis.patch.yml`（`insert` 一行 `dsh-skill-scope`） |
-| client | `dsh.client = { platform: 'web', inject: ['@deepseek-ai/dsh-client-connection', '@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-client-ui-layout', '@deepseek-ai/dsh-client-locale', '@deepseek-ai/dsh-client-ui-primitives'] }`，**不声明 `external`**（字段语义见 `@deepseek-ai/dsh-package-manifest/lib/types/types.d.ts:75-92`：`inject` 只是信息性包名依赖，**不是** cordis 服务注入；`external` 只列 baseline 之外、来自**别的插件**的 client 半边，本插件没有这类依赖）。`ui-primitives` 必须写在 `inject` 里，因为客户端 import 的正是它的 `/client` 子路径 |
+| client | `dsh.client = { platform: 'web', inject: ['@deepseek-ai/dsh-client-connection', '@deepseek-ai/dsh-client-ui-renderer', '@deepseek-ai/dsh-client-ui-conversation', '@deepseek-ai/dsh-client-ui-layout', '@deepseek-ai/dsh-client-locale', '@deepseek-ai/dsh-client-ui-primitives'] }`，**不声明 `external`**（字段语义见 `@deepseek-ai/dsh-package-manifest/lib/types/types.d.ts:75-92`：`inject` 只是信息性包名依赖，**不是** cordis 服务注入；`external` 只列 baseline 之外、来自**别的插件**的 client 半边，本插件没有这类依赖）。`ui-primitives` 必须写在 `inject` 里，因为客户端 import 的正是它的 `/client` 子路径；`ui-renderer` 提供 `slots` 服务，也列在 `inject` 里 |
 | 不采用 | `dsh.dynamic`（那是某个插件开发回路的私有约定，官方 `dsh-client-modules` 不读，因此不是可用契约） |
 
 ### 8.2 client bundle 契约
@@ -606,10 +606,12 @@ client 半必须精确复刻官方输出形态，否则宿主会抛 `client-modu
 
 ```js
 window.__ModuleLoader__.load({
-  id: "dsh-skill-scope",
+  id: "@dotdance/dsh-skill-scope",
   factory: (require) => { var module = { exports: {} }; var exports = module.exports;
     /* body */
-    exports.apply = apply; exports.inject = inject; return module.exports; } });
+    exports.apply = apply; exports.inject = inject; return module.exports; },
+  meta: () => ({ stylesheets: { "src/client/styles.module.css": { text: () => css } } }),
+});
 ```
 
 - `entryFileNames: 'client.js'`，format CJS，platform browser，`dts: false`，`clean: false`。
@@ -617,7 +619,7 @@ window.__ModuleLoader__.load({
 - 官方 `packages/client/tsdown.client.ts` preset **不随包发布**，所以仓库外必须自己复刻上述 banner/intro/footer。
 - `require('react')` 得到宿主单例；`require('@deepseek-ai/dsh-client-ui-primitives/client')` 由宿主 client runtime 装载（`dsh.client.immediately` 的动态插件包，loader 的 `stripClientSuffix` 把 `/client` 归一成包 id），**直接 require**，不要写成 external。
 - client bundle 内 `export const inject = ['slots','layout','locale']` 是 **cordis 服务名**，与 `package.json` 的 `dsh.client.inject`（包名图）是两件事。
-- CSS：用 `.module.css` + 主题变量 `--dsw-*`，由构建注入 `<style data-plugin="dsh-skill-scope" data-plugin-css="dsh-skill-scope/styles.module.css">`。**两个属性都要写**：宿主 `window.__ModuleLoader__` 卸载模块时按 `style[data-plugin=<id>]` 找到元素、再用其 `data-plugin-css` 判定归属（客户端 bundle 已压缩：这两个包里 grep 不到 `data-plugin-css` 的字面量，该性质以「本机构建产物里 `<style>` 带两个属性、卸载时按归属清理」的实测为准，不复读行号）；首方样板见 `dsh-client-ui-chat/lib/client.js`（`tag.dataset.plugin = '<pkg>'; tag.dataset.pluginCss = '<pkg>/X.module.css'`）。
+- CSS：用 `.module.css` + 主题变量 `--dsw-*`。构建把每份样式的压缩文本写进客户端模块清单的 `meta` 工厂（`meta: () => ({ stylesheets: { "src/client/styles.module.css": { text: () => css } } })`）；宿主 `dsh-client-ui-renderer` 的 `DocumentStyles` 按「模块所有者包名 + 包内路径」安装 `<style data-plugin data-path>`，并在模块刷新或销毁时回收。**插件不得自建 `<style data-plugin-css>`**：0.4.1-alpha.1 的宿主不再按该属性回收样式。类名仍由 `tsdown.config.ts` 的虚拟模块导出，与 `meta` 共用同一次 lightningcss 编译。
 - 槽位注册必须走官方两段式 `ctx.slots.inject(key, () => ctx.slots.register({...}, Component))`（首方先例：`dsh-client-ui-chat`、`dsh-client-ui-layout`、`dsh-client-ui-session` 均为该写法）；`register` 做装载期校验并可抛出，卸载级联由它自己管理。
 - client 半边的官方参考文档是**运行时内置**的：宿主 `cordis_inspect` 暴露 `clientApi()/clientSlots()/clientSlot('sidebar.panellist')/clientEvents()/clientTypes()` 查询面（`dsh-cordis-client-runner/lib/client.js` 的 `CLIENT_SLOT_API` 表）；据此可核对每个槽位的 kind/props/occupantKind，不必依赖任何第三方产物。
 - i18n：`ctx.locale.register(ns, {zh, en})` 必须写在 `ctx.effect` 内，否则卸载不注销。
@@ -628,7 +630,7 @@ window.__ModuleLoader__.load({
 | --- | --- |
 | dependencies | `zod`、`@deepseek-ai/dsh-home-paths`、`@deepseek-ai/dsh-atomic-write`（`writeFileAtomic` 负责原子替换、`withFileLock` 覆盖跨进程读-改-写；写入是宿主侧 `node:fs`，**不**走 `ctx.get('fs')`，见 3.6） |
 | dependencies（放弃的方案） | 不引入 `ctx.storage`：宿主没有第三方使用该机制的先例（现有使用者 `workspace` / `session-projection-cache` / `schedule` 都是首方）。理由见 §3.8 |
-| peerDependencies | `@deepseek-ai/cordis`、`@deepseek-ai/dsh-skill`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/dsh-agent`、`@deepseek-ai/dsh-client-connection`、`@deepseek-ai/dsh-host-webserver`（区间按基准版本），以及 `react` |
+| peerDependencies | `@deepseek-ai/cordis`（`>=4.3.1-alpha.1 <5.0.0-0`）、`react`（`^18.2.0 || ^19.3.1`） |
 | devDependencies | `@deepseek-ai/cordis`、`@deepseek-ai/dsh-scope`（宿主集成测试）、`tsdown`、`lightningcss`、`typescript`、`vitest`、`@vitest/coverage-v8`、`jsdom`、`@testing-library/react`、`@testing-library/user-event`、`@types/node`、`@types/react`、`@types/react-dom`、`react`、`react-dom`（与实施计划的依赖白名单一致） |
 
 ### 8.4 脚本
@@ -685,7 +687,7 @@ window.__ModuleLoader__.load({
 
 28. **上游自己禁用模型调用的 Skill 行只读、可标注、不参与 override**。上游写 `disable-model-invocation: true` 时，遮蔽与否都改变不了模型能否调用它（不变量 7 的 shadow 只是把同一个字段置 `false`），因此：① 面板不给开关，行上同时标出原因（**锁形图标 + 短文案**，短文案必须自带「谁禁的」——「skill 内已禁用」，只说「不可由模型调用」会让收起态与「用户亲手关掉的行」长得一样；完整理由进 `title` 与展开区——`title` 需要悬停、且挂在不可聚焦的 `span` 上，触屏与读屏只有展开区）；② 该行状态恒为「关」，并且**计进分母、不计进分子**，使段头数字与可见卡片数一致；③ 不挂「与全局不同」——它的状态不是本工程的决议。两级判定：工作区路由额外返回 `upstreamModelInvocable`（`src/policy/upstream.ts` 的 `upstreamModelInvocableOf`），全局清单行直接采信 `modelInvocable`；**只存在于 agent 层的行**会被本插件的 shadow 覆盖成 `false`，所以要先算「本插件遮蔽集」（`src/routes/inventory.ts` 的 `maskedSkillNames` = `hiddenNames` 对当前清单与生效策略的结果）把这一类排除。**残留键**：读取侧忽略它们（行只读，值无意义），保存侧剔除新键（`withoutNewUpstreamDisabled` + 形状适配器 `workspaceToggles` / `globalBlacklist`：同一规则「不新增、不删旧」只写一遍，两份策略文件只差一层容器形状），历史键保留不删 —— 用户曾经的决定仍可追溯，代价是上游哪天放开时旧偏好会复活一次。
 
-29. **被隐藏 MCP server 的 system prompt 说明段落必须被顶掉**（5.4）。`mcp:<server>` 的 `text` 是无参闭包（`dsh-mcp-client/src/server-context.ts:39`），宿主无法按 Agent 过滤 ⇒ 由本插件在当前 Agent 作用域注册同名段落覆盖它：正文段**写成空串，并同时传 `replacement: ''`**——空串让段落从渲染结果里消失，`replacement: ''` 压掉宿主自动生成的「上一版不再适用」通知（否则那句会带着内部段落名 `mcp:<server>` 每轮复述），合起来的效果是「该 MCP 的一切文字痕迹都消失」——新会话零更新，已提交过原文的会话收到一条内容为空的 system 更新把旧节点就地替换。**第二条路径是段落退役**：覆盖注册本身被销毁、且同名已无其他可见注册时，宿主按 `retirement` 发通知；不传就用默认文案（含内部段落名 `mcp:<server>`），传空串会让宿主注册时直接抛错 ⇒ 必须传非空且不含 server 名的通用文案（`src/agent/prompt.ts` 的 `RETIREMENT_NOTICE`）。声明支持范围内（≥0.4.0-alpha.1）该字段都有。隐藏集 key 未变时不重注册；**先注册后释放**；半注册必须回滚再抛。`systemPrompt` 不进 `inject`（无该服务的 profile 会停在 waiting），按 Agent 经 `agentService`（preset `serviceFor` → `agent.ctx.get` → 根 `ctx.get`，写路径经 `makeScopedService`）惰性解析，取不到则 warn + no-op。本插件**不管** `## MCP resource servers` 名单里的 server 名（`dsh-mcp-resources` 只看层），也不改变该 server 的连接状态与计费。
+29. **被隐藏 MCP server 的 system prompt 说明段落必须被顶掉**（5.4）。`mcp:<server>` 的 `text` 是无参闭包（`dsh-mcp-client/src/server-context.ts:39`），宿主无法按 Agent 过滤 ⇒ 由本插件在当前 Agent 作用域注册同名段落覆盖它：正文段**写成空串，并同时传 `replacement: ''`**——空串让段落从渲染结果里消失，`replacement: ''` 压掉宿主自动生成的「上一版不再适用」通知（否则那句会带着内部段落名 `mcp:<server>` 每轮复述），合起来的效果是「该 MCP 的一切文字痕迹都消失」——新会话零更新，已提交过原文的会话收到一条内容为空的 system 更新把旧节点就地替换。**第二条路径是段落退役**：覆盖注册本身被销毁、且同名已无其他可见注册时，宿主按 `retirement` 发通知；不传就用默认文案（含内部段落名 `mcp:<server>`），传空串会让宿主注册时直接抛错 ⇒ 必须传非空且不含 server 名的通用文案（`src/agent/prompt.ts` 的 `RETIREMENT_NOTICE`）。适配基线 `0.4.1-alpha.1` 上该字段存在。隐藏集 key 未变时不重注册；**先注册后释放**；半注册必须回滚再抛。`systemPrompt` 不进 `inject`（无该服务的 profile 会停在 waiting），按 Agent 经 `agentService`（preset `serviceFor` → `agent.ctx.get` → 根 `ctx.get`，写路径经 `makeScopedService`）惰性解析，取不到则 warn + no-op。本插件**不管** `## MCP resource servers` 名单里的 server 名（`dsh-mcp-resources` 只看层），也不改变该 server 的连接状态与计费。
 
 ---
 
@@ -697,16 +699,16 @@ window.__ModuleLoader__.load({
 | 同层 Skill 的优先级冲突 | 支持 `registerProvider` 的服务中，遮蔽项优先于 runtime。同层其他 provider 若同时使用最小有限 rank 并先注册，宿主按注册顺序裁决。仅提供 `register` 的旧服务仍受同层先到先得限制。 |
 | 每轮重装遮蔽副本与 prompt cache 冲突 | 「每轮 `agent/pre-step` 先撕后贴 + 回读复验」的代价是每轮 `revision += 2N` 并清空 `dsh-skill` 的 `collectCache`，与 prompt cache 直接冲突，且并未解决上一条的实测案例。本插件**不采用**；改为 `applySkillShadow` 的 `verifyStillVisible` 复验（判据为读回 `invocation.modelInvocable !== false`），生产路径传 `true` |
 | 复验失败时的语义 | **只记 warning 并保留其余生效项**，不回滚、不抛错。「回滚 + 抛错」会落进 `onCreated` 的 catch 即 fail-open，导致一个 Skill 都关不上 |
-| 客户端 bundle 未做页面级实测 | `slots.inject` 两段式注册、`data-plugin-css` 归属均按官方先例实现并通过 typecheck，但「宿主能否消费手工复刻的 bundle」只有发布前手测能确认 |
+| 客户端 bundle 未做页面级实测 | `slots.inject` 两段式注册、样式经模块清单 `meta.stylesheets` 申报均按官方先例实现并通过 typecheck，但「宿主能否消费手工复刻的 bundle」只有发布前手测能确认 |
 | 可见面规模 | MCP 工具多时清单需要分组；结果按隐藏集 key 缓存，只在隐藏集变化时重算 |
 | 多会话并发保存 | 同进程按会话串行化 + revision 检查覆盖 |
 | 符号链接 Skill | 可列出、可启停；本插件不做文件操作，因此不存在「原子改写替换符号链接」的问题 |
-| `deny` 里的名字不校验 | 当前宿主（0.4.0-alpha.1）`restrict` 只校验 `allow`；`deny` 里的名字只在匹配时使用，挂着此刻不存在的名字是惰性的。写进去的偏差不会由宿主拦下，靠本层的「展开只以可收窄集为准、保留只按隐藏集过滤、隐藏集只由策略决定」三条判据保证 |
+| `deny` 里的名字不校验 | 当前宿主（0.4.1-alpha.1）`restrict` 只校验 `allow`；`deny` 里的名字只在匹配时使用，挂着此刻不存在的名字是惰性的。写进去的偏差不会由宿主拦下，靠本层的「展开只以可收窄集为准、保留只按隐藏集过滤、隐藏集只由策略决定」三条判据保证 |
 
 ### 10.1 宿主 API 残余风险
 
-- 上游当前发布到 `0.4.0-alpha.1`：本设计的接口判定全部基于已安装 `0.4.0-alpha.1` 的 `.d.ts`、升级文档与包文档，不含上游未来意图。
-- `tools.visible` / `tools.names` 都是 TypeScript `private`（`0.4.0-alpha.1` 类型里仍是）；旧 `view` 访问器已不在当前类型中。上游若改成真正的 internal 或删掉，探测链退化到「未知代」（记 warn、不崩）。
+- 上游当前发布到 `0.4.1-alpha.1`：本设计的接口判定全部基于已安装 `0.4.1-alpha.1` 的 `.d.ts`、升级文档与包文档，不含上游未来意图。
+- `tools.visible` / `tools.names` 都是 TypeScript `private`（`0.4.1-alpha.1` 类型里仍是）；旧 `view` 访问器已不在当前类型中。上游若改成真正的 internal 或删掉，探测链退化到「未知代」（记 warn、不崩）。
 - `mcpManager` 只核对过 web-app 与 sdk-app 两份挂载；headless profile 未实测。`ctx.get('mcpManager')` 读不到时返回空数组，不抛错。
 - `retirement` 只覆盖「段落彻底消失」这一路，且是通用文案；按 server 定制退役说明需要重新设计，且**不得**传空串（宿主注册时直接抛错）。
 - 客户端产物只确认了安装与下发，**没有**浏览器断言面板真的渲染出来：slot 渲染与主题钩子（`useTheme` 等）未实测。
@@ -727,4 +729,4 @@ window.__ModuleLoader__.load({
 
 宿主源码行号随版本漂移，**不要按行号跳**：先 `grep -n '<符号名>' <PKG>/<包>/lib/index.js` 定位，再读周围代码。本设计依赖的每条宿主结论、对应的符号名与已核实的行号，收在 [dsh-runtime-facts.md](dsh-runtime-facts.md) 的「宿主符号索引」一节。
 
-客户端 bundle 已被压缩（`dsh-client-modules/lib/client.js` 只有 2 行），`CLIENT_SLOT_API`、`layout.selectPanel`、`data-plugin-css` 之类只能按符号名 grep，不能按行号跳。
+客户端 bundle 已被压缩（`dsh-client-modules/lib/client.js` 只有 2 行），`CLIENT_SLOT_API`、`layout.selectPanel`、`meta().stylesheets` 之类只能按符号名 grep，不能按行号跳。

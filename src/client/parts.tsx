@@ -82,12 +82,13 @@ function escapeRegExp(text: string): string {
 }
 
 /** 一个内联 SVG 箭头（chevron）。不引第三方图标库：宿主模块表里没有它，引了会多打一份包。 */
-function Chevron(props: { open: boolean; className?: string }): ReactNode {
+export function Chevron(props: { open: boolean; className?: string; size?: number }): ReactNode {
+  const size = props.size ?? 14
   return (
     <svg
       className={props.className}
-      width="14"
-      height="14"
+      width={size}
+      height={size}
       viewBox="0 0 16 16"
       fill="none"
       aria-hidden="true"

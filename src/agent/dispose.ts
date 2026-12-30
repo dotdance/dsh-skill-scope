@@ -14,7 +14,7 @@
  * 包装有 epoch 守卫，第二次调用直接返回），所以重复释放**目前**是 no-op。但那是宿主实现的
  * 细节，不是本插件能依赖的契约：
  * `dsh-system-prompt` 的段落 undo 是 `registrations.splice(registrations.indexOf(registration), 1)`
- * （`dsh-system-prompt/lib/index.js:492`），第二次调用 `indexOf` 得 `-1`，会删掉同层
+ * （`dsh-system-prompt` 的段落注销），第二次调用 `indexOf` 得 `-1`，会删掉同层
  * 最后一项。我们自己数一次，代价是一张 WeakSet。
  *
  * 键是函数对象本身：同一 disposer 换一层包装就会变成新键，所以调用方必须直接把宿主

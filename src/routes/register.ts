@@ -58,7 +58,7 @@ function wrap(handler: (body: unknown) => Promise<Envelope<unknown>>): (request:
 
 /** 注册四条精确路由，返回幂等的异步 disposer。每条只声明 `POST`：宿主按
  * `route.methods.has(request.method)` 匹配，不匹配就不进我们的 `fetch`、直接 404
- * （`dsh-client-connection/lib/index.js:505`），因此不需要 `method-not-allowed`。 */
+ * （`dsh-client-connection` 的路由分发器），因此不需要 `method-not-allowed`。 */
 export function registerRoutes(
   ctx: PluginContextLike,
   deps: RouteDeps,

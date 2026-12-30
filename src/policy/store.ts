@@ -48,8 +48,8 @@ export function sha256Hex(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
 
-/** 建出文件所在目录（递归，`0o700`）：`withFileLock` 建锁文件但**不建父目录**
- * （`dsh-atomic-write/lib/index.js:182`），而 `writeFileAtomic` 的 mkdir 在拿锁之后。 */
+/** 建出文件所在目录（递归，`0o700`）：`withFileLock` 直接写 `<file>.lock` 但**不建父目录**
+ * （`@deepseek-ai/dsh-atomic-write` 的 `withFileLock`），而 `writeFileAtomic` 的 mkdir 在拿锁之后。 */
 async function ensureParentDir(filePath: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
 }

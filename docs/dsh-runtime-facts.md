@@ -4,7 +4,7 @@
 实测过并给出可复读的源码位置。它们解释了插件为什么写成现在的样子；改动本插件前先读本文件，
 可以少踩一遍这些坑。
 
-基准：DSH `0.4.0-alpha.1`；标其他版本号的行号出自当时的装机副本，可能位移。
+基准：DSH `0.4.0-alpha.1`（本文件的快照版本；当前适配基线为 `0.4.1-alpha.1`，见 [design.md](design.md)）；标其他版本号的行号出自当时的装机副本，可能位移。
 引用格式 `<包>/lib/<文件>:<行号>`。
 
 ---
@@ -606,10 +606,10 @@ dsh --profile headless --patch <绝对路径>/probe.patch.yml "…"
 | `layout.selectPanel(id)` 在 main key 未注册时抛错 | `<PKG>/dsh-client-ui-layout/lib/client.js`（`selectPanel` 在该文件的第 2 行，整包被压成 2 行（`wc -l`） ⇒ 只能按符号名 grep） |
 | `DshClientManifest`：`platform` 必填；`inject` 是信息性包名；`immediately`；`external` = baseline 之外的精确模块请求（含 `<pkg>/client` 子路径） | `<PKG>/dsh-package-manifest/lib/types/types.d.ts:82-95` |
 | 官方原子写 `writeFileAtomic`（`mode` 必填）与跨进程 `withFileLock`；**fsync 不在承诺内** | `<PKG>/dsh-atomic-write/lib/types/index.d.ts:2-16` |
-| CSS 归属：按 `style[data-plugin=<id>]` 找元素、读其 `data-plugin-css` | **当前装机副本里 grep 不到 `data-plugin-css`**（`dsh-client-*` 的客户端代码被压进 web bundle，`dsh-client-modules/lib/client.js` 只有 2 行、`dsh-client-ui-chat` 20 行（均 `wc -l`））。这条只保留为「本插件按约定写 `data-plugin-css`」，不声称有宿主侧复读点 |
+| CSS 归属（0.4.1-alpha.1）：模块 `meta().stylesheets` 的申报契约与插件约束 | [design.md](design.md) §8.2；`<PKG>/dsh-package-manifest/lib/types/client-module.d.ts`（`ClientModuleMeta`）；`<PKG>/dsh-client-ui-renderer` 的 `DocumentStyles` |
 | `ConnectionFetchMethod = 'GET' | 'HEAD' | 'POST'`；`ConnectionRequestBodyMode = 'buffered' | 'streaming'` | `dsh-cordis-host-runner/lib/types/api-catalog.js`，类型 `ConnectionFetchMethod` / `ConnectionRequestBodyMode` |
 | 连接分发器对未注册路径/方法**先回 404**（不会走到插件 handler） | `<PKG>/dsh-client-connection/lib/index.js`（`:505`（`if (request.method !== "POST" || endpoint === void 0) return new Response("not found", { status: 404 });`）；该文件 754 行，换代的副本按 `404` 与 `not found` 文案 grep 复读） |
 
-本机环境：DSH `0.4.0-alpha.1`；`~/.dsh/profiles/web` 已装 13 个第三方包；`cordis.patch.yml:430-431` 为 `skill-filesystem` 配了 `customSkillDirs`（`~/proj/sand/skills`、`~/node_modules/gbrain/skills`），这是 [design.md](design.md) §4.1 里 `custom` 行的来源。标其他版本号的行号出自当时的装机副本，按符号名复读。
+本机环境（快照时）：DSH `0.4.0-alpha.1`；`~/.dsh/profiles/web` 已装 13 个第三方包；`cordis.patch.yml:430-431` 为 `skill-filesystem` 配了 `customSkillDirs`（`~/proj/sand/skills`、`~/node_modules/gbrain/skills`），这是 [design.md](design.md) §4.1 里 `custom` 行的来源。标其他版本号的行号出自当时的装机副本，按符号名复读。
 
 > 口径：上文「13 个第三方包」与 [design.md](design.md) §3.5 的「13 个 `.dsh-scope.json`」是两件事——前者是 `~/.dsh/profiles/web` 的已装依赖数，后者是本机工程目录里已存在的策略文件数。

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
  * 产物是 CJS，首行就是 `window.__ModuleLoader__.load(...)`；直接 `import` 它等于让单测依赖
  * 「必须先跑构建」这一外部状态（`vitest.config.ts` 没有 `globalSetup` 去跑构建）。所以改为读
  * 文本 + 执行包装器：差别只在加载方式，断言强度不降——id、factory、require 调用、`apply`/`inject`
- * 导出与 CSS 注入块都钉住。
+ * 导出与样式 meta 申报都钉住。
  */
 
 const BUNDLE_PATH = fileURLToPath(new URL('../../lib/client.js', import.meta.url))
@@ -19,7 +19,20 @@ const BUNDLE_PATH = fileURLToPath(new URL('../../lib/client.js', import.meta.url
  * 两边不一致时工厂永不执行，插件在 GUI 里完全无痕。
  */
 const BUNDLE_ID = '@dotdance/dsh-skill-scope'
-const TAG_ID = `${BUNDLE_ID}/styles.module.css`
+/** 样式表在包内的路径键：宿主 `DocumentStyles` 按「所有者包名 + 包内路径」识别一份样式。 */
+const STYLESHEET_PATH = 'src/client/styles.module.css'
+
+/** 模块清单 `meta` 申报的样式描述符（宿主契约的最小结构面）。 */
+interface StylesheetDescriptor {
+  readonly text: (context: { asset(reference: string): string }) => string
+}
+
+/** `window.__ModuleLoader__.load` 收到的注册项。 */
+interface ModuleSpec {
+  readonly id: string
+  readonly factory: (require: (id: string) => unknown) => unknown
+  readonly meta?: () => { readonly stylesheets?: Readonly<Record<string, StylesheetDescriptor>> }
+}
 
 /** 读产物文本；产物不存在时给出可自助修复的报错。 */
 function readBundle(): string {
@@ -32,12 +45,13 @@ function readBundle(): string {
 
 /** 用受控的 `require` 执行 factory，收集它触发的模块请求；`registered` 是 `load` 收到的 spec。 */
 function loadBundle(source: string): {
-  registered: Array<{ id: string; factory: (require: (id: string) => unknown) => unknown }>
+  registered: ModuleSpec[]
   requested: string[]
+  exports: Array<Record<string, unknown>>
 } {
-  const registered: Array<{ id: string; factory: (require: (id: string) => unknown) => unknown }> = []
+  const registered: ModuleSpec[] = []
   const requested: string[] = []
-  const load = (spec: { id: string; factory: (require: (id: string) => unknown) => unknown }): void => {
+  const load = (spec: ModuleSpec): void => {
     registered.push(spec)
   }
   // 最小 CommonJS 宿主：`window` 提供 ModuleLoader，`require` 记录请求并返回惰性替身
@@ -63,8 +77,9 @@ function loadBundle(source: string): {
    * 必须真的执行一次 factory：`load({ id, factory })` 只是**登记**，模块的 `require(...)` 写在
    * factory 体里，只有宿主调用 `factory(require)` 才发生。只调 `load` 的话 `requested` 永远是空的。
    */
-  for (const spec of registered) spec.factory(require)
-  return { registered, requested }
+  const exports: Array<Record<string, unknown>> = []
+  for (const spec of registered) exports.push(spec.factory(require) as Record<string, unknown>)
+  return { registered, requested, exports }
 }
 
 afterEach(() => {
@@ -86,19 +101,7 @@ describe('client bundle contract (design 8.2)', () => {
   })
 
   it('exposes apply and inject from the factory exports', () => {
-    const source = readBundle()
-    const registered: Array<{ id: string; factory: (require: (id: string) => unknown) => unknown }> = []
-    const load = (spec: { id: string; factory: (require: (id: string) => unknown) => unknown }): void => {
-      registered.push(spec)
-    }
-    const require = (): unknown => new Proxy({}, { get: () => () => null })
-    const factory = new Function('window', 'require', 'module', 'exports', source)
-    const module = { exports: {} as Record<string, unknown> }
-    factory({ __ModuleLoader__: { load } }, require, module, module.exports)
-
-    const spec = registered[0]
-    expect(spec).toBeDefined()
-    const exported = spec?.factory(require) as Record<string, unknown> | undefined
+    const exported = loadBundle(readBundle()).exports[0]
     expect(typeof exported?.['apply']).toBe('function')
     expect(Array.isArray(exported?.['inject'])).toBe(true)
   })
@@ -106,16 +109,6 @@ describe('client bundle contract (design 8.2)', () => {
   it('requests the externals the plugin actually imports', () => {
     const { requested } = loadBundle(readBundle())
 
-    /*
-     * `dsh.client.external` 是「**client baseline 之外**的精确模块请求」——即「我 require 了别的
-     * 插件的 client 半边」，不是「要合成的 require 清单」。baseline 指宿主前端内建的种子模块表，
-     * 这些模块由宿主 shell 直接提供，不在 `node_modules` 里，声明进 `external` 是多余且误导的。
-     * 官方语料印证：60+ 个声明 `dsh.client` 的包绝大多数不写 `external`，写的只指向另一插件的
-     * client 半边。结论：require 集合由源码 import 决定；本插件三项请求全在 baseline 内，
-     * `dsh.client.external` 与 `neverBundle` 都应为空。真正要保证的是产物里每个 require 运行期可解析。
-     */
-    // 子路径 `/client` 是官方写法：宿主所有 client 产物都这么 require，没有一个用包根
-    // （包根 `lib/index.js` 是空 Host 入口）。
     expect(requested).toContain('@deepseek-ai/dsh-client-ui-primitives/client')
     expect(requested).toContain('react')
     expect(requested).toContain('react/jsx-runtime')
@@ -174,12 +167,19 @@ describe('client bundle contract (design 8.2)', () => {
     expect(loadBundle(source).requested).toContain('@deepseek-ai/dsh-client-ui-primitives/client')
   })
 
-  it('injects the compiled CSS module with both pinned data attributes', () => {
+  it('declares the compiled CSS module through the module meta factory', () => {
     const source = readBundle()
 
-    expect(source).toContain('data-plugin-css')
-    expect(source).toContain(TAG_ID)
-    expect(source).toContain(`"${BUNDLE_ID}"`)
+    expect(source).not.toContain('data-plugin-css')
+
+    const { registered } = loadBundle(source)
+    const spec = registered[0]
+    expect(spec?.meta).toBeTypeOf('function')
+
+    const descriptor = spec?.meta?.().stylesheets?.[STYLESHEET_PATH]
+    expect(descriptor).toBeDefined()
+    const css = descriptor?.text({ asset: (reference) => reference }) ?? ''
+    expect(css).toMatch(/_panel\s*\{/)
   })
 
   /*

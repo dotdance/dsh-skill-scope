@@ -10,7 +10,7 @@ import {
   type Domain,
 } from './panel-model.ts'
 import { usePolicyPanel } from './panel-state.ts'
-import { CloseIcon, CloverIcon } from './parts.tsx'
+import { Chevron, CloseIcon, CloverIcon } from './parts.tsx'
 import type { Translate, UseSessionLike, WorkspaceValue } from './types.ts'
 import styles from './styles.module.css'
 
@@ -268,10 +268,11 @@ export function WorkspaceChip(props: WorkspaceChipProps): ReactNode {
   return (
     <button type="button" className={styles.chip} data-testid="workspace-chip" onClick={props.onOpen}>
       {/*
-        与侧栏「全局 Skills」条目同一个图标。尺寸取 15：chip 字号比侧栏行略小，16 会压过文字。
+        与侧栏「全局 Skills」条目同一个图标。尺寸取 14：与输入栏右侧搜索引擎图标一致。
       */}
-      <CloverIcon size={15} />
+      <CloverIcon size={14} />
       {t('action.open')}
+      <Chevron open={false} size={12} className={styles.chipChevron} />
     </button>
   )
 }
